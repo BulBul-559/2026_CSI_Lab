@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from "vue";
+import { ref, onMounted, computed, defineAsyncComponent } from "vue";
 import {
   Activity,
   Plus,
@@ -26,7 +26,9 @@ import {
   type Operator,
 } from "./api";
 import SceneEditor from "./SceneEditor.vue";
-import Room from "./Room.vue";
+const Room = defineAsyncComponent(() => import("./Room.vue"));
+const Jobs = defineAsyncComponent(() => import("./Jobs.vue"));
+const planning = ref(false);
 const code = ref(""),
   terminal = ref("PC-A"),
   local = ref(
@@ -76,6 +78,7 @@ function enter() {
   });
 }
 function home() {
+  planning.value = false;
   project.value = undefined;
   scene.value = undefined;
   scenes.value = [];
@@ -122,6 +125,7 @@ async function created(data: unknown) {
     project.value.version,
   );
   await select(project.value, v.scene_version_id);
+  planning.value = false;
   editor.value = false;
 }
 function switchOperator(evt: Event) {
@@ -288,11 +292,32 @@ function addPerson() {
           </option>
         </select>
         <div class="grow" />
+        <div class="switch" v-if="scene">
+          <button
+            :class="{ on: !planning }"
+            :disabled="busy"
+            @click="planning = false"
+          >
+            点位规划
+          </button>
+          <button
+            :class="{ on: planning }"
+            :disabled="busy"
+            @click="planning = true"
+          >
+            采集计划
+          </button>
+        </div>
         <button class="outline" @click="editor = true">
           <Plus /> 新建场景版本
         </button>
       </nav>
-      <Room v-if="scene" :scene="scene" :key="scene.scene_version_id" />
+      <Jobs
+        v-if="scene && planning"
+        :scene="scene"
+        :key="scene.scene_version_id"
+      />
+      <Room v-else-if="scene" :scene="scene" :key="scene.scene_version_id" />
       <section v-else class="empty">
         <Box />
         <h2>为 {{ project.name }} 添加场景</h2>

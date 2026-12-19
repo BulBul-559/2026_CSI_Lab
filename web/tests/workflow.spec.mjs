@@ -60,6 +60,49 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
     page.locator(".siteList").getByRole("button").filter({ hasText: "R001" }),
   ).toContainText("1.50");
   await page.screenshot({ path: info.outputPath("room.png") });
+  await click("采集计划");
+  await page.getByLabel("任务组名称").fill("双机固定参考");
+  await page
+    .locator("label")
+    .filter({ hasText: "回传" })
+    .last()
+    .locator("select")
+    .selectOption("cache");
+  await click("保存任务组并规划站次");
+  await page.getByLabel("每站有效包数").fill("150");
+  await click("预检所选任务");
+  await expect(page.getByText(/B 上限 128/)).toBeVisible();
+  await page.getByLabel("每站有效包数").fill("100");
+  await click("预检所选任务");
+  await expect(page.getByText(/11 站 · 22 条接收记录/)).toBeVisible();
+  await click("生成 1 个任务草稿");
+  await click("发布此计划");
+  await expect(page.getByText(/未到访 11/)).toBeVisible();
+  await page.getByRole("button", { name: "跳过", exact: true }).first().click();
+  await page.getByPlaceholder("填写原因").fill("临时遮挡");
+  await click("确认");
+  await expect(page.getByText(/跳过 1/)).toBeVisible();
+  await click("恢复");
+  await page.getByPlaceholder("填写原因").fill("恢复");
+  await click("确认");
+  await expect(page.getByText(/跳过 0/)).toBeVisible();
+  await click("反转站次顺序");
+  await page.getByLabel("变更原因").fill("反向复查");
+  await click("创建逆序草稿");
+  await click("发布此计划");
+  await expect(
+    page.getByLabel("计划版本").locator("option:checked"),
+  ).toContainText(/V2.*执行中版本/);
+  const first = page.locator(".planning .lined").first();
+  await expect(first).toContainText("R012");
+  await page.screenshot({ path: info.outputPath("plan.png") });
+  await page.getByLabel("计划版本").selectOption({ index: 1 });
+  await expect(first).toContainText("R002");
+  await expect(
+    page.getByRole("button", { name: "跳过", exact: true }),
+  ).toHaveCount(0);
+  await page.getByLabel("计划版本").selectOption({ index: 0 });
+  await expect(first).toContainText("R012");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect
     .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
