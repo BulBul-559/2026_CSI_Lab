@@ -166,6 +166,16 @@ def candidates(
     }
 
 
+@router.get("/datasets/{key}/selection")
+def selected(request: Request, key: str):
+    with read(request) as (cx, _):
+        d = mx.definition(cx, key)
+        return {
+            "version": d["version"],
+            "rounds": {pid: n for pid, (_, n) in mx.saved(cx, key).items()},
+        }
+
+
 @router.post("/datasets/{key}/selection-preview")
 def preview_selection(request: Request, key: str, data: mx.Choose):
     with read(request) as (cx, _):

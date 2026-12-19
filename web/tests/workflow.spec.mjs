@@ -181,5 +181,26 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await expect(page.getByText("设备已停发")).toBeVisible();
   await page.getByText("下一站", { exact: true }).click();
   await expect(page.getByText("第 2 站")).toBeVisible();
+  await click("返回");
+  await click("数据集");
+  await page.getByLabel("数据集名称").fill("测量集");
+  await page.locator(".plans input").first().check();
+  await click("保存并选样");
+  await expect(page.getByText("已拒收", { exact: true })).toBeVisible();
+  await click("预览选择");
+  await expect(page.getByText(/选中 1 组/)).toBeVisible();
+  await click("确认选择");
+  await expect(page.getByText(/缺 10 站/)).toBeVisible();
+  await page.getByText("核对来源和缺口").click();
+  await click("对照频响");
+  await expect(page.locator(".response")).toHaveCount(1);
+  await page.getByText("核对来源和缺口").click();
+  await click("验证源数据");
+  await page.getByLabel("部分发布原因").fill("首站抽查");
+  await click("确认部分发布");
+  await expect(page.getByRole("link", { name: "下载 H5" })).toBeVisible({
+    timeout: 12000,
+  });
+  await page.screenshot({ path: info.outputPath("release.png") });
   expect(errors).toEqual([]);
 });

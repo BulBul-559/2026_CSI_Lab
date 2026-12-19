@@ -29,6 +29,7 @@ import SceneEditor from "./SceneEditor.vue";
 import Terminals from "./Terminals.vue";
 const Room = defineAsyncComponent(() => import("./Room.vue"));
 const Jobs = defineAsyncComponent(() => import("./Jobs.vue"));
+const Datasets = defineAsyncComponent(() => import("./Datasets.vue"));
 const ConsolePage = defineAsyncComponent(() => import("./ConsolePage.vue"));
 const route = ref(location.hash);
 window.addEventListener("hashchange", () => {
@@ -38,7 +39,7 @@ window.addEventListener("hashchange", () => {
 function observe() {
   location.hash = "#observe";
 }
-const planning = ref(false);
+const planning = ref<boolean | "datasets">(false);
 const code = ref(""),
   terminal = ref("PC-A"),
   local = ref(
@@ -320,19 +321,31 @@ function addPerson() {
             点位规划
           </button>
           <button
-            :class="{ on: planning }"
+            :class="{ on: planning === true }"
             :disabled="busy"
             @click="planning = true"
           >
             采集计划
+          </button>
+          <button
+            :class="{ on: planning === 'datasets' }"
+            :disabled="busy"
+            @click="planning = 'datasets'"
+          >
+            数据集
           </button>
         </div>
         <button class="outline" @click="editor = true">
           <Plus /> 新建场景版本
         </button>
       </nav>
+      <Datasets
+        v-if="scene && planning === 'datasets'"
+        :scene="scene"
+        :key="scene.scene_version_id"
+      />
       <Jobs
-        v-if="scene && planning"
+        v-else-if="scene && planning"
         :scene="scene"
         :key="scene.scene_version_id"
       />
