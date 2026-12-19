@@ -17,11 +17,13 @@ from . import (
     analysis,
     archive,
     control,
+    datasets,
     nodes,
     packages,
     plans,
     plots,
     projects,
+    publisher,
     radio,
     recording,
     scenes,
@@ -81,11 +83,14 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
             radio.seed(store)
             archive.recover(store)
             manager = Coordinator(store)
+            exports = publisher.Publisher(store)
+            exports.start()
             manager.start()
             try:
                 yield
             finally:
                 manager.stop()
+                exports.stop()
         finally:
             store.close()
 
@@ -161,7 +166,9 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
                 "pending_review": recording.pending(cx),
                 "nodes": nodes.directory(cx, store.epoch),
                 "current_station": run and run["station_id"],
-                "works": [],
+                "works": rows(
+                    cx, "SELECT * FROM work WHERE state IN ('running','queued')"
+                ),
             }
 
     @app.get("/api/v1/events")
@@ -190,6 +197,8 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
         plots,
         nodes,
         control,
+        datasets,
+        publisher,
     ):
         app.include_router(module.router, prefix="/api/v1")
     static = Path(__file__).resolve().parents[1] / "web" / "dist"
