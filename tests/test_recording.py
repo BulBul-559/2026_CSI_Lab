@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
+from threading import Barrier
 
 import pytest
 from test_hub import auth, client, headers
@@ -156,6 +158,48 @@ class Bench:
 
     def stats(self):
         return checked(self.hub.get("coverage", params={"task_id": self.task}))
+
+
+def test_two_clients_one_capture(hub):
+    b = Bench(hub)
+    phone = client(hub.app)
+    invite = checked(
+        hub.post("access/invitations", json={"name": "现场手机", "kind": "client"})
+    )
+    auth(phone, invite["code"], "pair")
+    clients = [hub, phone]
+    version = checked(hub.get("stations/" + b.station))["version"]
+    gate = Barrier(2)
+
+    def start_here(c):
+        gate.wait(timeout=10)
+        return c.post(b.path + "runs", json=b.req, headers=headers(uid(), version))
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(start_here, clients))
+    assert sorted(r.status_code for r in results) == [202, 409]
+    winner = next(n for n, r in enumerate(results) if r.status_code == 202)
+    b.key = results[winner].json()["run_id"]
+    with b.store.transaction(True) as cx:
+        b.epoch += 1
+        progress(cx, b.key, {"settling"}, "arming", frame_epoch=b.epoch)
+    b.trigger()
+    for r in "AB":
+        b.push(r)
+        b.end(r)
+    b.drain()
+    for c in clients:
+        assert checked(c.get("runs/" + b.key))["package_id"] == b.pid
+        assert [p["package_id"] for p in checked(c.get("packages"))["items"]] == [b.pid]
+    b.hub = clients[1 - winner]
+    checked(b.review("accepted"))
+    with b.store.transaction() as cx:
+        assert (
+            one(cx, "SELECT client_id FROM run WHERE run_id=?", b.key)["client_id"]
+            != one(cx, "SELECT client_id FROM review WHERE package_id=?", b.pid)[
+                "client_id"
+            ]
+        )
 
 
 def test_reject_retry_correct(hub):
