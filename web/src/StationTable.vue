@@ -23,7 +23,14 @@ const reason = ref(""),
   target = ref<Stop>(),
   change = ref(""),
   reverse = ref(false);
-const count = ref<{ required: number; skipped: number; unvisited: number }>();
+const count = ref<{
+  required: number;
+  skipped: number;
+  unvisited: number;
+  completed: number;
+  retry: number;
+  pending_review: number;
+}>();
 const label = (id: string) =>
   props.devices.find((d) => d.device_id === id)?.label;
 const route = (p: Plan) => "plans/" + p.plan_version_id + "/stations";
@@ -71,19 +78,17 @@ function mark() {
 function revise() {
   action(async () => {
     const old = await allPages<Stop>(route(plan.value!));
-    const stations = old
-      .reverse()
-      .map((v) => ({
-        station_id: v.station_id,
-        instruction: v.instruction,
-        required: v.required,
-        rx: v.rx.map(({ role, location_id, orientation, note }) => ({
-          role,
-          location_id,
-          orientation,
-          note,
-        })),
-      }));
+    const stations = old.reverse().map((v) => ({
+      station_id: v.station_id,
+      instruction: v.instruction,
+      required: v.required,
+      rx: v.rx.map(({ role, location_id, orientation, note }) => ({
+        role,
+        location_id,
+        orientation,
+        note,
+      })),
+    }));
     await api(
       root + "plans",
       {
@@ -150,9 +155,13 @@ function revise() {
     </div>
     <p v-if="plan.reason !== 'initial'">{{ plan.reason }}</p>
     <div class="flow" v-if="active && count">
-      <strong class="stamp">已发布</strong> 必采 {{ count.required }} 站 ·
-      未到访 {{ count.unvisited }} · 跳过 {{ count.skipped }}
-      <span class="grow" /><button class="outline" @click="reverse = !reverse">
+      <strong class="stamp">已发布</strong> 完成 {{ count.completed }} /
+      {{ count.required }} 站 · 未到访 {{ count.unvisited }} · 跳过
+      {{ count.skipped }} · 待审 {{ count.pending_review }} · 待复采
+      {{ count.retry }} <span class="grow" /><button
+        class="outline"
+        @click="reverse = !reverse"
+      >
         反转站次顺序
       </button>
     </div>

@@ -11,7 +11,17 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, access, plans, projects, radio, scenes
+from . import (
+    __version__,
+    access,
+    archive,
+    packages,
+    plans,
+    projects,
+    radio,
+    recording,
+    scenes,
+)
 from .http import Problem, read, require
 from .store import Store, digest, encode, now, one, rows, uid
 
@@ -62,6 +72,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
         store.start()
         try:
             radio.seed(store)
+            archive.recover(store)
             yield
         finally:
             store.close()
@@ -124,16 +135,20 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
     def snapshot(request: Request):
         with read(request) as (cx, who):
             watermark = one(cx, "SELECT max(event_id) AS id FROM event")["id"] or 0
+            run = recording.active_run(cx)
             return {
                 "hub_epoch": store.epoch,
                 "event_id": watermark,
                 "server_time": now(),
                 "identity": who,
-                "session": None,
-                "active_run": None,
-                "pending_review": [],
+                "session": one(
+                    cx,
+                    "SELECT session_id,task_id,state,generation,version FROM session WHERE state IN ('configuring','ready','stopping')",
+                ),
+                "active_run": recording.run_info(cx, run["run_id"]) if run else None,
+                "pending_review": recording.pending(cx),
                 "nodes": [],
-                "current_station": None,
+                "current_station": run and run["station_id"],
                 "works": [],
             }
 
@@ -151,7 +166,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
             stream(request, hub_epoch, int(cursor)), media_type="text/event-stream"
         )
 
-    for module in (access, projects, scenes, plans, radio):
+    for module in (access, projects, scenes, plans, radio, recording, packages):
         app.include_router(module.router, prefix="/api/v1")
     static = Path(__file__).resolve().parents[1] / "web" / "dist"
     if (static / "index.html").is_file():

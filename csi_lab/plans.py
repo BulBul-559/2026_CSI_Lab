@@ -477,6 +477,16 @@ def plans(request: Request, task_id: str):
 def for_change(request, cx, task_id, base):
     task = detail_task(cx, task_id)
     match(request, task)
+    require(
+        not one(
+            cx,
+            "SELECT 1 FROM session WHERE task_id=? AND state IN ('configuring','ready','stopping')",
+            task_id,
+        ),
+        409,
+        "SESSION_BUSY",
+        "请先停止该任务的设备会话",
+    )
     scene = find(cx, "job", task["job_id"])["scene_version_id"]
     editable(cx, scene)
     require(
@@ -645,6 +655,16 @@ def mark(request: Request, key: str, data: Skip):
     def apply(cx, _):
         station = station_info(cx, key)
         match(request, station)
+        require(
+            not one(
+                cx,
+                "SELECT 1 FROM run WHERE station_id=? AND state IN ('settling','arming','recording','draining','finalizing')",
+                key,
+            ),
+            409,
+            "RUN_BUSY",
+            "当前站正在录制",
+        )
         task = find(cx, "task", station["task_id"])
         editable(cx, find(cx, "job", task["job_id"])["scene_version_id"])
         require(
@@ -687,12 +707,20 @@ def coverage(
         )
         values = one(
             cx,
-            """SELECT count(*) AS required,count(s.skip_reason) skipped
+            """WITH visits AS (SELECT s.skip_reason,s.first_triggered_at,
+            EXISTS(SELECT 1 FROM run r JOIN package g USING(run_id) WHERE r.station_id=s.station_id AND g.status='accepted') AS done,
+            EXISTS(SELECT 1 FROM run r JOIN package g USING(run_id) WHERE r.station_id=s.station_id AND g.status='pending_review') AS pending
             FROM plan_station p JOIN task t ON t.active_plan_version_id=p.plan_version_id
             JOIN station s ON p.station_id=s.station_id JOIN job j ON j.job_id=t.job_id
             JOIN scene_version v ON v.scene_version_id=j.scene_version_id
             WHERE p.required AND (? IS NULL OR t.task_id=?) AND (? IS NULL OR j.job_id=?)
-            AND (? IS NULL OR v.project_id=?)""",
+            AND (? IS NULL OR v.project_id=?))
+            SELECT count(*) AS required, count(*) FILTER(WHERE done) AS completed,
+            count(*) FILTER(WHERE NOT done AND pending) AS pending_review,
+            count(*) FILTER(WHERE NOT done AND NOT pending AND skip_reason IS NOT NULL) AS skipped,
+            count(*) FILTER(WHERE NOT done AND NOT pending AND skip_reason IS NULL AND first_triggered_at IS NULL) AS unvisited,
+            count(*) FILTER(WHERE NOT done AND NOT pending AND skip_reason IS NULL AND first_triggered_at IS NOT NULL) AS retry
+            FROM visits""",
             task_id,
             task_id,
             job_id,
@@ -700,4 +728,4 @@ def coverage(
             project_id,
             project_id,
         )
-        return {**values, "unvisited": values["required"] - values["skipped"]}
+        return values

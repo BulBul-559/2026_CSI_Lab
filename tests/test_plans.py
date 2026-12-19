@@ -92,7 +92,14 @@ def create_plans(hub):
 def test_matrix(hub):
     job, items = create_plans(hub)
     stats = hub.get("coverage", params={"job_id": job["job_id"]}).json()
-    assert stats == {"required": 48, "skipped": 0, "unvisited": 48}
+    assert stats == {
+        "required": 48,
+        "skipped": 0,
+        "unvisited": 48,
+        "completed": 0,
+        "pending_review": 0,
+        "retry": 0,
+    }
     plan = items[0]["plan_version_id"]
     root = f"plans/{plan}/stations"
     assert len(hub.get(root + ".csv").content.decode("utf-8-sig").splitlines()) == 25
