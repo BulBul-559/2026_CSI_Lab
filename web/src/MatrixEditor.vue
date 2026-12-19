@@ -153,9 +153,7 @@ function create() {
         >设备组合<select v-model.number="group">
           <option v-for="(set, i) in scope.device_sets" :value="i" :key="i">
             {{ i + 1 }} ·
-            {{
-              devices.find((d) => d.device_id === set.tx_device_id)?.label
-            }}
+            {{ devices.find((d) => d.device_id === set.tx_device_id)?.label }}
             ({{ set.tx_path }}) →
             {{ set.rx.map((r) => r.role + " (" + r.path + ")").join(" + ") }}
           </option>
@@ -223,9 +221,7 @@ function create() {
       <p>
         {{ result.events.toLocaleString() }} 个有效发射事件 ·
         稳定等待和理想发包共
-        {{
-          ((result.tx_us / 1000 + result.settle_ms) / 1000).toFixed(1)
-        }}
+        {{ ((result.tx_us / 1000 + result.settle_ms) / 1000).toFixed(1) }}
         秒，另需移动、补包和回传时间。
       </p>
       <p v-if="result.missing_required.length" class="issue">
