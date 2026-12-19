@@ -1,0 +1,104 @@
+import { ref } from "vue";
+export type XYZ = [number, number, number];
+export type Operator = {
+  display_name: string;
+  operator_id: string;
+  csrf_token: string;
+  version: number;
+  local?: number;
+};
+export type Project = {
+  project_id: string;
+  name: string;
+  place: string;
+  owner: string;
+  description: string;
+  version: number;
+};
+export type Registration = {
+  source_unit: string;
+  up_axis: string;
+  model_to_project: number[][];
+  check_lengths_m: number[];
+  direction_check: string;
+};
+export type Scene = {
+  scene_version_id: string;
+  revision_no: number;
+  description: string;
+  model_asset_id: string | null;
+  registration: Registration | null;
+  frame: { ground_z_m: number };
+};
+export type Site = {
+  location_id?: string;
+  tx_site_id?: string;
+  code: string;
+  xyz_m: XYZ;
+  reference: string;
+  note?: string;
+};
+export const who = ref<Operator>();
+export const error = ref("");
+export const busy = ref(false);
+export async function action(fn: () => Promise<void>) {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = "";
+  try {
+    await fn();
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    busy.value = false;
+  }
+}
+export async function api<T = any>(
+  path: string,
+  data?: unknown,
+  method = data === undefined ? "GET" : "POST",
+  version?: number,
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (data !== undefined) {
+    if (!(data instanceof FormData))
+      headers["content-type"] = "application/json";
+    if (who.value) {
+      headers["X-CSRF-Token"] = who.value.csrf_token;
+      headers["X-Operator-ID"] = who.value.operator_id;
+    }
+    headers["Idempotency-Key"] = crypto.randomUUID();
+    if (version !== undefined) headers["If-Match"] = '"' + version + '"';
+  }
+  const response = await fetch("/api/v1/" + path, {
+    headers,
+    method,
+    body: data instanceof FormData ? data : JSON.stringify(data),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    if (response.status === 401) who.value = undefined;
+    const details = result.error?.details;
+    throw new Error(
+      (result.error?.message || "请求失败") +
+        (details?.row ? " · 第 " + details.row + " 行" : "") +
+        (details?.fields?.length ? " · " + details.fields.join(", ") : ""),
+    );
+  }
+  return result;
+}
+export async function allPages<T>(path: string) {
+  const items: T[] = [];
+  let cursor = "";
+  do {
+    const result = await api(
+      path +
+        (path.includes("?") ? "&" : "?") +
+        "limit=200" +
+        (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
+    );
+    items.push(...result.items);
+    cursor = result.next_cursor;
+  } while (cursor);
+  return items;
+}

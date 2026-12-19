@@ -4,10 +4,12 @@ import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from . import __version__, access, plans, projects, radio, scenes
 from .http import Problem, read, require
@@ -151,4 +153,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
 
     for module in (access, projects, scenes, plans, radio):
         app.include_router(module.router, prefix="/api/v1")
+    static = Path(__file__).resolve().parents[1] / "web" / "dist"
+    if (static / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=static, html=True), name="web")
     return app
