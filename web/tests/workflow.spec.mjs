@@ -202,5 +202,47 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
     timeout: 12000,
   });
   await page.screenshot({ path: info.outputPath("release.png") });
+  const save = page.waitForEvent("download");
+  await page.getByRole("link", { name: "下载 H5" }).click();
+  const h5 = info.outputPath("recording.h5");
+  await (await save).saveAs(h5);
+  await click("查看 H5");
+  await expect(page.getByText("242 个子载波")).toBeVisible();
+  await click("原始包");
+  await expect(page.locator(".falls canvas")).toBeVisible();
+  await click("播放");
+  await click("暂停");
+  await page.screenshot({
+    path: info.outputPath("reader.png"),
+    fullPage: true,
+  });
+  await click("下一点");
+  await expect(page.getByText(/没有入选记录/)).toBeVisible();
+  await click("返回数据集");
+  await page.goto(process.env.LAB_VIEW_URL);
+  await page.locator("input[type=file]").setInputFiles(h5);
+  await expect(page.getByText("242 个子载波")).toBeVisible();
+  await click("关闭文件");
+  if (existsSync("../docs/result_000.h5")) {
+    await page
+      .locator("input[type=file]")
+      .setInputFiles("../docs/result_000.h5");
+    await expect(page.getByText("768 个子载波")).toBeVisible();
+    for (const [axis, n] of [
+      ["发射点", 10],
+      ["接收天线", 16],
+      ["发射天线", 2],
+    ]) {
+      const a = page.getByLabel(axis, { exact: true });
+      await a.fill(String(n));
+      await a.press("Tab");
+      await expect(a).toBeEnabled();
+    }
+    await page.getByLabel("归一幅度").check();
+    await click("仿真真值");
+    await expect(page.getByLabel("快照", { exact: true })).toHaveCount(0);
+    await expect(page.locator(".response")).toBeVisible();
+    await page.screenshot({ path: info.outputPath("sim.png") });
+  }
   expect(errors).toEqual([]);
 });

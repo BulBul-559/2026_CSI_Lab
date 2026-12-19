@@ -12,6 +12,8 @@ import {
 } from "./api";
 import type { Task, Job } from "./planning";
 import ResponsePlot from "./ResponsePlot.vue";
+import Viewer from "./Viewer.vue";
+const viewing = ref("");
 const props = defineProps<{ scene: Scene }>();
 const sid = props.scene.scene_version_id;
 const root = "scenes/" + sid + "/";
@@ -278,7 +280,8 @@ function stage(i: number) {
 }
 </script>
 <template>
-  <main class="datasets">
+  <Viewer v-if="viewing" :release="viewing" @close="viewing = ''" />
+  <main v-else class="datasets">
     <div class="row">
       <Layers3 />
       <h2>场景数据集</h2>
@@ -639,6 +642,9 @@ function stage(i: number) {
           <template v-if="r.state === 'ready'"
             ><small>SHA-256 · {{ r.sha256 }}</small>
             <div class="row">
+              <button class="outline" @click="viewing = r.release_id">
+                查看 H5
+              </button>
               <a :href="'/api/v1/releases/' + r.release_id + '/file'"
                 ><Download :size="15" /> 下载 H5</a
               >

@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 type IQ = { i: number[]; q: number[] };
 const props = defineProps<{ freq: number[]; raw?: IQ | null; result: IQ }>();
 const mode = ref<"phase" | "amp">("phase"),
   index = ref(0);
+watch(
+  () => props.freq.length,
+  () => (index.value = 0),
+);
 function values(v: IQ) {
   return v.i.map((a, i) =>
     mode.value === "phase"
@@ -77,6 +81,10 @@ function cursor(e: PointerEvent) {
         幅度
       </button>
       <span>{{ (freq[index] / 1e6).toFixed(5) }} MHz</span>
+      <small
+        >I {{ result.i[index].toPrecision(5) }} · Q
+        {{ result.q[index].toPrecision(5) }}</small
+      >
       <span v-if="raw" class="raw">原始 {{ label(a[index]) }}</span
       ><b>结果 {{ label(b[index]) }}</b>
     </div>
@@ -107,6 +115,12 @@ function cursor(e: PointerEvent) {
   </div>
 </template>
 <style scoped>
+.line {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
 .response {
   min-width: 0;
   font-size: 12px;
