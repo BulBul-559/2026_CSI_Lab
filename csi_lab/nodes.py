@@ -4,13 +4,13 @@ import json
 import secrets
 from typing import Literal
 
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
-from . import archive, control
+from . import archive, control, live
 from .frames import MAX_BYTES
 from .http import Body, Change, Label, Problem, command, find, match, read, require
 from .store import digest, emit, encode, now, one, rows, uid
@@ -381,6 +381,39 @@ async def upload(request: Request, run_id: str, item_id: str, no: int):
 def end(request: Request, run_id: str, item_id: str, data: archive.End):
     ctx = binding(request, run_id, item_id)
     return archive.finish(request.app.state.store, ctx, item_id, data)
+
+
+@wire.post("/live")
+def push(request: Request, data: live.Batch):
+    store = request.app.state.store
+    with store.transaction() as cx:
+        verify(request, cx, data)
+        frames = live.validate(cx, control.detail(cx, data.session_id), data)
+    store.live.put(data, frames)
+    return {"display_only": True}
+
+
+@router.get("/sessions/{key}/live")
+def view(
+    request: Request,
+    key: str,
+    role: str,
+    after: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=200, ge=1, le=200),
+    frame_epoch: int | None = None,
+):
+    with read(request) as (cx, _):
+        s = control.detail(cx, key)
+        require(
+            s["state"] in ("configuring", "ready", "stopping"),
+            409,
+            "STALE_PREVIEW",
+            "会话已结束",
+        )
+        ctx = live.context(cx, s, role)
+    if frame_epoch != ctx["frame_epoch"] and frame_epoch is not None:
+        after = None
+    return request.app.state.store.live.get(ctx, after, limit)
 
 
 def node_app(store):

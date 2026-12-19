@@ -11,7 +11,9 @@ import ssl
 import threading
 import time
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -157,6 +159,48 @@ class Upload:
                 raise Rejected("末批未确认")
 
 
+class Preview:
+    """Latest frames only. Never queue display work behind a slow connection."""
+
+    def __init__(self, agent, c):
+        self.agent = agent
+        self.info = {
+            **agent.peer,
+            **{k: c[k] for k in ("session_id", "generation", "frame_epoch", "run_id")},
+        }
+        self.count = {}
+        self.buffers = {}
+        self.next_send = 0
+
+    def send(self, batches):
+        for data in batches:
+            with suppress(Rejected, OSError, http.client.HTTPException, ValueError):
+                self.agent.call("live", data)
+
+    def append(self, rows):
+        for r, frames in rows.items():
+            self.count[r] = self.count.get(r, 0) + len(frames)
+            self.buffers.setdefault(r, deque(maxlen=96)).extend(frames)
+        instant = time.monotonic()
+        agent = self.agent
+        if instant < self.next_send or (agent.showing and not agent.showing.done()):
+            return
+        batches = [
+            {
+                **self.info,
+                "role": r,
+                "first": self.count[r] - len(buf) + 1,
+                "frames": list(buf),
+            }
+            for r, buf in self.buffers.items()
+            if buf
+        ]
+        if batches:
+            self.buffers.clear()
+            self.next_send = instant + 0.08
+            agent.showing = agent.display.submit(self.send, batches)
+
+
 class Agent:
     def __init__(self, call, node_id, boards, driver=None):
         self.call = call
@@ -173,6 +217,8 @@ class Agent:
         self.active_run = None
         self.allowed = None
         self.revoked = set()
+        self.showing = None
+        self.preview = None
 
     def heartbeat(self):
         offered = 0
@@ -218,6 +264,7 @@ class Agent:
         )
 
     def close(self):
+        self.preview = None
         self.driver.close()
         self.upload = None
         self.active_run = None
@@ -244,6 +291,7 @@ class Agent:
             evidence["boards"] = self.driver.configure(
                 p, observation=kind == "configure"
             )
+            self.preview = Preview(self, c)
             evidence["state"] = "configured" if kind == "configure" else "prepared"
         elif kind == "trigger":
             if (
@@ -269,6 +317,7 @@ class Agent:
                 self.upload = Upload(c, self.peer, self.call, self.executor)
             summary = self.driver.drain(c, self.upload.append, self.alive)
             self.upload.end(summary, "complete" if kind == "drain" else "cancelled")
+            self.preview = None
             self.upload = None
             self.active_run = None
             self.driver.close()
@@ -300,9 +349,14 @@ class Agent:
         )
         self.peer["hub_epoch"] = info["hub_epoch"]
         beat = threading.Thread(target=self.heartbeat, name="heartbeat")
-        with ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="upload"
-        ) as self.executor:
+        with (
+            ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="preview"
+            ) as self.display,
+            ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="upload"
+            ) as self.executor,
+        ):
             beat.start()
             try:
                 while not self.exit.is_set():
@@ -317,6 +371,8 @@ class Agent:
                             rows = self.driver.read()
                             if self.upload:
                                 self.upload.append(rows)
+                            if self.preview:
+                                self.preview.append(rows)
                     else:
                         self.perform(c, deadline)
             finally:

@@ -127,6 +127,13 @@ def cycle(c, task, retry=True):
         }
         run = checked(c.post(station + "/runs", headers=headers(uid(), sv), json=args))
         result = wait_for(c, "runs/" + run["run_id"], {"completed"}, timeout=35)
+        for lane in result["items"]:
+            live = checked(c.get(f"sessions/{sid}/live?role={lane['role']}"))
+            assert live["run_id"] == run["run_id"] and live["frames"]
+            assert live["frame_epoch"] == result["frame_epoch"]
+            assert not checked(
+                c.get(f"sessions/{sid}/live?role={lane['role']}&after={live['after']}")
+            )["frames"]
         prev = result["package_id"]
         path = "packages/" + prev
         events = checked(c.get(path + "/events"))

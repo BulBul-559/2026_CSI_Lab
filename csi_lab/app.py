@@ -26,6 +26,7 @@ from . import (
 )
 from .coordinator import Coordinator
 from .http import Problem, read, require
+from .live import Window
 from .store import Store, digest, encode, now, one, rows, uid
 
 
@@ -69,6 +70,7 @@ async def stream(request, epoch, after):
 
 def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
     store = Store(root)
+    store.live = Window()
 
     @asynccontextmanager
     async def lifespan(app):

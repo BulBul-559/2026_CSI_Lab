@@ -180,6 +180,27 @@ def test_distributed(hub, lost):
         for node in (a, b):
             node.reply(node.get("configure"), "configured")
         ready = wait(hub, "sessions/" + sid, "ready")
+        row = Frame(
+            0, 42, 10000, 0, None, 4, 1, 0, 0, -39, -95, b"\x03\x04" * 245
+        ).wire()
+        batch = {
+            **a.peer,
+            "role": "A",
+            "frames": [row],
+            "first": 1,
+            "session_id": sid,
+            "generation": s["generation"],
+            "frame_epoch": s["frame_epoch"],
+            "run_id": None,
+        }
+        assert a.c.post("live", json={**batch, "role": "B"}).status_code == 403
+        assert a.c.post("live", json={**batch, "frame_epoch": 0}).status_code == 409
+        assert a.c.post("live", json={**batch, "frames": [[1]]}).status_code == 422
+        for i in (1, 1, 4):
+            checked(a.c.post("live", json={**batch, "first": i}))
+        live = checked(hub.get(f"sessions/{sid}/live?role=A&after=0"))
+        assert live["frames"] == [row, row] and live["display_gap"]
+        assert not checked(hub.get(f"sessions/{sid}/live?role=B"))["frames"]
         plan = task["plan_version_id"]
         station = checked(hub.get(f"plans/{plan}/stations"))["items"][0]
         data = {
@@ -203,6 +224,8 @@ def test_distributed(hub, lost):
             assert cmd["payload"]["assigned_items"] == {}
             node.reply(cmd, "prepared")
         ac = a.get("trigger", "listen")
+        assert a.c.post("live", json=batch).status_code == 409
+        assert not checked(hub.get(f"sessions/{sid}/live?role=A"))["frames"]
         a.reply(ac, "listening")
         bc = b.get("trigger", "listen")
         assert not a.poll()
