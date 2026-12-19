@@ -27,6 +27,7 @@ from . import (
     radio,
     recording,
     scenes,
+    views,
 )
 from .coordinator import Coordinator
 from .http import Problem, read, require
@@ -102,6 +103,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
         redoc_url=None,
     )
     app.state.store = store
+    app.state.library = views.Library()
     app.state.secret = secrets.token_bytes(32)
     app.state.bootstrap_hash = digest(bootstrap_code)
     app.state.bootstrap_until = now() + 300000
@@ -199,8 +201,10 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
         control,
         datasets,
         publisher,
+        views,
     ):
         app.include_router(module.router, prefix="/api/v1")
+    app.include_router(views.hub, prefix="/api/v1")
     static = Path(__file__).resolve().parents[1] / "web" / "dist"
     if (static / "index.html").is_file():
         app.mount("/", StaticFiles(directory=static, html=True), name="web")

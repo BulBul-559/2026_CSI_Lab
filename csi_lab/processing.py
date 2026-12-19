@@ -63,7 +63,7 @@ def trend(h, k):
     return count, coef, my, mx
 
 
-def process(h, k, opts, factor=None):
+def process(h, k, opts, factor=None, *, amplitude_floor=1):
     z = np.asarray(h, dtype=np.complex128).copy()
     require(len(z) > 0 and np.isfinite(z).all(), 422, "BAD_CFR", "缺少有效频响")
     rotation = np.zeros(len(z))
@@ -98,7 +98,7 @@ def process(h, k, opts, factor=None):
         )
         z *= factor
     if opts.normalize:
-        gain = 10 ** np.median(np.log10(np.maximum(1, abs(z))), axis=1)
+        gain = 10 ** np.median(np.log10(np.maximum(amplitude_floor, abs(z))), axis=1)
         z /= gain[:, None]
     return z.astype(np.complex64), {
         "rotation_rad": rotation.tolist(),

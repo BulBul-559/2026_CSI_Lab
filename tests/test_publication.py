@@ -107,6 +107,32 @@ def test_publish(hub, layout, strategy, shape):
     obj = wait(hub, key)
     assert obj["state"] == "ready" and not obj["changed_reviews"]
     url = "releases/" + key
+    view = checked(hub.post("views", json={"release_id": key}))
+    gid = next(iter(view["groups"]))
+    endpoint = "views/" + view["view_id"] + "/slice"
+    processed = checked(
+        hub.post(endpoint, json={"signal": "processed", "group_id": gid})
+    )
+    assert processed["provenance"]["package_id"] == b.pid
+    assert processed["provenance"]["review"]["review_id"] == review["review_id"]
+    raw = checked(
+        hub.post(
+            endpoint,
+            json={"signal": "raw", "group_id": gid, "ranges": {"event": [12, 15]}},
+        )
+    )
+    assert raw["shape"] == [3, 242]
+    np.testing.assert_array_equal(
+        np.array(raw["imag"]).reshape(3, -1)[:, 0], [12, 13, 14]
+    )
+    if layout == "by_rx_tx":
+        assert (
+            hub.post(
+                endpoint,
+                json={"signal": "processed", "group_id": gid, "indices": {"sample": 2}},
+            ).status_code
+            == 409
+        )
     data = hub.get(url + "/file").content
     assert sha256(data).hexdigest() == obj["sha256"]
     chunk = hub.get(url + "/file", headers={"Range": "bytes=1-7"})
