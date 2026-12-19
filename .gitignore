@@ -25,3 +25,27 @@ join.json
 *.bin
 *.zip
 .env*
+
+# Local acquisitions, user-provided environments and simulation data
+/lab-data/
+/rooms/
+*.h5
+*.hdf5
+*.csb
+*.pfx
+*.p12
+*.db
+*.db-shm
+*.db-wal
+
+# Python and frontend tooling
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+node_modules/
+dist/
+*.tsbuildinfo
+playwright-report/
+test-results/
