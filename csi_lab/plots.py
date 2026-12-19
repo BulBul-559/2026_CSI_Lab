@@ -147,6 +147,8 @@ def draw(s, data, q, replay):
     )
     factor = TEMPLATE if compatible and q.get("template") == ["1"] else None
     meta, pixels = render(receivers, q, size // 2, factor)
+    if not meta:
+        meta.update(paired=0, union=0)
     if eligible and len(receivers) == 2 and q.get("spatial") == ["1"]:
         meta["spatial"] = differential(receivers)
     meta.update(

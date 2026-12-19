@@ -47,6 +47,14 @@ def complete(commands, kind, stage=""):
     return bool(batch) and all(c["state"] == "ack" for c in batch)
 
 
+def cache_ready(commands, count, period_us):
+    # Buffered receivers cannot contribute to matched until drain. A wired
+    # receiver on a different host must still listen until the burst finishes.
+    sent = next(c for c in commands if c["stage"] == "transmit")
+    duration = min(count + max(8, count // 5), 128) * period_us / 1000 + 40
+    return now() - sent["answered_at"] >= duration
+
+
 def step(cx, s, r, elapsed):
     sid = s["session_id"]
     key = r and r["run_id"]
@@ -110,6 +118,10 @@ def step(cx, s, r, elapsed):
         elif complete(commands, "trigger", "transmit"):
             radio = json.loads(s["config"])
             cache = any(d["path"] == "cache" for d in radio["rx"])
+            if cache and not cache_ready(
+                commands, r["target_count"], radio["period_us"]
+            ):
+                return None
             pkg = one(cx, "SELECT package_id,matched FROM package WHERE run_id=?", key)
             timeout = 15000 + 3 * r["target_count"] * radio["period_us"] / 1000
             if cache or pkg["matched"] >= r["target_count"] or elapsed > timeout:

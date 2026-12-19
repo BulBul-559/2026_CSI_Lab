@@ -129,7 +129,11 @@ def cycle(c, task, retry=True):
         result = wait_for(c, "runs/" + run["run_id"], {"completed"}, timeout=35)
         for lane in result["items"]:
             live = checked(c.get(f"sessions/{sid}/live?role={lane['role']}"))
-            assert live["run_id"] == run["run_id"] and live["frames"]
+            assert live["run_id"] == run["run_id"]
+            if ready["devices"][lane["role"]]["path"] == "cache":
+                assert live["source"] == "cache" and not live["frames"]
+            else:
+                assert live["frames"]
             assert live["frame_epoch"] == result["frame_epoch"]
             assert not checked(
                 c.get(f"sessions/{sid}/live?role={lane['role']}&after={live['after']}")
@@ -145,7 +149,9 @@ def cycle(c, task, retry=True):
                 },
             )
         )
-        assert preview["event"]["window_no"] and len(preview["links"]) == 2
+        assert preview["event"]["window_no"] and len(preview["links"]) == len(
+            first["rx"]
+        )
         for base in ["sessions/" + sid, path]:
             for mode in ("polar", "iq", "cir", "pdp"):
                 resp = c.get(
@@ -184,6 +190,19 @@ def cycle(c, task, retry=True):
     )
     wait_for(c, "sessions/" + sid, {"closed"})
     return results
+
+
+def test_cache_ready(monkeypatch):
+    from csi_lab import coordinator
+
+    commands = [
+        {"stage": "listen", "answered_at": 1},
+        {"stage": "transmit", "answered_at": 1000},
+    ]
+    monkeypatch.setattr(coordinator, "now", lambda: 2200)
+    assert not coordinator.cache_ready(commands, 100, 10000)
+    monkeypatch.setattr(coordinator, "now", lambda: 2240)
+    assert coordinator.cache_ready(commands, 100, 10000)
 
 
 def test_agent(hub):
