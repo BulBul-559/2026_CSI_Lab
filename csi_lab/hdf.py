@@ -58,8 +58,8 @@ def extract(store, group, cell, spec):
 def initialize(parent, g, spec):
     k, hz = processing.axis(g["config"])
     freq = parent.create_group("frequency")
-    freq["frequencies_hz"] = hz
-    freq["subcarrier_indices"] = k
+    freq["frequencies_hz"] = hz.astype("<f8")
+    freq["subcarrier_indices"] = k.astype("<i4")
     freq["center_frequency_hz"] = int(hz[0] - k[0] * (hz[1] - hz[0]))
     freq["subcarrier_spacing_hz"] = int(hz[1] - hz[0])
     freq["bandwidth_hz"] = (
@@ -68,13 +68,16 @@ def initialize(parent, g, spec):
     freq["primary_hz"] = g["config"]["primary_hz"]
     parent["radio"] = encode(g["config"])
     top = parent.create_group("topology")
-    top["tx_ids"] = g["tx_ids"]
+    top["tx_site_ids"] = g["tx_ids"]
     top["roles"] = spec["roles"]
     txs = [g["tx"][i] for i in g["tx_ids"]]
     targets = [g["targets"][i] for i, _ in g["rounds"]]
     if targets:
         top["location_ids"] = [r["location_id"] for r in targets]
     top["round_no"] = [n for _, n in g["rounds"]]
+    top.create_dataset(
+        "round_ids", data=[str(n) for _, n in g["rounds"]], dtype=h5py.string_dtype()
+    )
     for name, sites in [("tx", txs), ("rx", targets)]:
         top[name + "_positions_m"] = np.asarray(
             [[p[k] for k in "xyz"] for p in sites], dtype=float
@@ -103,6 +106,23 @@ def initialize(parent, g, spec):
         else (shape[0], shape[1], len(spec["roles"]))
     )
     capture.create_dataset("sources", shape, dtype=h5py.string_dtype("utf-8"))
+    capture.create_dataset(
+        "events",
+        (0,),
+        maxshape=(None,),
+        chunks=(1024,),
+        compression="lzf",
+        dtype=[
+            ("row", "<u4"),
+            ("tx", "<u4"),
+            ("role", "<u4"),
+            ("snapshot", "<u4"),
+            ("source_index", "<u4"),
+            ("seq", "<u4"),
+            ("tx_us", "<u4"),
+            ("weight", "<f8"),
+        ],
+    )
     return data, capture
 
 
@@ -112,6 +132,7 @@ def write_package(root, group, spec, cell, number, store, data, capture):
     k, _, events, _, _, params, output, choice, factor = v
     pid = cell["package_id"]
     arc = root["packages"].create_group(pid)
+    items = arc.create_group("items")
     arc["manifest"] = encode(manifest)
     arc["events"] = encode(index)
     arc["review"] = encode(review)
@@ -126,23 +147,37 @@ def write_package(root, group, spec, cell, number, store, data, capture):
         process.attrs.update(source="he20_com13.csv", unit="complex rotation")
     for di, role in enumerate(spec["roles"]):
         item = next(i for i in pkg["items"] if i["role"] == role)
-        base = arc.create_group(item["item_id"])
+        base = items.create_group(item["item_id"])
         base.attrs["role"] = role
         frames = lanes[role]
         cfg = group["config"]
-        # Keep the original indices, even for excluded rows with incompatible lengths.
-        sig = base.create_dataset(
-            "cfr", (len(frames), len(k)), dtype="<c8", compression="lzf"
-        )
         valid = np.ones(len(frames), bool)
         for e in index["excluded"][role]:
             valid[e["source_index"]] = False
-        sig[valid, :] = processing.decode(
-            [f for i, f in enumerate(frames) if valid[i]], cfg
+        frames = [f for i, f in enumerate(frames) if valid[i]]
+        base.create_dataset(
+            "cfr_raw",
+            data=processing.decode(frames, cfg),
+            dtype="<c8",
+            compression="lzf",
         )
-        base["valid_mask"] = valid
+        base["valid_mask"] = np.ones(len(frames), bool)
+        raw_rows = {f.source_index: i for i, f in enumerate(frames)}
+        paired = np.full(len(frames), -1, dtype="<i8")
+        official = np.zeros(len(frames), bool)
+        for event_no, e in enumerate(index["events"]):
+            src = e["source_index"][role]
+            if src is not None and e["status"] != "unmatched":
+                paired[raw_rows[src]] = event_no
+                official[raw_rows[src]] = bool(e["window_no"])
+        base["pair_index"] = paired
+        base["official_mask"] = official
         for name in ("seq", "tx_us", "drops", "rssi", "invalid", "source_index"):
-            base[name] = [getattr(f, name) for f in frames]
+            base[name] = np.asarray(
+                [getattr(f, name) for f in frames],
+                dtype="<i4" if name == "rssi" else "<u4",
+            )
+        base["noise_available"] = [f.noise_floor is not None for f in frames]
         base["noise_floor"] = [
             f.noise_floor if f.noise_floor is not None else np.nan for f in frames
         ]
@@ -162,6 +197,28 @@ def write_package(root, group, spec, cell, number, store, data, capture):
         data["cfr"][dest] = val[0] if single else val
         data["valid_mask"][dest] = True
         data["tone_mask"][dest] = True
+        table = capture["events"]
+        offset = len(table)
+        contributions = [events[j] for j in choice["indices"]]
+        table.resize(offset + len(contributions), axis=0)
+        table[offset:] = np.array(
+            [
+                (
+                    location[0],
+                    cell["column"],
+                    di,
+                    0 if single else no,
+                    e["source_index"][role],
+                    e["seq"],
+                    e["tx_us"],
+                    weight,
+                )
+                for no, (e, weight) in enumerate(
+                    zip(contributions, choice["weights"], strict=True)
+                )
+            ],
+            dtype=table.dtype,
+        )
         capture["sources"][location] = encode(
             {
                 **cell,
@@ -173,6 +230,8 @@ def write_package(root, group, spec, cell, number, store, data, capture):
                     events[j]["source_index"][role] for j in choice["indices"]
                 ],
                 "weights": choice["weights"],
+                "raw_rows": [raw_rows[e["source_index"][role]] for e in contributions],
+                "event_offset": offset,
             }
         )
 
@@ -195,8 +254,8 @@ def export(store, path, snapshot, meta, progress):
             **meta,
         }.items():
             f["meta"][key] = val
-        f["scene"] = encode(snapshot["scene"])
-        f["manifest"] = encode(snapshot)
+        f["scene/descriptor"] = encode(snapshot["scene"])
+        f["manifest/descriptor"] = encode(snapshot)
         f["processing"]["recipe"] = encode(spec["recipe"])
         f["processing"].attrs["version"] = processing.VERSION
         for gid, g in snapshot["groups"].items():
@@ -227,3 +286,42 @@ def export(store, path, snapshot, meta, progress):
                 != expected
             ):
                 raise ValueError("输出有效掩码不一致")
+    verify_boundaries(store, path, snapshot)
+
+
+def verify_boundaries(store, path, snapshot):
+    from .reader import Slice, describe, read_slice
+
+    meta = describe(path)
+    spec = snapshot["spec"]
+    for gid, g in snapshot["groups"].items():
+        n = len(g["cells"])
+        if not n:
+            continue
+        for i in sorted({0, n - 1, int(sha256(gid.encode()).hexdigest(), 16) % n}):
+            c = g["cells"][i]
+            _, v, _, _ = extract(store, g, c, spec)
+            output = v[6]
+            for ri, role in enumerate(spec["roles"]):
+                idx = {"sample": c["row"], "tx": c["column"]}
+                if spec["layout"] == "independent":
+                    idx = {"link": i * len(spec["roles"]) + ri}
+                elif len(spec["roles"]) > 1:
+                    idx["role"] = ri
+                last = len(output[role]) - 1
+                if "snapshot" in g["axes"]:
+                    idx["snapshot"] = last
+                point = read_slice(
+                    path, meta, Slice(group_id=gid, signal="processed", indices=idx)
+                )
+                p = point["provenance"]
+                if (
+                    p["package_id"] != c["package_id"]
+                    or p["role"] != role
+                    or not all(point["valid_mask"])
+                    or not np.array_equal(
+                        output[role][last],
+                        np.array(point["real"]) + 1j * np.array(point["imag"]),
+                    )
+                ):
+                    raise ValueError("回读值与源包不符 · " + c["package_id"])

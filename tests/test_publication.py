@@ -141,6 +141,14 @@ def test_publish(hub, layout, strategy, shape):
         g = next(iter(f["groups"].values()))
         assert g["dataset/cfr"].shape == shape
         assert list(f["packages"]) == [b.pid]
+        assert json.loads(f["manifest/descriptor"][()])["selected"] == 1
+        assert g["frequency/frequencies_hz"].dtype == np.float64
+        assert g["frequency/subcarrier_indices"].dtype == np.int32
+        assert len(g["capture/events"]) == (2 if strategy == "manual" else 200)
+        for channel in f["packages"][b.pid]["items"].values():
+            assert channel["cfr_raw"].shape[1] == 242
+            assert channel["source_index"].dtype == np.uint32
+            assert channel["official_mask"][:].sum() == 100
         assert g["dataset/valid_mask"][:].sum() == (
             200 if strategy == "sequence" else 2
         )

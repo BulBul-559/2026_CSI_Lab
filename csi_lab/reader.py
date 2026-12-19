@@ -228,7 +228,14 @@ def describe(path, external=False):
         if not sim:
             result.update(
                 recipe=json.loads(doc(f, "processing/recipe")),
-                scene=json.loads(doc(f, "scene")),
+                scene=json.loads(
+                    doc(
+                        f,
+                        "scene/descriptor"
+                        if isinstance(child(f, "scene"), h5py.Group)
+                        else "scene",
+                    )
+                ),
                 completeness=doc(f, "meta/completeness"),
                 note=doc(f, "meta/note"),
             )
@@ -318,12 +325,19 @@ def read_slice(path, meta, q):
             coordinates.update(tx=info["arrival"]["tx"], rx=info["item"]["placement"])
             pid = info["package_id"]
             package = child(child(f, "packages"), pid)
-            item = child(package, info["item"]["item_id"])
+            current = "items" in package
+            item = child(
+                child(package, "items") if current else package, info["item"]["item_id"]
+            )
+            raw_field = "cfr_raw" if current else "cfr"
+            if current:
+                info["source_indices"] = info["contributors"]
+                info["contributors"] = info["raw_rows"]
             info["review"] = json.loads(doc(package, "review"))
             info["quality"] = json.loads(doc(child(f, "quality"), pid))
-            info["raw_count"] = child(item, "cfr").shape[0]
+            info["raw_count"] = child(item, raw_field).shape[0]
             if raw:
-                samples = child(item, "cfr")
+                samples = child(item, raw_field)
                 idx = (interval(q, "event", info["raw_count"]),)
                 if q.processing.template:
                     p = child(child(f, "processing"), pid)
@@ -352,7 +366,7 @@ def read_slice(path, meta, q):
             )
         elif raw:
             valid = child(item, "valid_mask")[idx]
-            for name in ("seq", "tx_us", "rssi", "drops"):
+            for name in ("seq", "tx_us", "rssi", "drops", "source_index"):
                 info[name] = np.atleast_1d(child(item, name)[idx]).tolist()
         else:
             valid = at(g, "dataset/valid_mask")[idx]
