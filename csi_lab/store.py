@@ -56,7 +56,7 @@ class Store:
         self.writer = Lock()
         self.owner = None
 
-    def start(self):
+    def acquire(self):
         if self.owner:
             raise RuntimeError("Hub already started")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -75,6 +75,9 @@ class Store:
             f.close()
             raise RuntimeError("数据目录已被占用或不能锁定") from exc
         self.owner = f
+
+    def start(self):
+        self.acquire()
         try:
             for d in ("objects", "staging", "exports", "backups"):
                 (self.root / d).mkdir(exist_ok=True)
