@@ -136,6 +136,16 @@ def cycle(c, task, retry=True):
             )["frames"]
         prev = result["package_id"]
         path = "packages/" + prev
+        preview = checked(
+            c.post(
+                path + "/preview",
+                json={
+                    "strategy": "auto",
+                    "processing": {"align": True, "slope": True, "template": True},
+                },
+            )
+        )
+        assert preview["event"]["window_no"] and len(preview["links"]) == 2
         for base in ["sessions/" + sid, path]:
             for mode in ("polar", "iq", "cir", "pdp"):
                 resp = c.get(

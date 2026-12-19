@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from . import (
     __version__,
     access,
+    analysis,
     archive,
     control,
     nodes,
@@ -179,6 +180,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
 
     for module in (
         access,
+        analysis,
         projects,
         scenes,
         plans,

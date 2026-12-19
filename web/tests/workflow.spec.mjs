@@ -165,6 +165,13 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await evidence();
   await click("整组通过");
   await expect(page.getByText("已通过", { exact: true })).toBeVisible();
+  await expect(page.getByText("原始频响稳定性")).toBeVisible();
+  await page.getByText("后处理预览 · 对照原始频响").click();
+  await page.getByLabel("包序位").fill("25");
+  await page.getByLabel("模板补偿").check();
+  await click("计算对照");
+  await expect(page.getByText(/发射序号 #24/)).toBeVisible();
+  await expect(page.locator(".profiles .response")).toHaveCount(2);
   await expect(wave.locator("#common")).toHaveText("100 对");
   await page.screenshot({
     path: info.outputPath("capture.png"),

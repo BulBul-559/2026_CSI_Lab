@@ -6,11 +6,11 @@ from dataclasses import dataclass
 
 from pydantic import Field
 
-from . import objects
+from . import objects, processing
 from .frames import index_events, unpack
 from .http import Body, Label, Problem, find, require
 from .recording import active_run, progress
-from .store import emit, encode, now, one, rows
+from .store import emit, encode, now, one, rows, uid
 
 
 @dataclass(frozen=True)
@@ -322,6 +322,20 @@ def seal(store, key):
         },
     }
     record = objects.install(store, encode(manifest).encode(), "application/json")
+    profiles = {}
+    for item in items:
+        role = item["role"]
+        selected = [
+            lanes[role][evt["source_index"][role]]
+            for evt in index["events"]
+            if evt["window_no"]
+        ]
+        profile = processing.metrics(selected, radio)
+        profile.update(
+            excluded=len(index["excluded"][role]),
+            end=json.loads(item["summary"] or "null"),
+        )
+        profiles[role] = encode(profile)
     terminal = run["intent"] or ("failed" if errors else "completed")
     status = "pending_review" if terminal == "completed" else "incomplete"
     with store.transaction(True) as cx:
@@ -341,6 +355,17 @@ def seal(store, key):
         for item in items:
             role = item["role"]
             valid = len(lanes[role]) - len(index["excluded"][role])
+            cx.execute(
+                "INSERT INTO quality VALUES(?,?,?,?,?,?)",
+                (
+                    uid(),
+                    item["item_id"],
+                    record.sha256,
+                    processing.VERSION,
+                    now(),
+                    profiles[role],
+                ),
+            )
             cx.execute(
                 "UPDATE item SET valid_count=?,unmatched_count=?,missing_reason=? WHERE item_id=?",
                 (valid, valid - index["matched"], errors.get(role), item["item_id"]),

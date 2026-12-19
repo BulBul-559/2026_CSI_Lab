@@ -5,9 +5,9 @@ from typing import Literal
 
 from fastapi import APIRouter, Query, Request
 
-from .archive import chunks
+from .archive import chunks, read_lane
 from .frames import unpack
-from .http import Body, Change, Label, command, find, match, read, require
+from .http import Body, Change, Label, Problem, command, find, match, read, require
 from .objects import load
 from .store import encode, now, one, rows, uid
 
@@ -19,6 +19,7 @@ class Decision(Body):
     reason: str = ""
     prior_review_id: Label | None = None
     evidence: dict[Label, Label]
+    quality_ids: dict[Label, Label] | None = None
 
 
 def item_info(cx, key):
@@ -207,6 +208,27 @@ def frames(
     }
 
 
+@router.get("/packages/{key}/quality")
+def quality(request: Request, key: str):
+    with read(request) as (cx, _):
+        pkg = package_info(cx, key)
+        index = index_for(request.app.state.store, cx, key)
+        reports = rows(
+            cx,
+            """SELECT q.*,i.role FROM item i JOIN quality q USING(item_id)
+          WHERE i.package_id=? ORDER BY q.quality_id DESC""",
+            key,
+        )
+        for r in reports:
+            r["metrics"] = json.loads(r["metrics"])
+        return {
+            "items": reports,
+            "sequence_gaps": index["sequence_gaps"],
+            "matched": pkg["matched"],
+            "selected": index["selected"],
+        }
+
+
 @router.get("/packages/{key}/reviews")
 def reviews(request: Request, key: str):
     with read(request) as (cx, _):
@@ -215,11 +237,36 @@ def reviews(request: Request, key: str):
         )
         for review in items:
             review["evidence"] = json.loads(review["evidence"])
+            review["quality_ids"] = dict(
+                cx.execute(
+                    "SELECT item_id,quality_id FROM review_quality WHERE review_id=?",
+                    (review["review_id"],),
+                )
+            )
         return {"items": items}
 
 
 @router.post("/packages/{key}/reviews")
 def review(request: Request, key: str, data: Decision):
+    if data.decision == "accepted":
+        store = request.app.state.store
+        with read(request) as (cx, _):
+            pkg = package_info(cx, key)
+            require(pkg["manifest_asset_id"], 409, "NOT_SEALED", "尚未封存")
+            try:
+                load(store, find(cx, "asset", pkg["manifest_asset_id"]))
+                index_for(store, cx, key)
+                for item in pkg["items"]:
+                    require(
+                        len(read_lane(store, chunks(cx, item["item_id"])))
+                        == item["record_count"],
+                        409,
+                        "CORRUPT",
+                        "归档计数不符",
+                    )
+            except (ValueError, OSError) as exc:
+                raise Problem(409, "CORRUPT", "原始档案校验失败，无法通过审核") from exc
+
     def apply(cx, who):
         pkg = package_info(cx, key)
         match(request, pkg)
@@ -267,6 +314,25 @@ def review(request: Request, key: str, data: Decision):
                 encode(data.evidence),
                 now(),
             ),
+        )
+        quality_ids = dict(
+            cx.execute(
+                """SELECT q.item_id,q.quality_id FROM quality q JOIN item i USING(item_id)
+        WHERE i.package_id=? ORDER BY q.quality_id""",
+                (key,),
+            )
+        )
+        require(
+            data.quality_ids is None or quality_ids == data.quality_ids,
+            409,
+            "QUALITY_CHANGED",
+            "请刷新核对质检结果",
+        )
+        for item_id, qid in quality_ids.items():
+            cx.execute("INSERT INTO review_quality VALUES(?,?,?)", (rid, item_id, qid))
+        cx.execute(
+            "UPDATE station SET version=version+1,updated_at=? WHERE station_id=?",
+            (now(), pkg["station_id"]),
         )
         cx.execute(
             "UPDATE package SET status=?,version=version+1 WHERE package_id=?",

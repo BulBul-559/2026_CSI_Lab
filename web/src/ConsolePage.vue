@@ -12,6 +12,10 @@ import {
 import { api, action, busy, error, type Site } from "./api";
 import type { Task, Stop, Device, Mode } from "./planning";
 import Waves from "./Waves.vue";
+import Quality, { type Report } from "./Quality.vue";
+import ProcessPreview from "./ProcessPreview.vue";
+const reports = ref<Report[]>([]),
+  gaps = ref(0);
 import ObserveForm from "./ObserveForm.vue";
 
 const props = defineProps<{ stationId?: string }>();
@@ -148,12 +152,15 @@ async function selectGroup(id?: string) {
     group.value = undefined;
     return;
   }
-  const [g, r] = await Promise.all([
+  const [g, r, q] = await Promise.all([
     api<Group>("packages/" + id),
     api("packages/" + id + "/reviews"),
+    api("packages/" + id + "/quality"),
   ]);
   if (n !== serial || !alive) return;
   group.value = g;
+  reports.value = q.items;
+  gaps.value = q.sequence_gaps;
   log.value = r.items;
   evidence.value = {};
   reason.value = "";
@@ -327,6 +334,9 @@ function decide(decision: string) {
       prior_review_id: log.value.at(-1)?.review_id || null,
       reason: reason.value.trim(),
       evidence: evidence.value,
+      quality_ids: Object.fromEntries(
+        reports.value.map((q) => [q.item_id, q.quality_id]),
+      ),
     };
     await api("packages/" + g.package_id + "/reviews", args, "POST", g.version);
     await refresh();
@@ -505,6 +515,13 @@ function decide(decision: string) {
         >
       </div>
       <template v-if="group">
+        <Quality v-if="reports.length" :reports="reports" :gaps="gaps" />
+        <ProcessPreview
+          v-if="group.status !== 'incomplete'"
+          :key="group.package_id"
+          :id="group.package_id"
+          :total="group.target_count"
+        />
         <div class="line">
           <label v-for="i in group.items" :key="i.item_id" class="position">
             {{ i.role }} · 有效 {{ i.valid_count }} / 实收 {{ i.record_count }}
