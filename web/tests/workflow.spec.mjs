@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { existsSync } from "node:fs";
 test("PC-A 项目、场景与点位", async ({ page }, info) => {
+  test.setTimeout(100000);
   const errors = [];
   page.on("pageerror", (err) => errors.push(err.message));
   page.on("response", (res) => {
@@ -19,6 +20,22 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await expect(page.locator("code")).toHaveText(/^[a-zA-Z0-9_-]{24}$/);
   await page.locator(".dialog .row button").first().click();
   await expect(page.locator("code")).toHaveCount(0);
+  await click("观测");
+  await page
+    .locator("label")
+    .filter({ hasText: "接收" })
+    .locator("select")
+    .selectOption("0");
+  await click("开始观测");
+  const wave = page.frameLocator('iframe[title="CSI 波形"]');
+  await expect(wave.locator(".stats").first()).toContainText("-43 dBm", {
+    timeout: 9000,
+  });
+  await click("暂停显示");
+  await click("继续显示");
+  await click("停止会话");
+  await expect(page.getByText("设备已停发")).toBeVisible();
+  await click("返回");
   await click("新建项目");
   await page.getByLabel("项目名称").fill("静态信道测试");
   await page.getByPlaceholder("例如 教四 115").fill("教四 115");
@@ -114,5 +131,48 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await expect
     .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
     .toBeLessThanOrEqual(390);
+  await first.getByText("进入采集").click();
+  await click("连接任务设备");
+  const confirm = page.getByRole("checkbox", { name: /人员已离场/ });
+  await confirm.check();
+  await click("开始录制");
+  await expect(page.getByText("整组通过")).toBeVisible({ timeout: 20000 });
+  await page.reload();
+  await expect(page.getByText("待复核", { exact: true })).toBeVisible();
+  await expect(wave.locator("#common")).toHaveText("100 对");
+  await wave.locator("#mode").selectOption("pdp");
+  await expect(wave.locator("#pdpLegend")).toContainText("100 包");
+  await page.screenshot({
+    path: info.outputPath("mobile.png"),
+    fullPage: true,
+  });
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(390);
+  async function evidence() {
+    for (const r of ["A", "B"])
+      await page.getByPlaceholder(r + " 路判断依据").fill("信号核对");
+  }
+  await evidence();
+  await page.getByPlaceholder("拒收或修订原因").fill("复采演示");
+  await click("整组拒收");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await confirm.check();
+  await click("原站复采");
+  await expect(page.getByText("待复核", { exact: true })).toBeVisible({
+    timeout: 18000,
+  });
+  await evidence();
+  await click("整组通过");
+  await expect(page.getByText("已通过", { exact: true })).toBeVisible();
+  await expect(wave.locator("#common")).toHaveText("100 对");
+  await page.screenshot({
+    path: info.outputPath("capture.png"),
+    fullPage: true,
+  });
+  await click("停止会话");
+  await expect(page.getByText("设备已停发")).toBeVisible();
+  await page.getByText("下一站", { exact: true }).click();
+  await expect(page.getByText("第 2 站")).toBeVisible();
   expect(errors).toEqual([]);
 });

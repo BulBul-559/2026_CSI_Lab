@@ -3,7 +3,7 @@
 import json
 from typing import Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from pydantic import Field
 
 from .geometry import XYZ
@@ -296,22 +296,24 @@ def history(
     station_id: str | None = None,
     state: str | None = None,
     before: str | None = None,
+    limit: int = Query(50, ge=1, le=50),
 ):
     with read(request) as (cx, _):
         data = rows(
             cx,
             """SELECT run_id FROM run WHERE (? IS NULL OR station_id=?) AND (? IS NULL OR state=?)
-        AND (? IS NULL OR run_id<?) ORDER BY run_id DESC LIMIT 51""",
+            AND (? IS NULL OR run_id<?) ORDER BY run_id DESC LIMIT ?""",
             station_id,
             station_id,
             state,
             state,
             before,
             before,
+            limit + 1,
         )
         return {
-            "items": [run_info(cx, r["run_id"]) for r in data[:50]],
-            "next_cursor": data[49]["run_id"] if len(data) > 50 else None,
+            "items": [run_info(cx, r["run_id"]) for r in data[:limit]],
+            "next_cursor": data[limit - 1]["run_id"] if len(data) > limit else None,
         }
 
 

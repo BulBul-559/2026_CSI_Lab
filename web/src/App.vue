@@ -29,6 +29,15 @@ import SceneEditor from "./SceneEditor.vue";
 import Terminals from "./Terminals.vue";
 const Room = defineAsyncComponent(() => import("./Room.vue"));
 const Jobs = defineAsyncComponent(() => import("./Jobs.vue"));
+const ConsolePage = defineAsyncComponent(() => import("./ConsolePage.vue"));
+const route = ref(location.hash);
+window.addEventListener("hashchange", () => {
+  route.value = location.hash;
+  error.value = "";
+});
+function observe() {
+  location.hash = "#observe";
+}
 const planning = ref(false);
 const code = ref(""),
   terminal = ref("PC-A"),
@@ -79,6 +88,7 @@ function enter() {
   });
 }
 function home() {
+  location.hash = "";
   planning.value = false;
   project.value = undefined;
   scene.value = undefined;
@@ -155,6 +165,9 @@ function addPerson() {
       <Activity /> CSI <strong>Lab</strong></button
     ><span class="divider"></span><span>静态信道采集</span>
     <div class="grow"></div>
+    <button v-if="who" class="watchBtn" @click="observe">
+      <Activity />观测
+    </button>
     <span class="status"><i /> PC-A · Hub</span>
     <button v-if="who" class="person" @click="account = true">
       <UserRound />{{ who.display_name }}
@@ -237,7 +250,12 @@ function addPerson() {
     </div>
   </main>
   <template v-else>
-    <main v-if="!project" class="library">
+    <ConsolePage
+      v-if="/^#(observe|station\/[\da-f-]{36})$/.test(route)"
+      :key="route"
+      :stationId="route.split('/')[1]"
+    />
+    <main v-else-if="!project" class="library">
       <div class="row">
         <div>
           <div class="eyebrow">WORKSPACE</div>

@@ -188,6 +188,12 @@ function revise() {
       </div>
       <p>{{ v.instruction }} {{ v.skip_reason }}</p>
       <span class="grow" />
+      <a
+        v-if="active && !v.skip_reason"
+        class="launch"
+        :href="'#station/' + v.station_id"
+        >进入采集</a
+      >
       <button
         v-if="active"
         class="link"

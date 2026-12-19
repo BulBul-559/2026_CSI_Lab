@@ -168,6 +168,27 @@ header.bar {
   color: white;
   padding-right: 0;
 }
+.watchBtn {
+  color: #7de1cf;
+  border: 1px solid #39606b;
+}
+.launch {
+  font-weight: 600;
+  color: var(--accent);
+}
+@media (max-width: 570px) {
+  header .status {
+    display: none;
+  }
+  header .person {
+    max-width: 26vw;
+    overflow: hidden;
+    justify-content: start;
+  }
+  header .watchBtn {
+    padding: 6px;
+  }
+}
 header button:hover {
   background: none;
   color: #68decd;

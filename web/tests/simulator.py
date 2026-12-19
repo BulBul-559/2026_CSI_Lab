@@ -1,0 +1,106 @@
+"""Run only inside the temporary Playwright Hub. No device access."""
+
+import secrets
+import threading
+from contextlib import contextmanager
+
+from fastapi.testclient import TestClient
+
+from csi_lab.agent import Agent
+from csi_lab.frames import Frame
+from csi_lab.nodes import node_app
+from csi_lab.store import digest, now, uid
+
+
+class Boards:
+    bridge = None
+
+    def __init__(self):
+        self.tele = {}
+        self.rows = []
+
+    def configure(self, p, observation):
+        self.close()
+        cfg = p["config"]
+        self.packet = [
+            Frame(
+                i,
+                i,
+                i * 10000,
+                0,
+                None,
+                cfg["fmt"],
+                cfg["channel"],
+                cfg["secondary"],
+                0,
+                -43,
+                -96,
+                b"\x05\x14" * (cfg["length"] // 2),
+            ).wire()
+            for i in range(100)
+        ]
+        if observation and "B" not in p["devices"]:
+            self.rows = self.packet
+        return {
+            r: {
+                **p["devices"][r],
+                "channel": cfg["channel"],
+                "mode_id": cfg["mode_id"],
+                "count": 0,
+            }
+            for r in p["assigned_roles"]
+        }
+
+    def transmit(self, target):
+        self.rows = self.packet
+
+    def read(self):
+        batch, self.rows = self.rows, []
+        return {"A": batch} if batch else {}
+
+    def drain(self, c, append, alive):
+        append(self.read())
+        append({"B": self.packet})
+        return {"B": {"cache_count": len(self.packet)}}
+
+    def close(self):
+        self.rows = []
+
+
+@contextmanager
+def simulate(store):
+    token = secrets.token_urlsafe()
+    node = uid()
+    with store.transaction(True) as cx:
+        cx.execute(
+            "INSERT INTO node(node_id,name,token_hash,created_at) VALUES(?,?,?,?)",
+            (node, "模拟节点", digest(token), now()),
+        )
+    with TestClient(node_app(store), base_url="https://localhost/node/v1/") as c:
+        c.headers["Authorization"] = "Bearer " + token
+
+        def call(path, data, headers=None, method="POST"):
+            kw = {"content": data} if isinstance(data, bytes) else {"json": data}
+            result = c.request(method, path, headers=headers, **kw)
+            result.raise_for_status()
+            return result.json()
+
+        boards = [
+            {
+                "firmware_id": i,
+                "port": f"SIM{i}",
+                "hardware_id": f"board-{i}",
+                "path": "cache" if i == 1 else "usb",
+                "cache_capacity": 128 if i == 1 else None,
+            }
+            for i in range(3)
+        ]
+        node = Agent(call, node, boards, Boards())
+        thread = threading.Thread(target=node.run)
+        thread.start()
+        try:
+            yield
+        finally:
+            node.exit.set()
+            thread.join(6)
+            assert not thread.is_alive() and not node.failure

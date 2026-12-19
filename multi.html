@@ -109,7 +109,8 @@ footer{display:flex;justify-content:space-between;gap:8px 20px;flex-wrap:wrap;ma
 </main>
 <div id="tip" hidden></div>
 <script>
-if(location.pathname==='/live'){
+const hubPlot=location.pathname.startsWith('/api/v1/'), replay=hubPlot&&location.pathname.includes('/packages/')
+if(location.pathname==='/live'||hubPlot){
  document.querySelectorAll('header,main>section.controls,#hint').forEach(el=>el.hidden=true)
  document.querySelector('#space strong').textContent='外置 A − 外置 B · 同包相位差'
  const css=document.createElement('style')
@@ -208,7 +209,8 @@ $('#spaceGrid').innerHTML=spatialTitles.map((t,i)=>{
 const spatialCards=items('#spaceGrid section')
 items('#space input').forEach((box,i)=>box.onchange=()=>{spatialCards[i].hidden=!box.checked})
 function drawSpatial(meta){
- const eligible=$('#mode').value!=='pdp'&&meta.settings[0]===2&&[1,6,11].includes(meta.settings[1])
+ const eligible=meta.links.length===2&&$('#mode').value!=='pdp'&&meta.settings[0]===2&&[1,6,11].includes(meta.settings[1])
+ if(hubPlot&&eligible)$('#space strong').textContent=meta.links.map(l=>l.name).join(' − ')+' · 同包相位差'
  $('#showSpace').hidden=!eligible
  $('#space').hidden=!eligible||!enabled('showSpace')
  if($('#space').hidden)return
@@ -380,7 +382,7 @@ function draw(meta,pixels){
  meta.receivers.forEach((r,i)=>{
   items('.port')[i].textContent=meta.links[i].fmt+(r.live||paused?'':' · 等待数据')
   const signal=signalValues(r).map(([label,v])=>'<span title="'+signalHint+'">'+label+' <b>'+v+'</b></span>').join('')
-  items('.stats')[i].innerHTML='<span>近 2 秒 <b>'+r.packets.toLocaleString()+' 包</b></span>'+signal+'<span>板端丢弃 <b>'+r.drops+'</b></span><span>CRC 错误 <b>'+r.bad+'</b></span>'
+  items('.stats')[i].innerHTML='<span>近 2 秒 <b>'+r.packets.toLocaleString()+' 包</b></span>'+signal+'<span>板端丢弃 <b>'+r.drops+'</b></span>'+(r.bad==null?'':'<span>CRC 错误 <b>'+r.bad+'</b></span>')
   if(continuous)items('.stats')[i].insertAdjacentHTML('beforeend','<span>显示补齐 <b>'+sources[i].filter((v,j)=>v!==j).length+' 行</b></span>')
   if(packet){
    const rows=r.packetRows
@@ -425,18 +427,32 @@ canvases.forEach((c,i)=>{
   tip.hidden=false;tip.style.left=Math.max(0,Math.min(innerWidth-tip.offsetWidth-6,e.clientX+14))+'px';tip.style.top=e.clientY-50+'px'
  }
 })
+let frozen=false, previous='', endpoint=''
+if(hubPlot){
+ if(replay)$('#axis').value='packet'
+ $('#showSpace').setAttribute('aria-pressed','false')
+ change()
+ window.addEventListener('message', e=>{
+  if(e.source!==parent||e.origin!==location.origin||e.data?.type!=='plot')return
+  frozen=!!e.data.frozen;endpoint=e.data.end||'';generation++
+ })
+ new ResizeObserver(()=>parent.postMessage({type:'plot-height',height:document.querySelector('main').offsetHeight},location.origin)).observe(document.querySelector('main'))
+}
 async function poll(){
+ if(frozen||document.hidden&&hubPlot){setTimeout(poll,200);return}
  const g=generation, q=new URLSearchParams({mode:$('#mode').value,align:+enabled('align'),slope:+enabled('slope'),paired:+enabled('paired'),limit:$('#scale').value==='auto'?'':Math.min(3600,Math.max(1,Math.round($('#fixed input').valueAsNumber||120)))})
  try{
   if(!enabled('align'))q.delete('limit')
   q.set('axis',$('#axis').value)
   q.set('template',enabled('template')?'1':'0')
   q.set('spatial',enabled('showSpace')&&$('#mode').value!=='pdp'?'1':'0')
-  const res=await fetch('/api/frame?'+q,{method:'POST'})
+  if(replay&&endpoint)q.set('end',endpoint)
+  if(replay&&previous===String(q)){setTimeout(poll,150);return}
+  const res=hubPlot?await fetch('wave?'+q):await fetch('/api/frame?'+q,{method:'POST'})
   if(!res.ok)throw Error(res.status)
   const buf=new Uint8Array(await res.arrayBuffer()),split=buf.indexOf(10)
-  if(g===generation)draw(JSON.parse(new TextDecoder().decode(buf.subarray(0,split))),buf.subarray(split+1))
- }catch(e){$('#state').textContent='服务连接中断';$('#state').dataset.live=false}
+  if(g===generation){draw(JSON.parse(new TextDecoder().decode(buf.subarray(0,split))),buf.subarray(split+1));previous=String(q)}
+ }catch(e){$('#state').textContent='服务连接中断';$('#state').dataset.live=false;if(hubPlot){$('#error').textContent='波形读取中断，等待重连';$('#error').hidden=false}}
  setTimeout(poll,paused?450:105)
 }
 poll()

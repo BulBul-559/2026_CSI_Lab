@@ -136,6 +136,12 @@ def cycle(c, task, retry=True):
             )["frames"]
         prev = result["package_id"]
         path = "packages/" + prev
+        for base in ["sessions/" + sid, path]:
+            for mode in ("polar", "iq", "cir", "pdp"):
+                resp = c.get(
+                    base + "/wave?spatial=1&axis=packet&template=1&mode=" + mode
+                )
+                assert resp.status_code == 200 and b'"paired": ' in resp.content
         events = checked(c.get(path + "/events"))
         assert events["matched"] >= 100
         evidence = {}

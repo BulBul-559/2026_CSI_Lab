@@ -88,6 +88,7 @@ class Window:
         self.lock = Lock()
         self.version = (0, "")
         self.lanes = {}
+        self.references = {}
 
     def put(self, b, frames):
         with self.lock:
@@ -98,11 +99,14 @@ class Window:
             if version != self.version:
                 self.version = version
                 self.lanes.clear()
+                self.references.clear()
             lane = self.lanes.setdefault(b.role, deque(maxlen=4096))
             instant = now()
             for cursor, row in enumerate(frames, b.first):
                 if not lane or cursor > lane[-1][0]:
                     lane.append((cursor, instant, row))
+                    if not row[7]:
+                        self.references.setdefault(b.role, row)
 
     def get(self, ctx, after, limit):
         with self.lock:
@@ -117,6 +121,7 @@ class Window:
                     break
                 items.append(record)
             items.reverse()
+            ref = self.references.get(ctx["role"]) if lane else None
         gap = any(r[0] != p[0] + 1 for p, r in itertools.pairwise(items))
         if after is not None and items:
             gap |= items[0][0] != after + 1
@@ -126,4 +131,5 @@ class Window:
             "display_gap": gap,
             "received_at": items[-1][1] if items else None,
             "frames": [r[2] for r in items],
+            "reference": ref,
         }

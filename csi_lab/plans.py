@@ -646,7 +646,12 @@ def station_info(cx, key):
 @router.get("/stations/{key}")
 def view_station(request: Request, key: str):
     with read(request) as (cx, _):
-        return station_info(cx, key)
+        s = station_info(cx, key)
+        task = detail_task(cx, s["task_id"])
+        tx = find(cx, "tx_site", task["tx_site_id"])
+        s["tx"] = {"code": tx["code"], "xyz_m": [tx[k] for k in "xyz"]}
+        s["task"] = task
+        return s
 
 
 @router.post("/stations/{key}/skip")

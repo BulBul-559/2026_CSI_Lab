@@ -19,6 +19,7 @@ from . import (
     nodes,
     packages,
     plans,
+    plots,
     projects,
     radio,
     recording,
@@ -184,6 +185,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
         radio,
         recording,
         packages,
+        plots,
         nodes,
         control,
     ):

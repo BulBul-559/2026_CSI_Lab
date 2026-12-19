@@ -1,7 +1,6 @@
 """Run the built UI against a single-use loopback Hub and an empty archive."""
 
 import os
-from pathlib import Path
 import secrets
 import socket
 import subprocess
@@ -9,12 +8,15 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 import uvicorn
 
 web = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(web.parent))
-from csi_lab.app import create_app  # noqa: E402
+from simulator import simulate
+
+from csi_lab.app import create_app
 
 
 def run():
@@ -40,11 +42,18 @@ def run():
                 time.sleep(0.05)
             else:
                 raise TimeoutError("Hub startup")
-            return subprocess.run(
-                ["node", "node_modules/@playwright/test/cli.js", "test", *sys.argv[1:]],
-                cwd=web,
-                env={**os.environ, "LAB_TEST_URL": url, "LAB_TEST_CODE": code},
-            ).returncode
+            with simulate(server.config.app.state.store):
+                return subprocess.run(
+                    [
+                        "node",
+                        "node_modules/@playwright/test/cli.js",
+                        "test",
+                        *sys.argv[1:],
+                    ],
+                    cwd=web,
+                    check=False,
+                    env={**os.environ, "LAB_TEST_URL": url, "LAB_TEST_CODE": code},
+                ).returncode
         finally:
             server.should_exit = True
             thread.join()
