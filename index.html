@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>双路 CSI · C5 接收阵列</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--ink:#e6eef7;--dim:#9bacbf;--line:#2b3b4d;--mint:#78e6ca;--panel:#121e2b}
+body{margin:0;background:#0a121c;color:var(--ink);font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1560px;margin:auto;padding:24px clamp(10px,3.3vw,54px)}
+header,.bar,.row,.controls,.axis,.stats,.right{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.bar,.row,.axis{justify-content:space-between}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,2vw,32px);letter-spacing:.03em}h2{font-size:17px}
+p,.dim,.stats,footer{color:var(--dim)}
+strong,b{color:var(--ink)}
+#state{color:var(--mint)}#state:before{content:"";display:inline-block;width:8px;height:8px;margin-right:8px;border-radius:50%;background:currentColor}
+#state[data-live="false"]{color:#ffbf85}
+button,input,select{font:inherit;color:inherit;background:#162332;border:1px solid #3a4c60;padding:6px 12px;border-radius:7px}
+button,select{cursor:pointer}
+button:hover,select:hover{border-color:var(--mint)}
+button[aria-pressed=true],#pause{background:#163839;color:var(--mint);border-color:#396763}
+#pause{min-width:82px}
+input{width:72px;padding:6px}
+.bar{border-block:1px solid var(--line);margin:18px 0 14px;padding:12px 0}
+.controls{gap:7px}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
+.tag{font:600 13px Consolas,monospace;letter-spacing:.08em;color:var(--mint);margin-right:9px}
+article+article .tag{color:#87bcff}
+.stats{gap:6px 18px;margin:7px 0 14px;font-size:13px}
+figcaption{display:flex;align-items:center;justify-content:space-between;font-size:14px;margin:11px 0 6px;gap:4px;flex-wrap:wrap}
+.scale{font:12px Consolas,monospace;color:#bfd0df;display:flex;align-items:center;gap:6px}
+.scale i{display:inline-block;width:clamp(50px,9vw,144px);height:8px;border-radius:2px}
+figure{margin:0}
+.chart{display:grid;grid-template-columns:40px 1fr;position:relative}
+.vertical,.axis{font-size:12px;color:var(--dim)}
+.vertical{display:flex;flex-direction:column;justify-content:space-between;align-items:end;margin-right:8px}
+canvas{background:#273442;display:block;width:100%;height:clamp(178px,28vh,430px);image-rendering:pixelated}
+.axis{margin-left:40px;flex-wrap:nowrap;gap:0}
+footer{display:flex;justify-content:space-between;gap:8px 20px;flex-wrap:wrap;margin-top:13px;font-size:13px}
+#error{color:#ffb580;margin-bottom:10px}
+#tip{position:fixed;pointer-events:none;background:#080e17ef;border:1px solid #536a81;border-radius:7px;padding:8px 12px;font-size:13px}
+@media(max-width:850px){article{padding:10px}.pair{gap:8px}.stats{gap:4px 10px}main{padding-top:14px}}
+@media(max-width:600px){.pair{grid-template-columns:1fr}button,select{padding:6px 8px}body{font-size:13px}}
+</style>
+<main>
+<header>
+ <div><h1>双路 CSI 瀑布图</h1><p>S31 <span id="tx">COM8</span> 广播　·　信道 11　·　2462 MHz　·　20 MHz　·　L-LTF</p></div>
+ <div class="right"><b id="state" data-live="false">正在连接</b><button id="pause">暂停</button></div>
+</header>
+<div class="bar">
+ <div class="controls">
+ <select id="mode" aria-label="显示方式"><option value="polar">幅度与相位</option><option value="iq">I / Q</option></select>
+ <button id="align" aria-pressed="true">相位对齐</button>
+ <button id="slope" aria-pressed="true">去线性斜率</button>
+ <button id="paired" aria-pressed="true">仅看同包</button>
+ <span id="range"><select id="scale" aria-label="相位色标"><option value="auto">自动色标</option><option value="fixed">固定色标</option></select>
+ <label id="fixed" hidden>± <input type="number" min="1" max="3600" value="120" aria-label="相位上限"> °</label></span>
+ </div>
+ <div class="right dim"><span>发包 <strong id="period">—</strong></span><span>近 2 秒配对 <strong id="common">—</strong></span></div>
+</div>
+<div id="error" role="alert" hidden></div>
+<div class="pair"></div>
+<footer><span>横轴为子载波索引，纵轴为距最新报文的时间（ms）。每行 10 ms，灰色表示 DC 或无有效数据。</span><span id="note"></span></footer>
+</main>
+<div id="tip" hidden></div>
+<script>
+const $=s=>document.querySelector(s), items=s=>[...document.querySelectorAll(s)]
+const enabled=id=>$('#'+id).getAttribute('aria-pressed')==='true'
+const stops=[[68,1,84],[71,45,123],[59,82,139],[44,114,142],[33,145,140],[40,174,128],[94,201,98],[173,220,48],[253,231,37]]
+const lut=new Uint8ClampedArray(1024)
+for(let i=0;i<255;i++){
+ const x=i*8/254,j=Math.min(7,Math.floor(x))
+ lut.set([...stops[j].map((v,k)=>v+(stops[j+1][k]-v)*(x-j)),255],4*i)
+}
+lut.set([46,59,73,255],1020)
+const palette=new Uint32Array(lut.buffer)
+const plot='<figure><figcaption><b></b><span class="scale"><span></span><i></i><span></span></span></figcaption><div class="chart"><div class="vertical">'+[0,500,1000,1500,2000].map(v=>'<span>'+v+'</span>').join('')+'</div><canvas width="53" height="200"></canvas></div><div class="axis">'+['−26','−13','0','+13','+26'].map(v=>'<span>'+v+'</span>').join('')+'</div></figure>'
+$('.pair').innerHTML=['板载天线','外置天线'].map((name,i)=>'<article><div class="row"><h2><span class="tag">RX 0'+(i+1)+'</span>C5 · '+name+'</h2><span class="port dim">—</span></div><div class="stats"></div>'+plot+plot+'</article>').join('')
+items('.scale i').forEach(i=>i.style.background='linear-gradient(90deg,'+stops.map(c=>'rgb('+c+')').join(',')+')')
+const plots=items('figure'), canvases=items('canvas'), images=canvases.map(c=>c.getContext('2d').createImageData(53,200))
+let generation=0, paused=false, frame=null
+function change(){
+ generation++
+ $('#range').hidden=$('#mode').value==='iq'
+ $('#fixed').hidden=$('#scale').value!=='fixed'
+}
+for(const btn of items('button[aria-pressed]'))btn.onclick=()=>{
+ btn.setAttribute('aria-pressed',btn.getAttribute('aria-pressed')!=='true')
+ change()
+}
+items('select,input').forEach(e=>e.onchange=change)
+$('#pause').onclick=async()=>{
+ const res=await fetch('/api/'+(paused?'start':'pause'),{method:'POST'})
+ if(res.ok){paused=!paused;generation++}
+}
+function draw(meta,pixels){
+ paused=meta.paused
+ $('#pause').textContent=paused?'继续':'暂停'
+ $('#tx').textContent=meta.tx
+ $('#period').textContent=meta.period/1000+' ms'
+ $('#state').textContent=paused?'已暂停':meta.state
+ $('#state').dataset.live=!paused&&meta.state==='双路接收中'
+ $('#error').textContent=meta.error
+ $('#error').hidden=!meta.error
+ if(!meta.receivers){$('#common').textContent='—';return}
+ const iq=$('#mode').value==='iq', align=enabled('align'), slope=enabled('slope')
+ const names=iq?['I · 实部','Q · 虚部']:['相对幅度',align?(slope?'相位残差':'跨子载波相位'):'相位']
+ const units=iq?['','']:[' dB','°']
+ frame={meta,pixels,names,units}
+ $('#common').textContent=meta.paired.toLocaleString()+' 对'
+ $('#note').textContent=(enabled('paired')?'按发射序号与时间戳配对':'各路独立显示')+' · '+(align?'逐路对齐后取复均值':'相位及 I/Q 取每行末包')+(!iq&&align&&$('#scale').value==='auto'?' · 相位共用 P98 色标':'')
+ meta.receivers.forEach((r,i)=>{
+  items('.port')[i].textContent=r.port+(r.live||paused?'':' · 等待数据')
+  items('.stats')[i].innerHTML='<span>近 2 秒 <b>'+r.packets.toLocaleString()+' 包</b></span><span>RSSI <b>'+(r.rssi??'—')+' dBm</b></span><span>板端丢弃 <b>'+r.drops+'</b></span><span>CRC 错误 <b>'+r.bad+'</b></span>'
+ })
+ plots.forEach((el,i)=>{
+  const k=i%2, limit=meta.limits[k]
+  el.querySelector('b').textContent=names[k]
+  el.querySelector('.scale span:first-child').textContent='−'+limit
+  el.querySelector('.scale span:last-child').textContent='+'+limit+units[k]
+  const dest=new Uint32Array(images[i].data.buffer)
+  for(let j=0;j<dest.length;j++)dest[j]=palette[pixels[i*dest.length+j]]
+  canvases[i].getContext('2d').putImageData(images[i],0,0)
+ })
+}
+canvases.forEach((c,i)=>{
+ c.onmouseleave=()=>$('#tip').hidden=true
+ c.onmousemove=e=>{
+  if(!frame)return
+  const {meta,pixels,names,units}=frame,k=i%2,x=Math.min(52,Math.floor(e.offsetX*53/c.clientWidth)),y=Math.min(199,Math.floor(e.offsetY*200/c.clientHeight))
+  const tip=$('#tip'),vals=[k,k+2].map(j=>{
+   const v=pixels[j*10600+y*53+x]
+   return v===255?'—':((v-127)*meta.limits[k]/127).toFixed(2)+units[k]
+  })
+  tip.textContent='k = '+(x-26)+' · '+y*10+'–'+(y+1)*10+' ms · '+names[k]+' ≈ '+vals.join(' / ')
+  tip.hidden=false;tip.style.left=Math.max(0,Math.min(innerWidth-tip.offsetWidth-6,e.clientX+14))+'px';tip.style.top=e.clientY-50+'px'
+ }
+})
+async function poll(){
+ const g=generation, q=new URLSearchParams({mode:$('#mode').value,align:+enabled('align'),slope:+enabled('slope'),paired:+enabled('paired'),limit:$('#scale').value==='auto'?'':Math.min(3600,Math.max(1,Math.round($('input').valueAsNumber||120)))})
+ try{
+  const res=await fetch('/api/frame?'+q,{method:'POST'})
+  if(!res.ok)throw Error(res.status)
+  const buf=new Uint8Array(await res.arrayBuffer()),split=buf.indexOf(10)
+  if(g===generation)draw(JSON.parse(new TextDecoder().decode(buf.subarray(0,split))),buf.subarray(split+1))
+ }catch(e){$('#state').textContent='服务连接中断';$('#state').dataset.live=false}
+ setTimeout(poll,paused?450:105)
+}
+poll()
+</script></html>

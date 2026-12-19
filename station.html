@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSI 实验台 · 分布式采集</title>
+<style>
+:root{color-scheme:dark;--accent:#80e4c7;--line:#2a3c51;--muted:#99aec4}
+*{box-sizing:border-box}body{margin:0;background:#0b111b;color:#e7eef9;font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1540px;margin:auto;padding:24px 3vw}h1,h2,p{margin:0}h1{font-size:27px;letter-spacing:.5px}h2{font-size:17px;margin-bottom:12px}
+header,nav,.row,.spread,.form{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.spread,header{justify-content:space-between}.form{align-items:flex-end}header{margin-bottom:20px}
+small,label,p,.dim{color:var(--muted);font-size:14px}label{display:grid;gap:5px}b{font-weight:600}strong{color:var(--accent)}
+button,select,input{font:inherit;color:#e8f1fc;background:#0f1a28;border:1px solid #3c5067;border-radius:8px;padding:8px 12px;min-height:40px;max-width:100%}
+button{cursor:pointer;font-weight:600}button:disabled{opacity:.45;cursor:default}button:hover:not(:disabled),input:focus,select:focus{border-color:var(--accent)}
+.primary{background:var(--accent);color:#07232a;border-color:var(--accent)}.danger,#alert{color:#ffb395}
+nav{gap:4px}nav button{border:0;background:none;color:var(--muted)}nav button.on{background:#183638;color:var(--accent)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.box{background:#121e2d;border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px}
+#nodes{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:14px}#nodes>div{flex:1;min-width:235px;border-left:3px solid #4c918a;padding:4px 14px;background:#11202c;border-radius:4px}
+#nodes small{display:block}#alert{margin:12px 0}#notice{color:var(--accent)}#status{font-size:14px}
+[hidden]{display:none!important}iframe{display:block;width:100%;height:900px;border:0}
+input[type=number]{width:98px}input[type=text],select{width:180px}#note{width:100%}
+hr{border:0;border-top:1px solid var(--line);margin:16px 0}.coords{display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin-top:10px}
+.coords span{width:86px;line-height:40px}progress{width:100%;accent-color:var(--accent)}
+table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap}th,td{border-bottom:1px solid var(--line);padding:12px 10px}th{font-size:13px;color:var(--muted)}
+td button{padding:5px 10px;min-height:32px}#review{border-color:var(--accent)}#review p{margin-bottom:12px}
+@media(max-width:920px){.grid{grid-template-columns:1fr;gap:0}main{padding:16px}.box{padding:12px}.coords span{width:100%}input[type=number]{width:82px}}
+dialog{width:min(1100px,95vw);border:1px solid #405772;border-radius:16px;background:#101b29;color:#e7eef9;padding:22px}
+dialog::backdrop{background:#030710c9}dialog canvas{width:100%;height:clamp(150px,22vh,245px);display:block}
+dialog p{overflow-wrap:anywhere}#cursor{flex:1;min-width:100px;accent-color:var(--accent);padding:0}
+#packetInfo{font-variant-numeric:tabular-nums;margin:10px 0}
+tbody tr{cursor:pointer}tbody tr:hover{background:#192d41}tbody td:last-child{position:sticky;right:0;background:#121e2d}
+tbody td:last-child button:first-child{color:var(--accent);margin-right:7px}
+#preview{width:min(1280px,97vw);max-height:96vh;padding:18px 22px}
+#preview h2{margin:0}#preview button,#preview select{font-size:14px;min-height:34px;padding:6px 10px;width:auto}
+#preview .row{gap:7px}#preview button[aria-pressed=true]{background:#16413f;border-color:#397a70;color:var(--accent)}
+#summary{margin:9px 0}#charts>.row{margin:8px 0}#preview .grow{flex:1}
+#water{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:18px}
+.heat{position:relative;margin:4px 10px 23px 62px}
+.heat canvas{height:clamp(130px,21vh,270px);cursor:crosshair;image-rendering:pixelated}
+.heat .mark{position:absolute;left:0;right:0;border-top:2px solid white;box-shadow:0 1px 2px #0009;pointer-events:none}
+.heat span{position:absolute;font:12px Segoe UI;color:#b4c6da;white-space:nowrap;pointer-events:none}
+.heat .y{right:calc(100% + 6px);transform:translateY(-50%)}.heat .x{top:100%;transform:translateX(-50%)}
+.key{display:inline-block;width:88px;height:8px;border-radius:5px}
+#preview .spread{gap:6px}#packet{min-width:68px}#clockLabel{font-variant-numeric:tabular-nums}
+@media(max-width:650px){#preview{padding:12px}#cursor{min-width:65%}}
+#boards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0}
+#boards>div{border:1px solid var(--line);padding:14px;border-radius:10px;background:#0e1926}
+#boards small{display:block;line-height:1.9}
+#boards strong{font-size:13px}
+#boards .waiting{color:#ffbc7d}
+#routeInfo{margin-top:12px}
+#path{width:235px}
+</style>
+<dialog id="preview" aria-labelledby="previewName">
+<div class="spread"><h2 id="previewName">测点预览</h2><div class="row"><button id="pointBack">← 上一测点</button><select id="pointJump" aria-label="切换测点"></select><button id="pointNext">下一测点 →</button><button onclick="this.closest('dialog').close()">关闭</button></div></div>
+<p id="summary"></p><p id="previewMsg" role="status"></p>
+<div id="charts" hidden><hr>
+<div class="row">
+<button id="whole" aria-pressed="true">整段瀑布图</button><button id="detail" aria-pressed="false">单包曲线</button>
+<select id="timeAxis" aria-label="瀑布图纵轴"><option value="packet">逐包排列</option><option value="time">实际时间</option></select>
+<span class="grow"></span>
+<button id="align" aria-pressed="false">去公共相位</button><button id="slope" aria-pressed="false">去线性斜率</button>
+<button id="template" aria-pressed="false" title="仅 S31 发射、CH 1 / 6 / 11、HE SU、按帧选择 LTF">模板补偿</button>
+<button id="resetPhase">恢复原始相位</button>
+</div>
+<div class="row"><button id="play" class="primary">▶ 播放</button><select id="rate" aria-label="播放速度"><option value=".05">0.05×</option><option value=".1" selected>0.1×</option><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1">1×</option><option value="2">2×</option></select>
+<button id="prev">上一包</button><input type="range" id="cursor" min="1" aria-label="报文位置"><button id="next">下一包</button><b id="packet"></b><small id="clockLabel"></small></div>
+<div id="packetInfo" class="row"></div>
+<div id="water"></div>
+<div id="lines" hidden><b>相对幅度 · dB</b><canvas id="amp"></canvas>
+<b id="phaseTitle"></b><canvas id="angle"></canvas></div>
+<p id="legend"></p><p id="processing"></p>
+</div></dialog>
+<main>
+<header><div class="row"><h1>CSI 实验台</h1><span class="dim">分布式采集</span></div>
+<nav><button data-page="setup" class="on">设备与收发</button><button data-page="live">实时展示</button><button data-page="capture">测点采集</button><button data-page="data">采集记录</button></nav></header>
+<div class="box"><div class="spread"><b id="status">正在连接…</b><button id="stop" disabled>停止收发</button></div>
+<div id="links" class="row"></div><div id="progress" hidden><progress></progress><div class="spread"><strong></strong><button id="cancel">取消采集</button></div></div></div>
+<div id="alert" role="alert"></div><div id="notice" role="status"></div>
+<div id="review" class="box" hidden><h2>待确认测点</h2><p></p><div class="row"><button class="primary" id="save">保留并归档</button><button class="danger" id="discard">废弃</button></div></div>
+<section id="setup">
+<div class="box"><div class="spread"><h2>实验设备</h2><button id="probe">检测设备</button></div><div id="boards"></div><div id="nodes"></div><p>待机检测读取固件应答。无线发射状态根据有效 CSI 判断，未接串口的无线设备需启动实验后确认。</p></div>
+<div class="box"><h2>连接方式与收发配置</h2><div class="form">
+<label>连接方式<select id="path"><option value="usb">全有线 · USB-UART</option><option value="ethernet">全有线 · S31 RJ45</option><option value="air" selected>混合 · 无线发射</option><option value="burst">混合 · 无线接收缓存</option><option disabled>全无线 · 方案讨论</option></select></label>
+<label id="uplinkLabel" hidden>发射板控制<select id="uplink"><option value="usb">USB-UART</option><option value="ethernet">S31 RJ45</option></select></label>
+<label id="cacheLabel" hidden>无线缓存板<select id="cacheRx"></select></label>
+<label>发射板<select id="src"><option value="2">S31</option><option value="0">C5 外置 A</option><option value="1">C5 外置 B</option></select></label>
+<label>接收板<select id="rx"></select></label><label>实验信道<select id="ch"><option value="11">2.4 GHz · CH 11</option><option value="1">2.4 GHz · CH 1</option><option value="6">2.4 GHz · CH 6</option><option value="157">5 GHz · CH 157</option></select></label>
+<label>PHY 模式<select id="mode"></select></label><label>训练字段<select id="force"><option value="0">按帧选择</option><option value="1">强制 L-LTF</option></select></label>
+<label>发包间隔（ms）<input id="period" type="number" min=".5" max="100" step=".1" value="10"></label>
+<button class="primary" id="start">应用并开始</button></div>
+<p id="routeInfo"></p><hr><p>有线指板卡的控制与回传链路，CSI 探测报文仍通过 Wi-Fi 发送。短间隔可能丢包。所有页面关闭约 15 秒后自动停发，正在录制时等待完成或超时。</p></div>
+</section>
+<section id="live" hidden></section>
+<section id="capture" hidden><div class="grid">
+<div class="box"><h2>采集任务</h2><div class="form"><label>选择任务<select id="task"></select></label><button id="new">新建任务</button></div>
+<p id="base"></p><div id="create" hidden><hr><label>任务名称<input id="title" type="text" maxlength="80" placeholder="例如 会议室 A"></label><div id="bs"></div><br><button id="add">创建任务</button></div>
+<hr><p>所有坐标单位为米。任务固定一个发射位置，移动发射机后请新建任务。双路测点分别填写两根接收天线的坐标。</p></div>
+<div class="box"><h2>录制测点</h2><div class="form"><label>测点名称<input id="point" type="text" placeholder="例如 P01" maxlength="80"></label><label>每路包数<input id="n" type="number" min="1" max="5000" value="100"></label></div>
+<div id="pos0"></div><div id="pos1"></div><br><label>备注<input id="note" type="text" placeholder="可选，记录遮挡、朝向等情况" maxlength="500"></label><hr>
+<div class="row"><button class="primary" id="record">开始采集</button><small id="estimate"></small></div><p>只录制触发后实收的有效原始包，双路按同一发射报文配对。采满后请确认是否保留。</p></div></div></section>
+<section id="data" hidden><div class="box"><div class="spread"><h2>已保存测点</h2><select id="filter"></select></div><div style="overflow:auto"><table><thead><tr><th>任务 / 测点</th><th>BS（m）</th><th>接收位置（m）</th><th>无线配置</th><th>包数 / 跳号</th><th>采集时间</th><th>备注</th><th>原始数据</th></tr></thead><tbody></tbody></table></div><br><p id="count"></p><p>JSON 包含位置、配置和逐包原始 Q/I 字节（Base64），未应用显示模板、相位校正或补行。跳号按首尾发射序号计算。</p></div></section>
+</main>
+<script>
+const $=s=>document.querySelector(s), all=s=>[...document.querySelectorAll(s)]
+const names=['C5 外置 A','C5 外置 B','S31'], phys=['Legacy OFDM','HT20','HT40','VHT20','HE SU','HE DCM','HE ER SU','HE ER DCM','HT20 SGI','','','','HT40 SGI','VHT20 SGI','HE SU SGI','HE DCM SGI','HE ER SU SGI','HE ER DCM SGI']
+let state={},review,page='setup',busy=false,noticeTimer
+function say(s,err=false){clearTimeout(noticeTimer);$('#notice').textContent=s;$('#notice').style.color=err?'#ffb395':'';noticeTimer=setTimeout(()=>$('#notice').textContent='',5500)}
+async function api(op,d={}){
+ const r=await fetch('/'+op,{method:'POST',body:JSON.stringify(d)})
+ if(!r.ok)throw Error(await r.text())
+ return r.json()
+}
+function go(id){
+ page=id
+ all('main>section').forEach(el=>el.hidden=el.id!==id)
+ all('nav button').forEach(b=>b.classList.toggle('on',b.dataset.page===id))
+ if(id==='live'&&state.cfg&&!$('#live iframe')){
+  const frame=document.createElement('iframe');frame.src='/live';frame.title='CSI 实时图'
+  frame.onload=()=>new ResizeObserver(()=>frame.style.height=frame.contentDocument.querySelector('main').offsetHeight+30+'px').observe(frame.contentDocument.body)
+  $('#live').replaceChildren(frame)
+ }else if(id!=='live'||!state.cfg)$('#live').textContent='请先在「设备与收发」开始实验。'
+}
+all('nav button').forEach(b=>b.onclick=()=>go(b.dataset.page))
+function opts(sel,arr){
+ const el=$(sel),prev=el.value,tag=JSON.stringify(arr)
+ if(el.dataset.tag===tag)return
+ el.dataset.tag=tag;el.replaceChildren(...arr.map(([v,t])=>new Option(t,v)))
+ if(arr.some(([v])=>String(v)===prev))el.value=prev
+}
+function config(){
+ const path=$('#path').value,burst=path==='burst'
+ $('#uplinkLabel').hidden=$('#cacheLabel').hidden=!burst
+ if(path==='ethernet')$('#src').value='2'
+ $('#src').disabled=path==='ethernet'
+ const src=+$('#src').value
+ $('#uplink').lastElementChild.disabled=src!==2
+ if(src!==2)$('#uplink').value='usb'
+ opts('#rx',src===2?[['0,1','A + B · 同包'],['0','仅 A'],['1','仅 B']]:[[1-src,names[1-src]]])
+ const selected=$('#rx').value.split(',')
+ opts('#cacheRx',selected.length===2?[['0,1','A + B'],['0','仅 A'],['1','仅 B']]:[[selected[0],names[selected[0]]]])
+ $('#routeInfo').textContent=({usb:'各板通过 USB-UART 连接所属电脑，直接控制发射并实时采集。',ethernet:'PC-A 通过专用网线控制 S31，接收板使用 USB-UART。',air:'首块有线接收板通过 ESP-NOW 控制独立供电的发射机。',burst:'有线发射板转发命令。启动后等待手动录制，先缓存再回传，未选作缓存的接收板保持有线。'})[path]
+ $('#ch').lastElementChild.disabled=src===2
+ if(src===2&&$('#ch').value==='157')$('#ch').value='11'
+ const ch=+$('#ch').value, old=$('#mode').value
+ opts('#mode',phys.map((p,i)=>[i,p]).filter(([i,p])=>p&&([1,6].includes(ch)?i===4:ch===157||![3,13].includes(i))))
+ if(!old)$('#mode').value='4'
+ $('#force').disabled=$('#mode').value==='0'
+ if($('#force').disabled)$('#force').value='1'
+}
+config();for(const id of ['src','ch','mode','rx','path','uplink'])$('#'+id).onchange=config
+for(const [id,t] of [['bs','BS'],['pos0','接收 A'],['pos1','接收 B']]){
+ const el=$('#'+id);el.className='coords';el.innerHTML='<span>'+t+'</span>'+['X','Y','Z'].map(x=>'<label>'+x+'<input type="number" step="any" required></label>').join('')
+}
+function xyz(id){return all('#'+id+' input').map(el=>{if(!el.reportValidity())throw Error('坐标未填完整');return el.valueAsNumber})}
+function desc(c){return (c.cache?.length?'混合 · 缓存 '+c.cache.map(i=>'AB'[i]).join('')+' / ':'')+({usb:'USB',ethernet:'RJ45',air:'无线发射'}[c.path||'air'])+'　'+names[c.src]+' → '+c.rx.map(i=>names[i]).join(' + ')+'　CH '+c.ch+' · '+c.phy+(c.force?' · L-LTF':'')+' · '+c.period/1000+' ms'}
+function loc(p){return Object.entries(p.xyz).map(([i,v])=>names[i]+' ('+v.join(', ')+')').join(' / ')}
+function base(){const t=state.tasks?.find(t=>t.id===$('#task').value*1);$('#base').textContent=t?'BS ('+t.bs.join(', ')+') m':'请先创建任务'}
+$('#task').onchange=base
+let archive=null,requestId=0
+const colors=['#80e4c7','#ffb467']
+function plot(id,series,range){
+ const el=$(id),ctx=el.getContext('2d'),w=el.clientWidth,h=el.clientHeight,dpr=devicePixelRatio||1
+ el.width=w*dpr;el.height=h*dpr;ctx.scale(dpr,dpr)
+ const mid=(series[0].length-1)/2,x=i=>45+(w-70)*i/(2*mid),y=v=>12+(h-40)*(1-v/range)/2
+ ctx.font='12px Segoe UI';ctx.fillStyle='#a5bad3';ctx.strokeStyle='#2a3c51';ctx.textAlign='right'
+ for(const v of [-range,-range/2,0,range/2,range]){
+  ctx.fillText(v,38,y(v)+4);ctx.beginPath();ctx.moveTo(45,y(v));ctx.lineTo(w-25,y(v));ctx.stroke()
+ }
+ ctx.textAlign='center'
+ for(const k of [-mid,-Math.round(mid/2),0,Math.round(mid/2),mid])ctx.fillText(k,x(k+mid),h-7)
+ series.forEach(({values,key})=>{
+  ctx.strokeStyle=colors[key];ctx.lineWidth=1.7;ctx.beginPath()
+  values.forEach((v,i)=>{
+   if(!Number.isFinite(v))return
+   if(!Number.isFinite(values[i-1])||(id==='#angle'&&!on('#align')&&Math.abs(values[i-1]-v)>180))ctx.moveTo(x(i),y(v))
+   else ctx.lineTo(x(i),y(v))
+  });ctx.stroke()
+ })
+}
+// Mirror viewer.planes in packet mode. The first saved frame is each RX's reference.
+const templateDegrees=[29.52113086,27.37143622,25.71531198,24.32648553,23.14989018,21.55595315,20.25024501,18.65393455,17.46215749,15.69177272,14.27761365,13.19403889,12.41375513,11.0699744,9.813617513,8.949674007,8.031313808,6.798303371,5.597897597,4.610047648,3.775300246,2.881112706,2.060658321,1.580649831,1.225659789,0.05973050732,-0.9723515597,-1.793207858,-2.514625164,-2.812035675,-3.010525356,-3.70793548,-4.418643215,-5.000046637,-5.492966793,-6.314697895,-6.854243601,-7.234610915,-7.400037898,-8.260114737,-8.886053531,-9.026977924,-9.012948375,-9.753161687,-10.38319584,-10.81917925,-11.14193628,-11.19164406,-11.20020805,-11.31357461,-11.34381399,-11.49199305,-11.6826962,-12.05278986,-12.34221681,-12.39661722,-12.27651895,-11.96733116,-11.72558446,-11.8221917,-11.80591882,-11.67021757,-11.45015508,-11.68581119,-11.71917501,-11.45520369,-10.99688784,-10.99574273,-10.96414563,-10.536225,-10.00242655,-10.12802295,-10.25020091,-9.928269373,-9.492122626,-9.326816006,-8.864778768,-8.593084278,-8.24411712,-7.923074373,-7.485464185,-7.393983149,-7.164489838,-6.850006125,-6.41118687,-6.121399776,-5.89926221,-5.644840446,-5.364447748,-5.127051118,-4.848262452,-4.42228038,-3.9984333,-3.953914575,-3.888114319,-3.503737287,-3.036202902,-3.177095578,-3.133224436,-2.922546204,-2.450497715,-2.512803542,-2.252864561,-1.915646861,-1.570216099,-1.605183745,-1.589147152,-1.480423988,-1.262178731,-1.163666227,-0.8949505474,-0.8417417406,-0.7571060662,-0.754869982,-0.6302492741,-0.5493549529,-0.5697439021,-0.4415774629,-0.2628027042,-0.3300102389,-0.3146787955,0,0,0,0.02279116233,-0.09652433826,-0.2127111931,-0.2449525733,-0.2007910239,-0.1268303997,0.02282725492,0.1457300509,0.1612447268,0.2592611889,0.4242515937,0.5854379312,0.6786272399,0.8014105251,0.9343567919,1.024032134,1.200380144,1.413362867,1.699953619,1.855161764,2.106949475,2.173877668,2.555515514,2.56426403,2.761524107,3.11209082,3.650578494,3.659542828,3.800225328,4.138256469,4.60909982,4.678945831,4.843516804,5.01903377,5.36528295,5.692473484,6.007661806,6.22904318,6.707074183,6.823137666,7.215561073,7.46447787,7.832301283,8.142958904,8.690146064,8.863587944,9.060419671,9.266882847,9.611220637,9.600800786,9.851858524,10.23218889,10.60754321,10.54211086,10.63468303,10.87300324,11.21979978,11.05359995,11.09286313,11.16208271,11.29858818,11.36328399,11.51396016,11.59888832,11.93573214,11.94090976,12.02512085,11.71483384,11.44428093,11.28024707,11.29519063,11.34018745,11.45482871,11.17527179,11.01796903,10.69470573,10.41764979,9.786712365,9.246815417,9.266109014,9.301299897,8.468375507,7.801537616,7.537998993,7.500532094,6.724681509,6.097270527,5.500828855,4.97216439,4.22986794,3.705133193,3.315675822,3.057257668,2.266202033,1.740197058,0.7167299697,-0.3256419193,-0.7693265062,-1.205628318,-2.194773037,-3.03686113,-3.886754999,-4.665962,-5.995413132,-7.38909823,-8.094105161,-8.740535568,-10.0178044,-11.52139723,-12.30661993,-13.54809816,-14.84431456,-16.35810761,-17.77820585,-18.92024589,-20.45825609,-21.65267379,-22.80060644,-24.43036035,-26.15950039,-28.54417849]
+let tracks=[],times=[],playing=0,wall=0,origin=0,neighbors=[],phaseLimit=180,ampLimit=6
+const on=id=>$(id).getAttribute('aria-pressed')==='true'
+function toggle(id,v){$(id).setAttribute('aria-pressed',String(v))}
+const rad=180/Math.PI
+function phaseName(){
+ return (on('#align')?'相位残差':on('#slope')?'去斜率相位':'原始相位')+(on('#template')?' · 已补偿':'')+' · °'
+}
+function decodeTrack(key,n){
+ const frames=archive.frames,mid=(n-1)/2,guard=n===245||n===117?1:0
+ const bins=Array.from({length:n},(_,i)=>i).filter(i=>Math.abs(i-mid)>guard)
+ const amp=new Float32Array(n*frames.length).fill(NaN),angle=new Float32Array(amp.length).fill(NaN)
+ const raw=frames.map(frame=>Int8Array.from(atob(frame[key][8]),c=>c.charCodeAt(0)))
+ const mags=new Float64Array(bins.length)
+ raw.forEach((buf,j)=>{
+  bins.forEach((i,k)=>mags[k]=20*Math.log10(Math.max(1,Math.hypot(buf[2*i],buf[2*i+1]))))
+  mags.sort()
+  const center=(mags[bins.length/2]+mags[bins.length/2-1])/2
+  for(const i of bins)amp[j*n+i]=20*Math.log10(Math.max(1,Math.hypot(buf[2*i],buf[2*i+1])))-center
+ })
+ return {key,n,bins,raw,amp,angle}
+}
+function processPhase({n,bins,raw,angle}){
+ const align=on('#align'),slope=on('#slope'),tpl=on('#template'),ref=raw[0],mid=(n-1)/2
+ const denom=bins.reduce((v,i)=>v+(i-mid)**2,0),phase=new Float64Array(n)
+ angle.fill(NaN)
+ raw.forEach((buf,j)=>{
+  let re=0,im=0
+  if(align){
+   for(const i of bins){
+    const a=2*i,b=a+1
+    re+=buf[b]*ref[b]+buf[a]*ref[a];im+=buf[a]*ref[b]-buf[b]*ref[a]
+   }
+   if(!re&&!im)return
+  }
+  const rotation=Math.atan2(im,re),cos=Math.cos(rotation),sin=Math.sin(rotation)
+  let prev=0,sum=0,fit=0
+  for(const i of bins){
+   const q=buf[2*i],r=buf[2*i+1]
+   let v=Math.atan2(q*cos-r*sin,r*cos+q*sin)
+   v+=2*Math.PI*Math.round((prev-v)/(2*Math.PI))
+   phase[i]=prev=v;fit+=(i-mid)*v
+  }
+  const a=slope?fit/denom:0
+  prev=0
+  for(const i of bins){
+   let v=phase[i]-a*(i-mid)
+   v+=2*Math.PI*Math.round((prev-v)/(2*Math.PI))
+   phase[i]=prev=v;sum+=v
+  }
+  for(const i of bins){
+   let v=(phase[i]-(align?sum/bins.length:0))*rad-(tpl?templateDegrees[i]:0)
+   angle[j*n+i]=align?v:((v+180)%360+360)%360-180
+  }
+ })
+}
+function processAll(){
+ tracks.forEach(processPhase)
+ phaseLimit=180
+ if(on('#align')){
+  const hist=new Uint32Array(3601);let count=0
+  for(const t of tracks)for(const v of t.angle)if(Number.isFinite(v)){hist[Math.min(3600,Math.ceil(Math.abs(v)))]++;count++}
+  let left=count*.98
+  phaseLimit=1
+  for(let i=0;i<hist.length;i++)if((left-=hist[i])<=0){phaseLimit=Math.max(1,i);break}
+ }
+ lineLimit=on('#align')?2:180
+ for(const t of tracks)for(const v of t.angle)if(Math.abs(v)>lineLimit)lineLimit=Math.ceil(Math.abs(v)/2)*2
+ $('#phaseTitle').textContent=phaseName()
+ $('#processing').textContent='幅度以每包各路中位数为基准。'+(on('#align')?'逐路对齐本段首包，沿频率展开并居中。':'相位按 ±180° 折返。')+
+ (on('#slope')?'逐包拟合并去除线性斜率。':'')+(on('#template')?'已减去 COM13 固定模板。':$('#template').disabled?'此模式不适用 COM13 模板。':'')+'仅影响预览。'
+ paintView()
+}
+const stops=[[68,1,84],[71,45,123],[59,82,139],[44,114,142],[33,145,140],[40,174,128],[94,201,98],[173,220,48],[253,231,37]]
+// Blue, cyan, yellow and green. Both ±180° endpoints share blue. 255 marks missing data.
+const cyclicStops=[[41,65,137],[39,95,167],[32,137,186],[28,174,187],[48,200,170],[108,214,133],[174,224,87],[228,231,55],[253,231,37],[211,223,42],[151,211,57],[91,195,79],[44,174,101],[20,150,117],[24,121,132],[35,89,139],[41,65,137]]
+function makePalette(colors){
+const lut=new Uint8ClampedArray(1024)
+for(let i=0;i<255;i++){
+ const x=i*(colors.length-1)/254,j=Math.min(colors.length-2,Math.floor(x))
+ lut.set([...colors[j].map((v,k)=>v+(colors[j+1][k]-v)*(x-j)),255],4*i)
+}
+lut.set([46,59,73,255],1020)
+return new Uint32Array(lut.buffer)
+}
+const palette=makePalette(stops),phasePalette=makePalette(cyclicStops)
+function atTime(ms){
+ let lo=0,hi=times.length-1
+ while(lo<hi){
+  const i=(lo+hi+1)>>1
+  if(times[i]<=ms)lo=i
+  else hi=i-1
+ }
+ return lo
+}
+const timeMode=()=>$('#timeAxis').value==='time'
+const duration=()=>times.at(-1)+archive.meta.radio.period/1000
+function heat(t,isPhase){
+ const cyclic=isPhase&&!on('#align'),lut=cyclic?phasePalette:palette
+ const limit=isPhase?phaseLimit:6,block=document.createElement('div')
+ const head=document.createElement('div');head.className='spread'
+ const title=document.createElement('b');title.textContent=names[t.key]+' · '+(isPhase?phaseName():'相对幅度 · dB')
+ title.style.color=colors[t.key]
+ const scale=document.createElement('small'),key=document.createElement('i')
+ key.className='key';key.style.background='linear-gradient(to right,'+(cyclic?cyclicStops:stops).map(s=>'rgb('+s.join(',')+')').join(',')+')'
+ scale.append('−'+limit+' ',key,' +'+limit)
+ head.append(title,scale)
+ const box=document.createElement('div');box.className='heat'
+ const canvas=document.createElement('canvas'),mark=document.createElement('div')
+ mark.className='mark'
+ const timed=timeMode(),span=duration(),period=archive.meta.radio.period/1000
+ const h=timed?Math.min(8000,Math.max(600,Math.ceil(span/period)*2)):times.length
+ const n=canvas.width=t.n;canvas.height=h
+ const ctx=canvas.getContext('2d'),img=ctx.createImageData(n,h),dst=new Uint32Array(img.data.buffer)
+ const values=isPhase?t.angle:t.amp
+ dst.fill(lut[255])
+ for(let y=0;y<h;y++){
+  const ms=(y+.5)*span/h,j=timed?atTime(ms):y
+  if(timed&&ms-times[j]>period*1.1)continue
+  for(let k=0;k<n;k++){
+   const v=values[j*n+k]
+   if(Number.isFinite(v))dst[y*n+k]=lut[Math.min(254,Math.max(0,Math.round(127+127*v/limit)))]
+  }
+ }
+ ctx.putImageData(img,0,0)
+ box.append(canvas,mark)
+ for(let i=0;i<=4;i++){
+  const x=document.createElement('span'),y=document.createElement('span')
+  x.className='x';x.style.left=i*25+'%';x.textContent=Math.round((n-1)*(i/4-.5))
+  const ticks=Math.max(1,Math.min(4,times.length-1))
+  y.className='y';y.textContent=timed?(times.at(-1)*i/(1000*ticks)).toFixed(3):1+Math.round((times.length-1)*i/ticks)
+  if(timed)y.style.top=(times.at(-1)*i/ticks+period/2)/span*100+'%'
+  else y.style.top=(+y.textContent-.5)/times.length*100+'%'
+  if(i<=ticks&&i<times.length)box.append(y)
+  box.append(x)
+ }
+ canvas.onclick=e=>{
+  const ratio=e.offsetY/canvas.clientHeight
+  seek(timed?atTime(ratio*span):Math.floor(times.length*ratio))
+ }
+ block.append(head,box);return block
+}
+function paintView(){
+ if(!archive)return
+ const whole=on('#whole')
+ $('#water').hidden=!whole;$('#lines').hidden=whole;$('#timeAxis').hidden=!whole
+ $('#water').replaceChildren()
+ if(whole){
+  for(const t of tracks){
+   const col=document.createElement('div')
+   col.append(heat(t,false),heat(t,true));$('#water').append(col)
+  }
+ }
+ $('#legend').textContent='横轴为子载波。'+(whole?'纵轴从早到晚，'+(timeMode()?'单位为秒，空档留灰。':'每行一包。')+'点击图中任意行定位。'+(on('#align')?'相位色标取整段两路绝对值 P98。':''):'曲线对应当前包。')
+ showPacket()
+}
+function showPacket(){
+ if(!archive)return
+ const pos=+$('#cursor').value,j=pos-1,frame=archive.frames[j],first=Object.values(frame)[0]
+ $('#prev').disabled=j===0;$('#next').disabled=pos===times.length
+ $('#packet').textContent=pos+' / '+times.length
+ $('#clockLabel').textContent=(times[j]/1000).toFixed(3)+' / '+(times.at(-1)/1000).toFixed(3)+' s'
+ $('#packetInfo').textContent='序号 #'+first[0]+' · 发射计时 '+first[1]+' μs'
+ for(const [key,row] of Object.entries(frame)){
+  const span=document.createElement('b');span.style.color=colors[key]
+  span.textContent=names[key]+' · '+row[6]+' dBm · '+row[3]+' B'
+  $('#packetInfo').append(span)
+ }
+ if(on('#whole')){
+  const fraction=timeMode()?(times[j]+archive.meta.radio.period/2000)/duration():(j+.5)/times.length
+  all('#water .mark').forEach(m=>m.style.top=fraction*100+'%')
+ }else{
+  for(const field of ['amp','angle']){
+   const lines=tracks.map(t=>({key:t.key,length:t.n,values:t[field].subarray(j*t.n,(j+1)*t.n)}))
+   plot('#'+field,lines,field==='amp'?ampLimit:lineLimit)
+  }
+ }
+}
+let lineLimit=180
+function stopPlayback(){
+ cancelAnimationFrame(playing);playing=0;$('#play').textContent='▶ 播放'
+}
+function seek(index){
+ stopPlayback();$('#cursor').value=index+1;showPacket()
+}
+function play(){
+ if(playing)return stopPlayback()
+ if(+$('#cursor').value===times.length)seek(0)
+ wall=performance.now();origin=times[+$('#cursor').value-1]
+ $('#play').textContent='Ⅱ 暂停'
+ function tick(now){
+  const j=atTime(origin+(now-wall)*Number($('#rate').value))
+  if(j+1!==+$('#cursor').value){$('#cursor').value=j+1;showPacket()}
+  if(j===times.length-1)return stopPlayback()
+  playing=requestAnimationFrame(tick)
+ }
+ playing=requestAnimationFrame(tick)
+}
+$('#play').onclick=play
+$('#rate').onchange=()=>{if(playing){stopPlayback();play()}}
+$('#cursor').oninput=()=>seek(+$('#cursor').value-1)
+$('#prev').onclick=()=>seek(+$('#cursor').value-2)
+$('#next').onclick=()=>seek(+$('#cursor').value)
+for(const id of ['#whole','#detail'])$(id).onclick=()=>{
+ toggle('#whole',id==='#whole');toggle('#detail',id==='#detail');paintView()
+}
+$('#timeAxis').onchange=paintView
+for(const id of ['#align','#slope','#template','#resetPhase'])$(id).onclick=()=>{
+ if(id==='#resetPhase')for(const k of ['#align','#slope','#template'])toggle(k,false)
+ else toggle(id,!on(id))
+ processAll()
+}
+$('#preview').onclose=()=>{stopPlayback();archive=null;tracks=[];times=[];requestId++;$('#water').replaceChildren()}
+window.addEventListener('resize',showPacket)
+$('#pointJump').onchange=e=>preview(neighbors[e.target.selectedIndex])
+$('#pointBack').onclick=()=>preview(neighbors[$('#pointJump').selectedIndex-1])
+$('#pointNext').onclick=()=>preview(neighbors[$('#pointJump').selectedIndex+1])
+async function preview(p){
+ if(!p)return
+ const request=++requestId
+ stopPlayback();archive=null
+ if(!$('#preview').open){
+  neighbors=state.points.filter(v=>v.status==='saved'&&(!$('#filter').value||v.task==+$('#filter').value)).reverse()
+  $('#pointJump').replaceChildren(...neighbors.map(v=>new Option('#'+v.id+' · '+v.task_name+' / '+v.name,v.id)))
+  $('#preview').showModal()
+ }
+ $('#pointJump').value=p.id
+ $('#pointBack').disabled=$('#pointJump').selectedIndex<=0
+ $('#pointNext').disabled=$('#pointJump').selectedIndex>=neighbors.length-1
+ $('#previewName').textContent=p.task_name+' / '+p.name
+ $('#summary').textContent=desc(p.radio)+' · '+p.started+' · BS ('+p.bs.join(', ')+') · '+loc(p)+' m · 跳号 '+(p.last-p.first+1-p.n)+(p.note?' · '+p.note:'')
+ $('#previewMsg').textContent='正在读取记录…';$('#charts').hidden=true
+ try{
+  const data=await api('download',{id:p.id})
+  if(request!==requestId)return
+  const r=data.meta.radio,n=r.force||r.mode===0?53:[4,5,6,7,14,15,16,17].includes(r.mode)?245:[2,12].includes(r.mode)?117:57
+  $('#template').disabled=!(r.src===2&&[1,6,11].includes(r.ch)&&r.mode===4&&!r.force)
+  if($('#template').disabled)toggle('#template',false)
+  archive=data;times=[]
+  let prev=data.frames[0][r.rx[0]][1],elapsed=0
+  for(const frame of data.frames){
+   const ts=frame[r.rx[0]][1];elapsed+=(ts-prev)>>>0;times.push(elapsed/1000);prev=ts
+  }
+  tracks=r.rx.map(i=>decodeTrack(i,n))
+  ampLimit=6
+  for(const t of tracks)for(const v of t.amp)if(Math.abs(v)>ampLimit)ampLimit=Math.ceil(Math.abs(v)/2)*2
+  $('#cursor').max=times.length;$('#cursor').value=1;$('#play').disabled=times.length<2
+  $('#previewMsg').textContent='';$('#charts').hidden=false;processAll()
+ }catch(e){if(request===requestId){archive=null;$('#previewMsg').textContent='预览失败 '+e.message}}
+}
+
+function records(){
+ const rows=state.points.filter(p=>p.status==='saved'&&(!$('#filter').value||p.task==+$('#filter').value))
+ const table=$('tbody')
+ if(table.dataset.ids===rows.map(p=>p.id).join())return
+ table.dataset.ids=rows.map(p=>p.id).join();table.replaceChildren()
+ for(const p of rows){
+  const tr=table.insertRow()
+  for(const v of [p.task_name+' / '+p.name,p.bs.join(', '),loc(p),desc(p.radio),p.n+' / '+(p.last-p.first+1-p.n),p.started,p.note])tr.insertCell().textContent=v
+  const open=document.createElement('button');open.textContent='预览'
+  const b=document.createElement('button');b.textContent='下载 JSON';tr.insertCell().append(open,b)
+  tr.onclick=e=>{if(e.target!==b)preview(p)}
+  b.onclick=async()=>{try{const d=await api('download',{id:p.id}),a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(d)],{type:'application/json'}));a.download='task-'+p.task+'-point-'+p.id+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}catch(e){say(e.message,true)}}
+ }
+ $('#count').textContent='共 '+rows.length+' 个已保存测点'
+}
+$('#filter').onchange=records
+function drawBoards(s,burst){
+ const c=s.cfg,nodes=Object.entries(s.nodes)
+ $('#probe').disabled=!!c
+ $('#boards').replaceChildren(...[2,0,1].map(i=>{
+  const el=document.createElement('div'),head=document.createElement('div')
+  head.className='spread'
+  const title=document.createElement('b'),status=document.createElement('strong')
+  title.textContent=names[i]
+  head.append(title,status);el.append(head)
+  function line(t){const p=document.createElement('small');p.textContent=t;el.append(p)}
+  const wired=nodes.find(([k,v])=>v.ports[i]),eth=i===2&&nodes.find(([k,v])=>v.info?.eth?.ok)
+  const info=wired?.[1].info?.[i],tx=c?.src===i,rx=c?.rx.includes(i),cached=c?.cache?.includes(i)
+  const host=tx?c.txNode:rx?c.owners[i]:null,source=s.nodes[host]
+  const tele=source?.gen===c?.gen?source?.tele?.[i]:null
+  let text,ok=false
+  if(tx&&c.path==='air'){
+   ok=Object.values(s.links).some(r=>r.live)
+   text=ok?'已收到探测包':'等待探测包'
+   line('无线发射 · 经 '+names[c.bridge]+' 控制')
+  }else if(cached){
+   const b=burst?.boards[i]
+   ok=!!b;text=ok?burst.phase:'等待无线连接'
+   line('ESP-NOW · 经 '+names[c.src]+' 回传')
+   if(b)line('缓存 '+b.count+' / '+b.capacity+' 包 · 已读 '+Math.min(b.count,burst.index))
+  }else if(tx||rx){
+   ok=tx?!!tele:s.links[i].live||!!(c.cache?.length&&tele)
+   text=!source?'节点离线':tx?(tele?(burst?.phase||'正在发射'):'配置中'):s.links[i].live?'接收中':ok?'已配置':'等待数据'
+   line((tx?'发射':'接收')+' · '+host+' / '+(tx?c.txPort:c.ports[i]))
+   if(tele)line('CH '+tele.ch+' · '+tele.temp.toFixed(1)+' °C'+(tx?' · 已发 '+tele.ok+' 包':' · 配置时温度'))
+  }else{
+   ok=info?.ok||eth
+   text=ok?'待机 · 已响应':wired?'串口已识别':'未确认在线'
+   line(wired?wired[0]+' / '+wired[1].ports[i]:'未检测到 USB-UART')
+   if(info?.ok)line('上次检测 · CH '+info.ch+' · '+info.temp.toFixed(1)+' °C')
+   else if(wired&&info)line('固件无应答，请检查串口占用')
+  }
+  if(i===2)line(eth?'RJ45 · '+eth[0]+' / '+eth[1].info.eth.port:'RJ45 · 未检测到应答')
+  status.textContent=text;status.classList.toggle('waiting',!ok)
+  return el
+ }))
+}
+function draw(s){
+ const c=s.cfg,prev=state.cfg;state=s
+ const burst=c?.cache?.length?s.nodes[c.txNode]?.burst:null
+ drawBoards(s,burst)
+ if(page==='live'&&prev?.gen!==c?.gen)go('live')
+ $('#status').textContent=c?desc(c):'待机 · 尚未启动收发'
+ $('#links').replaceChildren(...Object.entries(s.links).map(([k,r])=>{
+  const el=document.createElement('small');el.textContent=names[k]+' · '+(r.live||c.cache?.length&&r.count?r.count+' 包 · '+r.rssi+' dBm':c.cache?.length?'等待录制':'等待有效 CSI')+' · CRC '+r.bad+' · 无效 '+r.wrong;return el}))
+ if(burst)$('#links').prepend('缓存'+burst.phase+' · '+Object.entries(burst.boards).map(([i,b])=>'AB'[i]+' '+b.count+'/'+b.capacity).join(' · ')+' · 已读 '+burst.index+' 包')
+ $('#nodes').replaceChildren(...Object.entries(s.nodes).map(([name,v])=>{
+  const el=document.createElement('div'),sub=document.createElement('small');el.textContent=name+' · 在线'
+  sub.textContent=(Object.entries(v.ports).map(([i,p])=>names[i]+' / '+p).join('　')||'未发现接收板')+' · 本机副本 '+v.saved
+  el.append(sub);return el}))
+ $('#alert').textContent=[s.error,...Object.entries(s.nodes).map(([k,v])=>v.error?k+' '+v.error:'')].filter(Boolean).join('　')
+ const tasks=s.tasks.map(t=>[t.id,'#'+t.id+' '+t.name])
+ opts('#task',tasks);opts('#filter',[['','全部任务'],...tasks]);base()
+ if(!s.tasks.length)$('#create').hidden=false
+ $('#progress').hidden=!s.shot
+ if(s.shot){$('progress').value=s.shot.count/s.shot.n;$('#progress strong').textContent=s.shot.meta.name+' · 已收 '+s.shot.count+' / '+s.shot.n}
+ review=s.points.find(p=>p.status==='review');$('#review').hidden=!review
+ if(review)$('#review p').textContent=review.task_name+' / '+review.name+' · BS ('+review.bs.join(', ')+') · '+loc(review)+' · '+review.n+' 包/路 · 平均 RSSI '+Object.values(review.rssi).join(' / ')+' dBm · 跳号 '+(review.last-review.first+1-review.n)
+ for(let i=0;i<2;i++)$('#pos'+i).hidden=!c?.rx.includes(i)
+ $('#start').disabled=!!s.shot;$('#stop').disabled=!c||!!s.shot
+ const ready=c&&(c.cache?.length?burst?.phase==='就绪'&&Object.values(c.owners).every(k=>s.nodes[k]?.gen===c.gen):Object.values(s.links).every(r=>r.live))
+ $('#record').disabled=!ready||!tasks.length||!!review||!!s.shot
+ $('#estimate').textContent=c?.cache?.length?(burst?'无线缓存 · '+burst.phase+' · 容量 '+Math.min(...Object.values(burst.boards).map(b=>b.capacity))+' 包':'等待缓存板应答'):ready?'理想时长 '+(+$('#n').value*c.period/1e6).toFixed(2)+' 秒':'等待接收板就绪'
+ records()
+}
+async function refresh(){draw(await api('state'))}
+async function poll(){
+ if(!busy)try{await refresh()}catch(e){$('#alert').textContent='主节点连接失败，请检查网络和配对文件。'+e.message;$('#record').disabled=true}
+ setTimeout(poll,state.shot?200:750)
+}
+function action(id,op,get,after){
+ $('#'+id).onclick=async()=>{
+  if(busy)return
+  busy=true
+  try{const d=get();if(!d)return;const res=await api(op,d);await refresh();after?.(res)}catch(e){say(e.message,true)}finally{busy=false}
+ }
+}
+$('#new').onclick=()=>$('#create').hidden=!$('#create').hidden
+action('probe','probe',()=>({}),()=>say('已请求检测，等待各节点应答'))
+action('start','start',()=>({path:$('#path').value==='burst'?$('#uplink').value:$('#path').value,cache:$('#path').value==='burst'?$('#cacheRx').value.split(',').map(Number):[],src:+$('#src').value,rx:$('#rx').value.split(',').map(Number),ch:+$('#ch').value,mode:+$('#mode').value,force:+$('#force').value,period:Math.round(+$('#period').value*1000)}),()=>go(state.cfg?.cache?.length?'capture':'live'))
+action('stop','stop',()=>({}))
+action('add','task',()=>({name:$('#title').value,bs:xyz('bs')}),r=>{$('#task').value=r.id;base();$('#create').hidden=true})
+action('record','record',()=>({task:+$('#task').value,name:$('#point').value,n:+$('#n').value,note:$('#note').value,gen:state.cfg.gen,xyz:Object.fromEntries(state.cfg.rx.map(i=>[i,xyz('pos'+i)]))}))
+action('cancel','cancel',()=>confirm('取消本次采集并放弃未完成的包？')&&{id:state.shot.id})
+action('save','save',()=>({id:review.id}),()=>{say('测点已保存，可在采集记录下载');$('#point').value='';$('#note').value='';all('#pos0 input,#pos1 input').forEach(e=>e.value='')})
+action('discard','discard',()=>confirm('废弃该测点的所有报文？')&&{id:review.id},()=>say('已废弃，可以重新采集'))
+poll()
+</script></html>
