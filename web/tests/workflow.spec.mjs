@@ -12,6 +12,13 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await page.goto("/");
   await page.locator("input[type=password]").fill(process.env.LAB_TEST_CODE);
   await click("进入工作台");
+  await click("个人");
+  await page.getByLabel("配对类型").selectOption("node");
+  await page.getByLabel("配对名称").fill("PC-A");
+  await click("生成一次性配对码");
+  await expect(page.locator("code")).toHaveText(/^[a-zA-Z0-9_-]{24}$/);
+  await page.locator(".dialog .row button").first().click();
+  await expect(page.locator("code")).toHaveCount(0);
   await click("新建项目");
   await page.getByLabel("项目名称").fill("静态信道测试");
   await page.getByPlaceholder("例如 教四 115").fill("教四 115");

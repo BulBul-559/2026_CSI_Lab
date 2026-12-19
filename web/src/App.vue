@@ -26,6 +26,7 @@ import {
   type Operator,
 } from "./api";
 import SceneEditor from "./SceneEditor.vue";
+import Terminals from "./Terminals.vue";
 const Room = defineAsyncComponent(() => import("./Room.vue"));
 const Jobs = defineAsyncComponent(() => import("./Jobs.vue"));
 const planning = ref(false);
@@ -377,6 +378,7 @@ function addPerson() {
           添加
         </button>
       </form>
+      <Terminals v-if="who.local && isLocal" />
     </div>
   </div>
 </template>

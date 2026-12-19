@@ -1,6 +1,7 @@
 import { ref } from "vue";
 export type XYZ = [number, number, number];
 export type Operator = {
+  client_id: string;
   display_name: string;
   operator_id: string;
   csrf_token: string;

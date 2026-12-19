@@ -1,20 +1,57 @@
 import argparse
 import secrets
+from pathlib import Path
 
 import uvicorn
 
 from .app import create_app
+from .listeners import attach
 
 
 def main():
     cli = argparse.ArgumentParser(description="CSI Lab Hub")
     cli.add_argument("--root", default="lab-data")
     cli.add_argument("--port", type=int, default=8780)
+    cli.add_argument("--tls-address", default="127.0.0.1")
+    cli.add_argument(
+        "--web-host", help="HTTPS browser hostname, if different from bind address"
+    )
+    cli.add_argument("--web-port", type=int)
+    cli.add_argument("--node-port", type=int)
+    cli.add_argument("--cert", type=Path)
+    cli.add_argument("--key", type=Path)
     args = cli.parse_args()
     code = secrets.token_urlsafe(24)
+    app = create_app(
+        args.root,
+        code,
+        hosts=(
+            "127.0.0.1",
+            "localhost",
+            "::1",
+            (args.web_host or args.tls_address).lower(),
+        ),
+    )
+    if args.web_port or args.node_port:
+        if not all(p and p.is_file() for p in (args.cert, args.key)):
+            cli.error("HTTPS 需要 --cert 和 --key")
+        if (
+            args.tls_address in {"0.0.0.0", "::"}
+            and args.web_port
+            and not args.web_host
+        ):
+            cli.error("请指定 --web-host")
+        attach(
+            app,
+            address=args.tls_address,
+            cert=args.cert,
+            key=args.key,
+            node_port=args.node_port,
+            web_port=args.web_port,
+        )
     print(f"PC-A 本机一次性引导码（5 分钟有效） {code}", flush=True)
     uvicorn.run(
-        create_app(args.root, code),
+        app,
         host="127.0.0.1",
         port=args.port,
         proxy_headers=False,

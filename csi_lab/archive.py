@@ -42,6 +42,7 @@ def lane(cx, item_id, context):
         s.generation,s.hub_epoch,d.node_id,d.node_instance_id,d.path,e.summary
         FROM item i JOIN package p USING(package_id) JOIN run r USING(run_id)
         JOIN session s USING(session_id) JOIN session_device d ON d.session_id=s.session_id AND d.device_id=i.device_id AND d.role=i.role
+        JOIN node n ON n.node_id=d.node_id AND n.node_instance_id=d.node_instance_id AND n.revoked_at IS NULL
         LEFT JOIN item_end e USING(item_id) WHERE i.item_id=?""",
         item_id,
     )

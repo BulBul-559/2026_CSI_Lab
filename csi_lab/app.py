@@ -15,6 +15,7 @@ from . import (
     __version__,
     access,
     archive,
+    nodes,
     packages,
     plans,
     projects,
@@ -147,7 +148,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
                 ),
                 "active_run": recording.run_info(cx, run["run_id"]) if run else None,
                 "pending_review": recording.pending(cx),
-                "nodes": [],
+                "nodes": nodes.directory(cx, store.epoch),
                 "current_station": run and run["station_id"],
                 "works": [],
             }
@@ -166,7 +167,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
             stream(request, hub_epoch, int(cursor)), media_type="text/event-stream"
         )
 
-    for module in (access, projects, scenes, plans, radio, recording, packages):
+    for module in (access, projects, scenes, plans, radio, recording, packages, nodes):
         app.include_router(module.router, prefix="/api/v1")
     static = Path(__file__).resolve().parents[1] / "web" / "dist"
     if (static / "index.html").is_file():
