@@ -17,6 +17,8 @@ sdkconfig
 sdkconfig.old
 hub-ip.txt
 join.json
+join-once.json
+lab_known_hosts
 *.pem
 *.key
 *.sqlite*

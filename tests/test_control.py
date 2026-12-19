@@ -91,6 +91,8 @@ class Node:
         url = "commands/" + cmd["command_id"] + "/ack"
         checked(self.c.put(url, json=data))
         checked(self.c.put(url, json=data))
+        # A concurrent heartbeat can still carry the pre-ACK cursor.
+        assert self.poll() == []
         self.no += 1
 
     def upload(self, cmd):

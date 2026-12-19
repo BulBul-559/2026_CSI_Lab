@@ -238,7 +238,9 @@ def inbox(cx, n, last):
         n["node_instance_id"],
         last,
     )
-    if not row:
+    # A heartbeat may race the ACK response. Wait for the node cursor to
+    # advance instead of reissuing the acknowledged command as a cancellation.
+    if not row or row["state"] == "ack":
         return []
     row["ttl_ms"] = max(0, row["deadline"] - now())
     payload = json.loads(row.pop("payload"))
