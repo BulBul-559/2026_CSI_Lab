@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import __version__, access, projects, scenes
+from . import __version__, access, plans, projects, radio, scenes
 from .http import Problem, read, require
 from .store import Store, digest, encode, now, one, rows, uid
 
@@ -59,6 +59,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
     async def lifespan(app):
         store.start()
         try:
+            radio.seed(store)
             yield
         finally:
             store.close()
@@ -148,6 +149,6 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
             stream(request, hub_epoch, int(cursor)), media_type="text/event-stream"
         )
 
-    for module in (access, projects, scenes):
+    for module in (access, projects, scenes, plans, radio):
         app.include_router(module.router, prefix="/api/v1")
     return app
