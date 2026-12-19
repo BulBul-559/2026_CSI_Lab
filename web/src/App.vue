@@ -169,7 +169,9 @@ function addPerson() {
     <button v-if="who" class="watchBtn" @click="observe">
       <Activity />观测
     </button>
-    <span class="status"><i /> PC-A · Hub</span>
+    <span class="status"
+      ><i /> PC-A · Hub{{ who?.open_access ? " · 免登录" : "" }}</span
+    >
     <button v-if="who" class="person" @click="account = true">
       <UserRound />{{ who.display_name }}
     </button>

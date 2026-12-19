@@ -71,16 +71,32 @@ def local(request):
     )
 
 
-def identity(request, cx, admin=False, write=False):
-    token = request.cookies.get("lab_session", "")
-    who = one(
+def session_token(request):
+    if request.app.state.store.open_access:
+        return getattr(request.state, "trial_token", None) or request.cookies.get(
+            "lab_trial", ""
+        )
+    return request.cookies.get("lab_session", "")
+
+
+def session_key(request, token):
+    # An automatically assigned trial identity must never grant paired access.
+    return ("trial:" if request.app.state.store.open_access else "") + digest(token)
+
+
+def current_identity(request, cx):
+    return one(
         cx,
         """SELECT s.client_id,s.operator_id,s.version,s.expires_at,o.display_name,c.local
         FROM client_session s JOIN client c USING(client_id) JOIN operator o USING(operator_id)
         WHERE token_hash=? AND expires_at>? AND c.revoked_at IS NULL AND o.active""",
-        digest(token),
+        session_key(request, session_token(request)),
         now(),
     )
+
+
+def identity(request, cx, admin=False, write=False):
+    who = current_identity(request, cx)
     require(who, 401, "SESSION_EXPIRED", "请重新配对")
     require(
         not admin or (local(request) and who["local"]),
@@ -88,16 +104,19 @@ def identity(request, cx, admin=False, write=False):
         "WRONG_SCOPE",
         "仅 PC-A 本机管理入口可用",
     )
-    if write:
+    if write and not request.app.state.store.open_access:
         require(
             hmac.compare_digest(
                 request.headers.get("x-csrf-token", "").encode(),
-                csrf(request, token).encode(),
+                csrf(request, session_token(request)).encode(),
             ),
             403,
             "WRONG_SCOPE",
             "会话校验失败",
         )
+    if write and (
+        not request.app.state.store.open_access or "x-operator-id" in request.headers
+    ):
         require(
             request.headers.get("x-operator-id") == who["operator_id"],
             409,

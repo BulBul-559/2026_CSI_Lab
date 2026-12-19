@@ -12,12 +12,15 @@ from .http import (
     audit,
     command,
     csrf,
+    current_identity,
     find,
     identity,
     local,
     match,
     read,
     require,
+    session_key,
+    session_token,
 )
 from .store import digest, emit, now, one, rows, uid
 
@@ -42,20 +45,50 @@ class Switch(Body):
     operator_id: Label
 
 
-def login(req, cx, name, is_local):
+TRIAL_SECONDS = 365 * 86400
+
+
+def create_session(req, cx, name, is_local, seconds):
     person = one(cx, "SELECT * FROM operator WHERE is_default=1")
     client_id, token = uid(), secrets.token_urlsafe(32)
-    expiry = now() + 86400000
+    expiry = now() + seconds * 1000
     cx.execute(
         "INSERT INTO client(client_id,name,local,created_at) VALUES(?,?,?,?)",
         (client_id, name, int(is_local), now()),
     )
     cx.execute(
         "INSERT INTO client_session(token_hash,client_id,operator_id,expires_at) VALUES(?,?,?,?)",
-        (digest(token), client_id, person["operator_id"], expiry),
+        (session_key(req, token), client_id, person["operator_id"], expiry),
     )
     person["client_id"] = client_id
-    audit(req, cx, person, "client.paired", client_id, 1)
+    audit(
+        req,
+        cx,
+        person,
+        "client.trial" if req.app.state.store.open_access else "client.paired",
+        client_id,
+        1,
+    )
+    return person, token, expiry
+
+
+def prepare_trial(req):
+    store = req.app.state.store
+    if req.cookies.get("lab_trial"):
+        with store.transaction() as cx:
+            if current_identity(req, cx):
+                return None
+    with store.transaction(True) as cx:
+        _, token, _ = create_session(
+            req, cx, "PC-A" if local(req) else "浏览器", local(req), TRIAL_SECONDS
+        )
+    req.state.trial_token = token
+    return token
+
+
+def login(req, cx, name, is_local):
+    person, token, expiry = create_session(req, cx, name, is_local, 86400)
+    client_id = person["client_id"]
     res = JSONResponse(
         {
             "client_id": client_id,
@@ -66,19 +99,24 @@ def login(req, cx, name, is_local):
             "version": 1,
         }
     )
+    set_cookie(req, res, "lab_session", token, 86400)
+    return res
+
+
+def set_cookie(req, res, key, token, seconds):
     res.set_cookie(
-        "lab_session",
+        key,
         token,
         httponly=True,
         samesite="strict",
         secure=req.url.scheme == "https",
-        max_age=86400,
+        max_age=seconds,
     )
-    return res
 
 
 @router.post("/access/local")
 def bootstrap(request: Request, data: SignIn):
+    require(not request.app.state.store.open_access, 409, "OPEN_ACCESS", "当前无需登录")
     require(local(request), 403, "WRONG_SCOPE", "仅本机可引导")
     state = request.app.state
     with state.store.transaction(True) as cx:
@@ -95,6 +133,7 @@ def bootstrap(request: Request, data: SignIn):
 
 @router.post("/access/invitations")
 def invite(request: Request, data: Invite):
+    require(not request.app.state.store.open_access, 409, "OPEN_ACCESS", "当前无需配对")
     # This secret is shown only once. It must never enter the command replay log.
     with request.app.state.store.transaction(True) as cx:
         who = identity(request, cx, True, True)
@@ -111,6 +150,7 @@ def invite(request: Request, data: Invite):
 
 @router.post("/access/pair")
 def pair(request: Request, data: SignIn):
+    require(not request.app.state.store.open_access, 409, "OPEN_ACCESS", "当前无需配对")
     with request.app.state.store.transaction(True) as cx:
         used = cx.execute(
             """UPDATE invitation SET used_at=? WHERE kind='client' AND code_hash=?
@@ -126,7 +166,12 @@ def pair(request: Request, data: SignIn):
 @router.get("/access/me")
 def me(request: Request):
     with read(request) as (_, who):
-        return {**who, "csrf_token": csrf(request, request.cookies["lab_session"])}
+        trial = request.app.state.store.open_access
+        return {
+            **who,
+            "open_access": trial,
+            "csrf_token": None if trial else csrf(request, session_token(request)),
+        }
 
 
 @router.get("/access/peers")
@@ -250,7 +295,7 @@ def switch(request: Request, data: Switch):
         require(target["active"], 409, "ACTOR_CHANGED", "该身份已停用")
         cx.execute(
             "UPDATE client_session SET operator_id=?,version=version+1 WHERE token_hash=?",
-            (data.operator_id, digest(request.cookies["lab_session"])),
+            (data.operator_id, session_key(request, session_token(request))),
         )
         return Change(
             "client.operator_changed",

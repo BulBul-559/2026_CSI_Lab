@@ -21,9 +21,10 @@ async function fetchPeers() {
     api("access/peers"),
     api("nodes"),
   ]);
-  peers.value = [...clients.items, ...nodes.items].filter(
-    (p) => !p.revoked_at && p.client_id !== who.value?.client_id,
-  );
+  peers.value = [
+    ...(who.value?.open_access ? [] : clients.items),
+    ...nodes.items,
+  ].filter((p) => !p.revoked_at && p.client_id !== who.value?.client_id);
   remove.value = undefined;
 }
 onMounted(() => action(fetchPeers));
@@ -52,7 +53,7 @@ function revoke() {
 <template>
   <div class="stack">
     <div class="row">
-      <h2>终端与采集节点</h2>
+      <h2>{{ who?.open_access ? "采集节点" : "终端与采集节点" }}</h2>
       <span class="grow" /><button
         aria-label="刷新终端"
         @click="action(fetchPeers)"
@@ -60,7 +61,7 @@ function revoke() {
         <RefreshCw />
       </button>
     </div>
-    <form class="stack" @submit.prevent="generate">
+    <form v-if="!who?.open_access" class="stack" @submit.prevent="generate">
       <div class="pair">
         <label
           >配对类型<select v-model="kind" @change="code = ''">
@@ -80,8 +81,7 @@ function revoke() {
         生成一次性配对码
       </button>
       <div v-if="code">
-        <code>{{ code }}</code
-        ><br /><small
+        <code>{{ code }}</code><br /><small
           >5 分钟内使用一次。{{
             kind === "node"
               ? "节点名需一致。"
@@ -90,7 +90,12 @@ function revoke() {
         >
       </div>
     </form>
-    <small>请先确认对应的 HTTPS 入口已启用。配对不会自动开放端口。</small>
+    <small v-if="who?.open_access"
+      >测试模式下，浏览器和采集节点自动接入。操作人用于记录采集与审核。</small
+    >
+    <small v-else
+      >请先确认对应的 HTTPS 入口已启用。配对不会自动开放端口。</small
+    >
     <div v-for="p in peers" :key="p.client_id || p.node_id" class="row">
       <span
         >{{ p.name }} ·
@@ -98,6 +103,7 @@ function revoke() {
           p.node_id ? (p.online ? "在线节点" : "离线节点") : "网页终端"
         }}</span
       ><span class="grow" /><button
+        v-if="!who?.open_access"
         class="link"
         @click="
           remove = p;

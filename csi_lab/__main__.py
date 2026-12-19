@@ -20,8 +20,11 @@ def main():
     cli.add_argument("--node-port", type=int)
     cli.add_argument("--cert", type=Path)
     cli.add_argument("--key", type=Path)
+    cli.add_argument(
+        "--require-auth", action="store_true", help="启用引导码和终端、节点配对"
+    )
     args = cli.parse_args()
-    code = secrets.token_urlsafe(24)
+    code = secrets.token_urlsafe(24) if args.require_auth else None
     app = create_app(
         args.root,
         code,
@@ -49,7 +52,13 @@ def main():
             node_port=args.node_port,
             web_port=args.web_port,
         )
-    print(f"PC-A 本机一次性引导码（5 分钟有效） {code}", flush=True)
+    if code:
+        print(f"PC-A 本机一次性引导码（5 分钟有效） {code}", flush=True)
+    else:
+        print(
+            "免登录测试模式 · 可访问网页的设备可直接操作工作台，节点可自动接入。仅在可信网络使用。",
+            flush=True,
+        )
     uvicorn.run(
         app,
         host="127.0.0.1",

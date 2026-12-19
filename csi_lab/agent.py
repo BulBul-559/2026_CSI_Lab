@@ -26,6 +26,10 @@ class Rejected(RuntimeError):
     pass
 
 
+class PairingRequired(Rejected):
+    pass
+
+
 class Endpoint:
     def __init__(self, url, ca, token=None):
         u = urlsplit(url)
@@ -61,6 +65,8 @@ class Endpoint:
                 c.request(method, "/node/v1/" + path, data, h)
                 res = c.getresponse()
                 raw = res.read()
+                if path == "pair" and res.status == 403 and b"PAIRING_REQUIRED" in raw:
+                    raise PairingRequired("需要节点配对码")
                 if res.status >= 400:
                     raise Rejected(f"{path} {res.status} {raw[:180]!r}")
                 return json.loads(raw)
@@ -404,8 +410,13 @@ def main():
         if cred["url"] != args.url or cred["name"] != args.name:
             raise ValueError("请为不同 Hub 或节点指定独立凭据文件")
     else:
-        code = getpass.getpass("Node pairing code: ")
-        cred = api.call("pair", {"code": code, "name": args.name, "protocol": 1})
+        params = {"name": args.name, "protocol": 1}
+        try:
+            cred = api.call("pair", params)
+        except PairingRequired:
+            cred = api.call(
+                "pair", {**params, "code": getpass.getpass("Node pairing code: ")}
+            )
         cred.update(url=args.url, name=args.name)
         with os.fdopen(
             os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),

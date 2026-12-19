@@ -22,7 +22,7 @@ LEASE = control.LEASE
 
 class Pair(Body):
     name: Label
-    code: Label
+    code: Label | None = None
     protocol: Literal[1]
 
 
@@ -78,8 +78,9 @@ def verify(request, cx, peer=None, instance=True):
     )
     node = one(
         cx,
-        "SELECT * FROM node WHERE token_hash=? AND revoked_at IS NULL",
+        "SELECT * FROM node WHERE token_hash IN (?,?) AND revoked_at IS NULL",
         digest(token[7:]),
+        "trial:" + digest(token[7:]) if request.app.state.store.open_access else None,
     )
     require(
         node and (peer is None or node["node_id"] == peer.node_id),
@@ -154,15 +155,20 @@ def revoke(request: Request, key: str, data: Revoke):
 @wire.post("/pair")
 def pair(request: Request, data: Pair):
     with request.app.state.store.transaction(True) as cx:
-        result = cx.execute(
-            """UPDATE invitation SET used_at=? WHERE used_at IS NULL AND expires_at>? AND kind='node' AND code_hash=? AND name=?""",
-            (now(), now(), digest(data.code), data.name),
-        )
-        require(result.rowcount == 1, 403, "PAIRING_REQUIRED", "配对码失效或节点名不符")
+        trial = request.app.state.store.open_access
+        if not trial:
+            require(data.code, 403, "PAIRING_REQUIRED", "需要节点配对码")
+            result = cx.execute(
+                """UPDATE invitation SET used_at=? WHERE used_at IS NULL AND expires_at>? AND kind='node' AND code_hash=? AND name=?""",
+                (now(), now(), digest(data.code), data.name),
+            )
+            require(
+                result.rowcount == 1, 403, "PAIRING_REQUIRED", "配对码失效或节点名不符"
+            )
         key, token = uid(), secrets.token_urlsafe(32)
         cx.execute(
             "INSERT INTO node(node_id,name,token_hash,created_at) VALUES(?,?,?,?)",
-            (key, data.name, digest(token), now()),
+            (key, data.name, ("trial:" if trial else "") + digest(token), now()),
         )
         emit(cx, "node.paired", key, 1)
         return {"node_id": key, "token": token, "protocol": 1}

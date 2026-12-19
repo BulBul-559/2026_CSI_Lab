@@ -35,7 +35,7 @@ def run():
         )
         other_thread = threading.Thread(target=view.run, kwargs={"sockets": [other]})
         other_thread.start()
-        code = secrets.token_urlsafe(24)
+        code = secrets.token_urlsafe(24) if os.getenv("LAB_TEST_AUTH") == "1" else None
         url = f"http://127.0.0.1:{sock.getsockname()[1]}"
         server = uvicorn.Server(
             uvicorn.Config(
@@ -66,7 +66,7 @@ def run():
                     env={
                         **os.environ,
                         "LAB_TEST_URL": url,
-                        "LAB_TEST_CODE": code,
+                        "LAB_TEST_CODE": code or "",
                         "LAB_VIEW_URL": f"http://127.0.0.1:{other.getsockname()[1]}",
                     },
                 ).returncode

@@ -11,13 +11,23 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   const click = (name) =>
     page.getByRole("button", { name, exact: true }).click({ timeout: 6000 });
   await page.goto("/");
-  await page.locator("input[type=password]").fill(process.env.LAB_TEST_CODE);
-  await click("进入工作台");
-  await click("个人");
-  await page.getByLabel("配对类型").selectOption("node");
-  await page.getByLabel("配对名称").fill("PC-A");
-  await click("生成一次性配对码");
-  await expect(page.locator("code")).toHaveText(/^[a-zA-Z0-9_-]{24}$/);
+  if (process.env.LAB_TEST_CODE) {
+    await page.locator("input[type=password]").fill(process.env.LAB_TEST_CODE);
+    await click("进入工作台");
+    await click("个人");
+    await page.getByLabel("配对类型").selectOption("node");
+    await page.getByLabel("配对名称").fill("PC-A");
+    await click("生成一次性配对码");
+    await expect(page.locator("code")).toHaveText(/^[a-zA-Z0-9_-]{24}$/);
+  } else {
+    await expect(page.getByRole("button", { name: "新建项目" })).toBeVisible();
+    await expect(page.locator("input[type=password]")).toHaveCount(0);
+    await page.context().clearCookies();
+    await page.reload();
+    await click("个人");
+    await expect(page.getByText(/浏览器和采集节点自动接入/)).toBeVisible();
+    await expect(page.getByLabel("配对类型")).toHaveCount(0);
+  }
   await page.locator(".dialog .row button").first().click();
   await expect(page.locator("code")).toHaveCount(0);
   await click("观测");

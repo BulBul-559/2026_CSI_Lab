@@ -55,6 +55,7 @@ class Store:
         self.epoch = uid()
         self.writer = Lock()
         self.owner = None
+        self.open_access = False
 
     def acquire(self):
         if self.owner:

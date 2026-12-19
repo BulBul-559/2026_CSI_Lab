@@ -4,7 +4,8 @@ export type Operator = {
   client_id: string;
   display_name: string;
   operator_id: string;
-  csrf_token: string;
+  csrf_token: string | null;
+  open_access?: boolean;
   version: number;
   local?: number;
 };
@@ -65,7 +66,7 @@ export async function api<T = any>(
     if (!(data instanceof FormData))
       headers["content-type"] = "application/json";
     if (who.value) {
-      headers["X-CSRF-Token"] = who.value.csrf_token;
+      if (who.value.csrf_token) headers["X-CSRF-Token"] = who.value.csrf_token;
       headers["X-Operator-ID"] = who.value.operator_id;
     }
     headers["Idempotency-Key"] = crypto.randomUUID();

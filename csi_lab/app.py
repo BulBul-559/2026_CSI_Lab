@@ -74,8 +74,9 @@ async def stream(request, epoch, after):
             await asyncio.sleep(0.3)
 
 
-def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
+def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1]")):
     store = Store(root)
+    store.open_access = bootstrap_code is None
     store.live = Window()
 
     @asynccontextmanager
@@ -106,7 +107,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
     app.state.store = store
     app.state.library = views.Library()
     app.state.secret = secrets.token_bytes(32)
-    app.state.bootstrap_hash = digest(bootstrap_code)
+    app.state.bootstrap_hash = digest(bootstrap_code) if bootstrap_code else None
     app.state.bootstrap_until = now() + 300000
 
     @app.exception_handler(Problem)
@@ -137,7 +138,23 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
         ):
             reply = await failed(req, Problem(403, "WRONG_SCOPE", "拒绝非本站请求"))
         else:
+            fresh = None
+            if (
+                store.open_access
+                and req.url.path.startswith("/api/v1/")
+                and req.url.path != "/api/v1/health"
+                and (
+                    not req.cookies.get("lab_trial")
+                    or req.url.path == "/api/v1/access/me"
+                )
+            ):
+                try:
+                    fresh = await asyncio.to_thread(access.prepare_trial, req)
+                except sqlite3.OperationalError as exc:
+                    return await storage(req, exc)
             reply = await call_next(req)
+            if fresh:
+                access.set_cookie(req, reply, "lab_trial", fresh, access.TRIAL_SECONDS)
         reply.headers["X-Request-ID"] = req.state.request_id
         reply.headers["Cache-Control"] = "no-store"
         reply.headers["X-Content-Type-Options"] = "nosniff"
@@ -148,6 +165,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
         with store.transaction() as cx:
             return {
                 "version": __version__,
+                "open_access": store.open_access,
                 "schema": cx.execute("PRAGMA user_version").fetchone()[0],
             }
 
