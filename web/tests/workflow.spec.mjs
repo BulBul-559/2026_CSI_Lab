@@ -166,6 +166,13 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await click("整组通过");
   await expect(page.getByText("已通过", { exact: true })).toBeVisible();
   await expect(page.getByText("原始频响稳定性")).toBeVisible();
+  await page.getByText(/复算质检与现场标注/).click();
+  await page.getByLabel("参考包", { exact: true }).fill("23");
+  await click("重新质检");
+  await expect(page.getByText(/参考 #23/)).toHaveCount(2);
+  await page.getByLabel("现场说明").fill("现场复核完毕");
+  await click("追加标注");
+  await expect(page.getByText(/现场复核完毕/)).toBeVisible();
   await page.getByText("后处理预览 · 对照原始频响").click();
   await page.getByLabel("包序位").fill("25");
   await page.getByLabel("模板补偿").check();

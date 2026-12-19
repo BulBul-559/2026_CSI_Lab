@@ -7,6 +7,8 @@ export type Report = {
   metrics: {
     reason?: string;
     reference: number;
+    first?: number;
+    last?: number;
     count: number;
     correlation: Stats;
     curve: number[];
@@ -67,8 +69,10 @@ const show = (v?: number) => (v == null ? "未知" : v.toFixed(2));
             />
           </svg>
           <small
-            >第 1–{{ m.count }} 包 · 参考 #{{ m.reference }} · 纵轴
-            {{ Math.min(0.99, ...m.curve).toFixed(4) }}–1</small
+            >第 {{ m.first ?? 1 }}–{{ m.last ?? m.count }} 包 · 参考 #{{
+              m.reference
+            }}
+            · 纵轴 {{ Math.min(0.99, ...m.curve).toFixed(4) }}–1</small
           >
         </template>
         <p>

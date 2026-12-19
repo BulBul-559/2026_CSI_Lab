@@ -38,6 +38,13 @@ def extract(store, group, cell, spec):
             "原始数据或配置不一致",
         )
         review = find(cx, "review", cell["review_id"])
+        from .revisions import notes
+
+        review["annotations"] = [
+            n
+            for n in notes(cx, cell["package_id"])
+            if n["annotation_id"] <= (cell.get("annotation_id") or "")
+        ]
         require(
             review["package_id"] == pkg["package_id"]
             and review["decision"] == "accepted",
@@ -147,6 +154,15 @@ def write_package(root, group, spec, cell, number, store, data, capture):
         process.attrs.update(source="he20_com13.csv", unit="complex rotation")
     for di, role in enumerate(spec["roles"]):
         item = next(i for i in pkg["items"] if i["role"] == role)
+        arrival = json.loads(manifest["run"]["arrival"])
+        for revision in review.get("annotations", []):
+            if revision["xyz_m"] is None:
+                continue
+            for site in [arrival["tx"], *arrival.get("rx", [])]:
+                if site.get("role", "tx") == revision["role"]:
+                    site.update(xyz_m=revision["xyz_m"], source="annotation")
+            if revision["role"] == role:
+                item["placement"].update(xyz_m=revision["xyz_m"], source="annotation")
         base = items.create_group(item["item_id"])
         base.attrs["role"] = role
         frames = lanes[role]
@@ -224,7 +240,7 @@ def write_package(root, group, spec, cell, number, store, data, capture):
                 **cell,
                 "role": role,
                 "item": item,
-                "arrival": json.loads(manifest["run"]["arrival"]),
+                "arrival": arrival,
                 "session_id": manifest["run"]["session_id"],
                 "contributors": [
                     events[j]["source_index"][role] for j in choice["indices"]

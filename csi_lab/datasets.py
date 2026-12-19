@@ -386,6 +386,17 @@ def release(request: Request, key: str):
         reviews = dict(
             cx.execute("SELECT package_id,review_id FROM review ORDER BY revision_no")
         )
+        notes = dict(
+            cx.execute(
+                "SELECT package_id,max(annotation_id) FROM annotation GROUP BY package_id"
+            )
+        )
+        r["changed_annotations"] = [
+            c["package_id"]
+            for g in snap["groups"].values()
+            for c in g["cells"]
+            if notes.get(c["package_id"]) != c.get("annotation_id")
+        ]
         r["changed_reviews"] = [
             c["package_id"]
             for g in snap["groups"].values()

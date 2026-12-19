@@ -209,7 +209,7 @@ def frames(
 
 
 @router.get("/packages/{key}/quality")
-def quality(request: Request, key: str):
+def quality(request: Request, key: str, history: bool = False):
     with read(request) as (cx, _):
         pkg = package_info(cx, key)
         index = index_for(request.app.state.store, cx, key)
@@ -219,6 +219,8 @@ def quality(request: Request, key: str):
           WHERE i.package_id=? ORDER BY q.quality_id DESC""",
             key,
         )
+        if not history:
+            reports = list({r["item_id"]: r for r in reversed(reports)}.values())
         for r in reports:
             r["metrics"] = json.loads(r["metrics"])
         return {

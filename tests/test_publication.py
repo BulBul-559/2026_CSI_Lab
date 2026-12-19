@@ -198,6 +198,64 @@ def test_failed_export_and_retry(hub, monkeypatch):
     assert wait(hub, release["release_id"])["state"] == "ready"
 
 
+def test_revisions(hub):
+    from csi_lab.archive import seal
+
+    b, path, _, sha = start(hub)
+    assert seal(b.store, b.key)["package_id"] == b.pid
+    url = "packages/" + b.pid
+    p = checked(hub.get(url))
+
+    def post(suffix, payload, offset=0):
+        return hub.post(
+            url + suffix, json=payload, headers=headers(uid(), p["version"] + offset)
+        )
+
+    old = checked(hub.get(url + "/reviews"))["items"]
+    assert post("/quality", {"first": 4, "reference": 1}).status_code == 422
+    q = checked(post("/quality", {"first": 4, "last": 20, "reference": 10}))
+    latest = checked(hub.get(url + "/quality"))["items"]
+    assert len(latest) == 2 and {i["quality_id"] for i in latest} == set(
+        q["quality_ids"]
+    )
+    for i in latest:
+        m = i["metrics"]
+        assert (m["first"], m["last"], m["reference"], m["count"]) == (4, 20, 10, 17)
+    assert len(checked(hub.get(url + "/quality?history=true"))["items"]) == 4
+    assert checked(hub.get(url + "/reviews"))["items"] == old
+    note = checked(
+        post("/annotations", {"role": "B", "xyz_m": [2.2, 3, 1], "note": "复测坐标"})
+    )
+
+    def publish(token):
+        return hub.post(
+            path + "/releases",
+            json={"validation_hash": token, "completeness": "partial", "note": "样例"},
+            headers=headers(uid(), 2),
+        )
+
+    assert publish(sha).status_code == 409
+    new = checked(hub.post(path + "/validate", json={}))["validation_hash"]
+    key = checked(publish(new))["release_id"]
+    assert wait(hub, key)["state"] == "ready"
+    view = checked(hub.post("views", json={"release_id": key}))
+    with h5py.File(io.BytesIO(hub.get("releases/" + key + "/file").content)) as f:
+        g = f["groups"][next(iter(view["groups"]))]
+        source = json.loads(g["capture/sources"][0, 0, 1])
+        assert source["item"]["placement"]["xyz_m"] == [2.2, 3, 1]
+        assert source["arrival"]["rx"][1]["xyz_m"] == [2.2, 3, 1]
+    assert checked(hub.get(url))["items"][1]["placement"]["xyz_m"] == [2.1, 3, 1]
+    assert post("/annotations", {"note": "旧版本"}, 1).status_code == 409
+    checked(
+        post(
+            "/annotations",
+            {"prior_annotation_id": note["annotation_id"], "note": "已核对"},
+            1,
+        )
+    )
+    assert checked(hub.get("releases/" + key))["changed_annotations"] == [b.pid]
+
+
 def test_10000():
     n = 10000
     for layout in ("by_rx_tx", "independent"):

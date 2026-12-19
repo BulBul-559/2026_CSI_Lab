@@ -26,6 +26,7 @@ from . import (
     publisher,
     radio,
     recording,
+    revisions,
     scenes,
     views,
 )
@@ -195,6 +196,7 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
         plans,
         radio,
         recording,
+        revisions,
         packages,
         plots,
         nodes,

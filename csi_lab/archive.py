@@ -237,6 +237,13 @@ def seal(store, key):
     """Call after Tx stop and drain deadline. Finalizing freezes all inputs before I/O."""
     with store.transaction(True) as cx:
         run = find(cx, "run", key)
+        sealed = one(
+            cx,
+            "SELECT * FROM package WHERE run_id=? AND manifest_asset_id IS NOT NULL",
+            key,
+        )
+        if sealed:
+            return sealed
         if run["state"] != "finalizing":
             run = progress(cx, key, {"draining"}, "finalizing")
         session = find(cx, "session", run["session_id"])
@@ -339,6 +346,10 @@ def seal(store, key):
     terminal = run["intent"] or ("failed" if errors else "completed")
     status = "pending_review" if terminal == "completed" else "incomplete"
     with store.transaction(True) as cx:
+        # Another finalizer may have finished while we were checking the raw blocks.
+        current = find(cx, "package", pid)
+        if current["manifest_asset_id"]:
+            return current
         progress(
             cx,
             key,

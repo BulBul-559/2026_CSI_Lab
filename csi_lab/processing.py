@@ -169,7 +169,7 @@ def summary(x):
     }
 
 
-def quality(h, k):
+def quality(h, k, reference=None):
     z = h.astype(np.complex128)
     power = np.linalg.norm(z, axis=1)
     n = len(z)
@@ -180,7 +180,7 @@ def quality(h, k):
     if (power == 0).any() or not np.isfinite(power).all():
         result["reason"] = "存在零能量或无效包"
         return result
-    ref = (n - 1) // 2
+    ref = (n - 1) // 2 if reference is None else reference
     corr = (abs((z * z[ref].conj()).sum(axis=1)) / (power * power[ref])).clip(0, 1)
     counts, a, _, _ = trend(z, k)
     return dict(
@@ -193,9 +193,9 @@ def quality(h, k):
     )
 
 
-def metrics(frames, cfg):
+def metrics(frames, cfg, reference=None):
     k, _ = axis(cfg)
-    result = quality(decode(frames, cfg), k)
+    result = quality(decode(frames, cfg), k, reference)
     deltas = [(b.tx_us - a.tx_us) & 0xFFFFFFFF for a, b in pairwise(frames)]
     result.update(
         count=len(frames),

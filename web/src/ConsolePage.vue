@@ -13,6 +13,8 @@ import { api, action, busy, error, type Site } from "./api";
 import type { Task, Stop, Device, Mode } from "./planning";
 import Waves from "./Waves.vue";
 import Quality, { type Report } from "./Quality.vue";
+import ReviewTools, { type Note } from "./ReviewTools.vue";
+const notes = ref<Note[]>([]);
 import ProcessPreview from "./ProcessPreview.vue";
 const reports = ref<Report[]>([]),
   gaps = ref(0);
@@ -146,22 +148,25 @@ let alive = true,
 function back() {
   location.hash = "";
 }
-async function selectGroup(id?: string) {
+async function selectGroup(id?: string, preserve = false) {
   const n = ++serial;
   if (!id) {
     group.value = undefined;
     return;
   }
-  const [g, r, q] = await Promise.all([
+  const [g, r, q, a] = await Promise.all([
     api<Group>("packages/" + id),
     api("packages/" + id + "/reviews"),
     api("packages/" + id + "/quality"),
+    api("packages/" + id + "/annotations"),
   ]);
   if (n !== serial || !alive) return;
   group.value = g;
   reports.value = q.items;
   gaps.value = q.sequence_gaps;
   log.value = r.items;
+  notes.value = a.items;
+  if (preserve) return;
   evidence.value = {};
   reason.value = "";
 }
@@ -516,6 +521,13 @@ function decide(decision: string) {
       </div>
       <template v-if="group">
         <Quality v-if="reports.length" :reports="reports" :gaps="gaps" />
+        <ReviewTools
+          :key="group.package_id"
+          :group="group"
+          :notes="notes"
+          :can-evaluate="group.status !== 'incomplete'"
+          :reload="() => selectGroup(group?.package_id, true)"
+        />
         <ProcessPreview
           v-if="group.status !== 'incomplete'"
           :key="group.package_id"

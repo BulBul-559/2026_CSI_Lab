@@ -112,10 +112,13 @@ async function open(payload: unknown) {
   problem.value = "";
   try {
     meta.value = await api("views", payload);
-    if (props.release)
-      changed.value = (
-        await api("releases/" + props.release)
-      ).changed_reviews.length;
+    if (props.release) {
+      const current = await api("releases/" + props.release);
+      changed.value = new Set([
+        ...current.changed_reviews,
+        ...current.changed_annotations,
+      ]).size;
+    }
     gid.value = Object.keys(meta.value.groups)[0];
     await reset();
   } catch (e) {
@@ -277,7 +280,7 @@ function active(p: any) {
     </div>
     <p class="warn" role="alert" v-if="problem">{{ problem }}</p>
     <p class="warn" v-if="changed">
-      发布后有 {{ changed }} 组审核发生变更。这里保留发布时的记录。
+      发布后有 {{ changed }} 组审核或标注发生变更。这里保留发布时的记录。
     </p>
     <fieldset v-if="group" :disabled="waiting">
       <div class="grid">

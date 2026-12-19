@@ -135,7 +135,9 @@ def candidates(cx, base):
     records = rows(
         cx,
         """SELECT p.package_id,p.status,p.triggered_at,p.version,r.station_id,r.target_count,
-        v.review_id,a.sha256 AS manifest_sha256 FROM package p JOIN run r USING(run_id)
+        v.review_id,a.sha256 AS manifest_sha256,
+        (SELECT max(annotation_id) FROM annotation WHERE package_id=p.package_id) annotation_id
+        FROM package p JOIN run r USING(run_id)
         JOIN station s USING(station_id) JOIN task t USING(task_id) JOIN job j USING(job_id)
         LEFT JOIN review v ON v.package_id=p.package_id AND v.revision_no=(SELECT max(revision_no) FROM review WHERE package_id=p.package_id)
         LEFT JOIN asset a ON a.asset_id=p.manifest_asset_id
