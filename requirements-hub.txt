@@ -1,0 +1,7 @@
+fastapi==0.168.3
+uvicorn==0.58.0
+uuid6==2025.0.1
+python-multipart==0.0.37
+numpy>=2,<3
+pyserial==3.5
+h5py>=3.12,<4

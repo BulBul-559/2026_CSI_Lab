@@ -1,0 +1,153 @@
+import asyncio
+import json
+import secrets
+import sqlite3
+import time
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from . import __version__, access, projects
+from .http import Problem, read, require
+from .store import Store, digest, encode, now, one, rows, uid
+
+
+def events(request, epoch, after):
+    with read(request) as (cx, _):
+        bounds = one(cx, "SELECT min(event_id) lo,max(event_id) hi FROM event")
+        if (
+            epoch != request.app.state.store.epoch
+            or after > (bounds["hi"] or 0)
+            or after < (bounds["lo"] or 1) - 1
+        ):
+            return None
+        return rows(
+            cx,
+            "SELECT * FROM event WHERE event_id>? ORDER BY event_id LIMIT 250",
+            after,
+        )
+
+
+async def stream(request, epoch, after):
+    beat = time.monotonic()
+    while True:
+        try:
+            batch = await asyncio.to_thread(events, request, epoch, after)
+        except Problem:
+            yield "event: access.expired\ndata: {}\n\n"
+            return
+        if batch is None:
+            yield "event: snapshot.required\ndata: {}\n\n"
+            return
+        for item in batch:
+            after = item["event_id"]
+            item["data"] = json.loads(item["data"])
+            yield f"id: {after}\nevent: {item['type']}\ndata: {encode(item)}\n\n"
+        if not batch:
+            if time.monotonic() - beat >= 10:
+                yield ": heartbeat\n\n"
+                beat = time.monotonic()
+            await asyncio.sleep(0.3)
+
+
+def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
+    store = Store(root)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        store.start()
+        try:
+            yield
+        finally:
+            store.close()
+
+    app = FastAPI(
+        title="CSI Lab",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.store = store
+    app.state.secret = secrets.token_bytes(32)
+    app.state.bootstrap_hash = digest(bootstrap_code)
+    app.state.bootstrap_until = now() + 300000
+
+    @app.exception_handler(Problem)
+    async def failed(req, exc):
+        return JSONResponse(
+            {"error": exc.error, "request_id": req.state.request_id}, exc.status
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation(req, exc):
+        fields = [".".join(map(str, error["loc"])) for error in exc.errors()]
+        return await failed(
+            req, Problem(422, "BAD_INPUT", "参数格式错误", fields=fields)
+        )
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def storage(req, exc):
+        return await failed(
+            req, Problem(503, "STORAGE_UNAVAILABLE", "数据库不可用，请核查磁盘状态")
+        )
+
+    @app.middleware("http")
+    async def boundary(req, call_next):
+        req.state.request_id = uid()
+        origin = req.headers.get("origin")
+        if req.url.hostname not in hosts or (
+            origin and origin != str(req.base_url).rstrip("/")
+        ):
+            reply = await failed(req, Problem(403, "WRONG_SCOPE", "拒绝非本站请求"))
+        else:
+            reply = await call_next(req)
+        reply.headers["X-Request-ID"] = req.state.request_id
+        reply.headers["Cache-Control"] = "no-store"
+        reply.headers["X-Content-Type-Options"] = "nosniff"
+        return reply
+
+    @app.get("/api/v1/health")
+    def health():
+        with store.transaction() as cx:
+            return {
+                "version": __version__,
+                "schema": cx.execute("PRAGMA user_version").fetchone()[0],
+            }
+
+    @app.get("/api/v1/snapshot")
+    def snapshot(request: Request):
+        with read(request) as (cx, who):
+            watermark = one(cx, "SELECT max(event_id) AS id FROM event")["id"] or 0
+            return {
+                "hub_epoch": store.epoch,
+                "event_id": watermark,
+                "server_time": now(),
+                "identity": who,
+                "session": None,
+                "active_run": None,
+                "pending_review": [],
+                "nodes": [],
+                "current_station": None,
+                "works": [],
+            }
+
+    @app.get("/api/v1/events")
+    def subscribe(request: Request, hub_epoch: str, after: int = 0):
+        with read(request):
+            cursor = request.headers.get("last-event-id", str(after))
+            require(
+                cursor.isascii() and cursor.isdigit() and len(cursor) <= 19,
+                400,
+                "BAD_INPUT",
+                "事件游标非法",
+            )
+        return StreamingResponse(
+            stream(request, hub_epoch, int(cursor)), media_type="text/event-stream"
+        )
+
+    for module in (access, projects):
+        app.include_router(module.router, prefix="/api/v1")
+    return app
