@@ -15,6 +15,7 @@ from . import (
     __version__,
     access,
     archive,
+    control,
     nodes,
     packages,
     plans,
@@ -23,6 +24,7 @@ from . import (
     recording,
     scenes,
 )
+from .coordinator import Coordinator
 from .http import Problem, read, require
 from .store import Store, digest, encode, now, one, rows, uid
 
@@ -74,7 +76,12 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
         try:
             radio.seed(store)
             archive.recover(store)
-            yield
+            manager = Coordinator(store)
+            manager.start()
+            try:
+                yield
+            finally:
+                manager.stop()
         finally:
             store.close()
 
@@ -167,7 +174,17 @@ def create_app(root, bootstrap_code, hosts=("127.0.0.1", "localhost", "[::1]")):
             stream(request, hub_epoch, int(cursor)), media_type="text/event-stream"
         )
 
-    for module in (access, projects, scenes, plans, radio, recording, packages, nodes):
+    for module in (
+        access,
+        projects,
+        scenes,
+        plans,
+        radio,
+        recording,
+        packages,
+        nodes,
+        control,
+    ):
         app.include_router(module.router, prefix="/api/v1")
     static = Path(__file__).resolve().parents[1] / "web" / "dist"
     if (static / "index.html").is_file():

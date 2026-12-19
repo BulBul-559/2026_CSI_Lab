@@ -38,7 +38,7 @@ class End(Body):
 def lane(cx, item_id, context):
     row = one(
         cx,
-        """SELECT i.*,p.status,r.run_id,r.state,r.intent,r.frame_epoch,r.session_id,
+        """SELECT i.*,p.status,r.run_id,r.state,r.intent,r.frame_epoch,r.session_id,s.config,
         s.generation,s.hub_epoch,d.node_id,d.node_instance_id,d.path,e.summary
         FROM item i JOIN package p USING(package_id) JOIN run r USING(run_id)
         JOIN session s USING(session_id) JOIN session_device d ON d.session_id=s.session_id AND d.device_id=i.device_id AND d.role=i.role
@@ -152,6 +152,25 @@ def receive(store, context, item_id, no, content, checksum):
             cx.execute(
                 "UPDATE item SET record_count=record_count+?,chunk_count=chunk_count+1 WHERE item_id=?",
                 (len(frames), item_id),
+            )
+            config = json.loads(row["config"])
+            cx.executemany(
+                "INSERT OR IGNORE INTO receipt VALUES(?,?,?,?)",
+                [
+                    (context.package_id, f.seq, f.tx_us, item_id)
+                    for f in frames
+                    if not f.invalid
+                    and f.ch == config["channel"]
+                    and f.fmt == config["fmt"]
+                    and f.secondary == config["secondary"]
+                    and len(f.qi) in (config["length"], config["length"] + 2)
+                ],
+            )
+            cx.execute(
+                """UPDATE package SET matched=(SELECT count(*) FROM (
+                SELECT 1 FROM receipt WHERE package_id=? GROUP BY seq,tx_us HAVING count(*)=?))
+                WHERE package_id=?""",
+                (context.package_id, len(config["rx"]), context.package_id),
             )
             return ack(lane(cx, item_id, context))
     raise Problem(409, "CHUNK_CONFLICT", "已入库的同号块内容不同")
@@ -326,6 +345,7 @@ def seal(store, key):
                 "UPDATE item SET valid_count=?,unmatched_count=?,missing_reason=? WHERE item_id=?",
                 (valid, valid - index["matched"], errors.get(role), item["item_id"]),
             )
+        cx.execute("DELETE FROM receipt WHERE package_id=?", (pid,))
         emit(cx, "package." + status, pid, 2)
         return find(cx, "package", pid)
 
@@ -336,6 +356,7 @@ def recover(store):
             "UPDATE session SET state='faulted',ended_at=?,version=version+1 WHERE state IN ('ready','configuring','stopping')",
             (now(),),
         )
+        cx.execute("UPDATE node_command SET state='void' WHERE state='queued'")
         run = active_run(cx)
         if not run:
             return

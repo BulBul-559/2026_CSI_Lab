@@ -115,6 +115,10 @@ def checked_station(cx, key, plan_id, session_id, generation):
     task = detail_task(cx, station["task_id"])
     editable(cx, find(cx, "job", task["job_id"])["scene_version_id"])
     session = find(cx, "session", session_id)
+    if session["lease_until"]:
+        from .control import unavailable
+
+        require(not unavailable(cx, session_id), 409, "NODE_LOST", "参与节点已失联")
     require(
         session["state"] == "ready"
         and session["generation"] == generation
@@ -324,6 +328,12 @@ def cancel(request: Request, key: str, data: Cancellation):
         )
         require(not run["intent"], 409, "STATE_CHANGED", "已请求结束")
         state = "draining" if data.package_id else "cancelled"
+        if run["state"] == "arming":
+            from .control import stop
+
+            s = find(cx, "session", run["session_id"])
+            if s["lease_until"]:
+                stop(cx, s)
         progress(
             cx,
             key,

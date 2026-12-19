@@ -10,14 +10,14 @@ from fastapi.responses import JSONResponse
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
-from . import archive
+from . import archive, control
 from .frames import MAX_BYTES
 from .http import Body, Change, Label, Problem, command, find, match, read, require
 from .store import digest, emit, encode, now, one, rows, uid
 
 router = APIRouter()
 wire = APIRouter(prefix="/node/v1")
-LEASE = 6000
+LEASE = control.LEASE
 
 
 class Pair(Body):
@@ -30,7 +30,7 @@ class Board(Body):
     firmware_id: int = Field(ge=0, le=2)
     hardware_id: Label
     port: Label
-    path: Literal["usb", "ethernet"] = "usb"
+    path: Literal["usb", "ethernet", "cache", "air"] = "usb"
     cache_capacity: int | None = Field(default=None, ge=0)
     firmware: str = ""
 
@@ -231,8 +231,103 @@ def exchange(request: Request, data: Ping):
             "hub_epoch": store.epoch,
             "lease_ms": LEASE,
             "session": member(cx, data.node_id),
-            "commands": [],
+            "commands": control.inbox(cx, n, data.last_command_no),
         }
+
+
+class Answer(Instance):
+    hub_epoch: Label
+    command_no: int
+    ok: bool
+    error: str = ""
+    evidence: dict = Field(default_factory=dict)
+
+
+@wire.put("/commands/{key}/ack")
+def answer(request: Request, key: str, data: Answer):
+    with request.app.state.store.transaction(True) as cx:
+        verify(request, cx, data)
+        cmd = one(
+            cx,
+            "SELECT * FROM node_command WHERE command_id=? AND node_id=? AND node_instance_id=? AND hub_epoch=? AND command_no=?",
+            key,
+            data.node_id,
+            data.node_instance_id,
+            data.hub_epoch,
+            data.command_no,
+        )
+        require(cmd, 403, "WRONG_SCOPE", "命令不属于当前节点")
+        result = encode(data.model_dump())
+        if cmd["state"] == "ack":
+            require(result == cmd["result"], 409, "ACK_CONFLICT", "应答已改变")
+            return {"state": "ack"}
+        require(
+            cmd["state"] == "queued" and now() <= cmd["deadline"],
+            409,
+            "EXPIRED",
+            "命令已撤销或过期",
+        )
+        p = json.loads(cmd["payload"])
+        if data.ok:
+            e = data.evidence
+            expected = {
+                "configure": "configured",
+                "prepare": "prepared",
+                "drain": "drained",
+                "abort": "aborted",
+                "stop": "stopped",
+            }.get(cmd["type"])
+            if cmd["stage"] == "listen":
+                expected = (
+                    "bridge_pending"
+                    if p["config"]["tx_path"] == "air" and "tx" in p["assigned_roles"]
+                    else "listening"
+                )
+            if cmd["stage"] == "transmit":
+                expected = "started"
+            require(
+                e.get("state") == expected
+                and e.get("config_hash") == p["config_hash"]
+                and e.get("frame_epoch") == p["frame_epoch"],
+                409,
+                "BAD_EVIDENCE",
+                "应答状态、配置或代次与请求不符",
+            )
+            if cmd["type"] in ("prepare", "configure"):
+                for r in p["assigned_roles"]:
+                    b = p["devices"][r]
+                    report = (
+                        e.get("boards", {}).get(r, {})
+                        if isinstance(e.get("boards"), dict)
+                        else {}
+                    )
+                    require(
+                        isinstance(report, dict)
+                        and report.get("hardware_id") == b["hardware_id"]
+                        and report.get("firmware_id") == b["firmware_id"]
+                        and report.get("channel") == p["config"]["channel"]
+                        and report.get("mode_id") == p["config"]["mode_id"],
+                        409,
+                        "BAD_EVIDENCE",
+                        "设备应答与配置不一致",
+                        role=r,
+                    )
+                    if b["path"] == "cache":
+                        cap = report.get("cache_capacity")
+                        require(
+                            isinstance(cap, int)
+                            and cap >= p.get("target_count", 1)
+                            and report.get("count") == 0,
+                            409,
+                            "CACHE_UNAVAILABLE",
+                            "缓存未就绪",
+                            role=r,
+                        )
+        cx.execute(
+            "UPDATE node_command SET state='ack',result=?,answered_at=? WHERE command_id=?",
+            (result, now(), key),
+        )
+        return {"state": "ack"}
 
 
 def binding(request, run_id, item_id):
