@@ -24,6 +24,9 @@ static bool use_native_usb;
 static atomic_int source=-1;
 static atomic_uint drops, ok, fail, until, gen;
 static atomic_bool busy;
+static atomic_bool frozen;
+static atomic_int stream_dst=-1;
+static QueueHandle_t stream_done;
 static QueueHandle_t queue;
 static esp_timer_handle_t timer;
 static uint32_t payload[12]={0x34495343};
@@ -38,7 +41,7 @@ typedef struct __attribute__((packed)){
 
 static void receive(void *ctx,wifi_csi_info_t *c){
     int s=source;
-    if(!c||s<0||s==id||!c->buf||!c->payload||!c->len||c->len>508)return;
+    if(frozen||!c||s<0||s==id||!c->buf||!c->payload||!c->len||c->len>508)return;
     if(memcmp(c->mac,macs[s],6)&&(s!=0||memcmp(c->mac,external0,6)))return;
     for(int p=0;p+16<=c->payload_len&&p<=64;p++){
         const uint8_t *b=c->payload+p;
@@ -54,7 +57,13 @@ static void receive(void *ctx,wifi_csi_info_t *c){
     }
 }
 static void sent(const esp_now_send_info_t *info,esp_now_send_status_t status){
-    if(!info||!info->des_addr||memcmp(info->des_addr,bc,6))return;
+    if(!info||!info->des_addr)return;
+    int dst=stream_dst;
+    if(dst>=0&&!memcmp(info->des_addr,dst?macs[dst]:external0,6)){
+        uint8_t ack=status==ESP_NOW_SEND_SUCCESS;
+        xQueueSend(stream_done,&ack,0);
+    }
+    if(memcmp(info->des_addr,bc,6))return;
     if(status==ESP_NOW_SEND_SUCCESS)ok++;else fail++;
     busy=false;
 }
@@ -126,13 +135,17 @@ static esp_err_t setup(int src,int ch,int mode,int force,int interval,unsigned e
 #include "control.h"
 static void command(char *line);
 #include "ether.h"
+#include "readout.h"
 static void command(char *line){
     int src,ch,mode,force,interval;
     unsigned epoch,ms;
     esp_err_t rc=ESP_OK;
     static char out[1250];
     out[0]=0;
-    if(!strcmp(line,"INFO")){
+    if(!strncmp(line,"READ2 ",6)||!strncmp(line,"READ3 ",6)){
+        stream_range(line);
+        return;
+    }else if(!strcmp(line,"INFO")){
         describe_board(out);
     }else if(sscanf(line,"WHO %d %u",&src,&epoch)==2){
         rc=query_board(src,epoch,out);
@@ -222,7 +235,7 @@ void app_main(void){
         frame_t frame;
         if(xQueueReceive(queue,&frame,pdMS_TO_TICKS(2))){
             if(recorder>=0){
-                if(frame.epoch==gen&&store_frame(&frame))touch_cache();
+                if(!frozen&&frame.epoch==gen&&store_frame(&frame))touch_cache();
                 continue;
             }
             int n=offsetof(frame_t,buf)+frame.len;

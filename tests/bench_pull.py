@@ -83,6 +83,8 @@ def start(stack, hub, opts):
         }
 
     agent = Agent(call, cred["node_id"], scan()["devices"], scanner=scan, probe=poll)
+    agent.driver.read_limit = opts.protocol
+    agent.driver.window = opts.window
     thread = threading.Thread(target=agent.run)
     thread.start()
     stack.callback(thread.join, 8)
@@ -375,6 +377,14 @@ def main():
     parser.add_argument(
         "--visit", action="store_true", help="一次到访，六个配置各录 100 对，集中待审"
     )
+    parser.add_argument(
+        "--protocol",
+        type=int,
+        choices=[1, 2, 3],
+        default=3,
+        help="最高允许协议，1 PULL、2 BIN、3 RANGE",
+    )
+    parser.add_argument("--window", type=int, choices=[1, 2, 4, 8, 16], default=16)
     opts = parser.parse_args()
     if opts.visit and (
         opts.rx == "single"

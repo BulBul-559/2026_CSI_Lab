@@ -22,6 +22,7 @@ static void touch_cache(void){
 }
 static void release_cache(void){
     recorder=-1;
+    frozen=false;
     release_frame_cache();
 }
 static const uint8_t *address(int n){return n==0?external0:macs[n];}
@@ -38,6 +39,7 @@ static void send_presence(int peer,unsigned op,unsigned nonce){
     esp_now_send(address(peer),(uint8_t*)&m,sizeof(m));
 }
 #include "board_info.h"
+#include "cache_range.h"
 static esp_err_t presence(int peer,unsigned nonce,char *out){
     if(peer<0||peer>2||peer==id)return ESP_ERR_INVALID_ARG;
     if(!idle_radio())return ESP_ERR_INVALID_STATE;
@@ -67,6 +69,9 @@ static void on_control(const esp_now_recv_info_t *info,const uint8_t *data,int l
         return;
     }
     int peer=asking;
+    if(len==sizeof(range_reply_t)&&peer>=0&&!memcmp(info->src_addr,address(peer),6)){
+        xQueueSend(ranges,data,0);return;
+    }
     if(len==sizeof(cache_reply_t)&&peer>=0&&!memcmp(info->src_addr,address(peer),6)){
         xQueueSend(answers,data,0);return;
     }
@@ -75,7 +80,7 @@ static void on_control(const esp_now_recv_info_t *info,const uint8_t *data,int l
         if(i==id||memcmp(info->src_addr,address(i),6))continue;
         control_t msg;
         memcpy(&msg,data,sizeof(msg));
-        if(msg.magic!=0x354c5443||msg.op>BOARD_QUERY||!msg.epoch)return;
+        if(msg.magic!=0x354c5443||msg.op>READ_RANGE||!msg.epoch)return;
         if(msg.op==ANNOUNCE){last_beat[i]=(unsigned)(esp_timer_get_time()/1000);return;}
         if(msg.op==PRESENCE_REPLY){echoed[i]=msg.epoch;return;}
         msg.op|=(uint32_t)i<<8;
@@ -87,6 +92,8 @@ static void init_control(void){
     init_frame_cache();
     init_board_info();
     answers=xQueueCreate(2,sizeof(cache_reply_t));assert(answers);
+    ranges=xQueueCreate(16,sizeof(range_reply_t));assert(ranges);
+    stream_done=xQueueCreate(1,sizeof(uint8_t));assert(stream_done);
     controls=xQueueCreate(8,sizeof(control_t));assert(controls);
     ESP_ERROR_CHECK(esp_now_set_pmk(pmk));
     for(int i=0;i<3;i++){
@@ -140,8 +147,12 @@ static void service_control(void){
         touch_cache();
         return;
     }
+    if(op==READ_RANGE&&sender==recorder&&m.epoch==gen){
+        send_range(sender,m);
+        return;
+    }
     if(op==4&&sender==recorder&&m.epoch==gen){
-        if(m.ch==CACHE_CLEAR)used=0;
+        if(m.ch==CACHE_CLEAR&&!frozen)used=0;
         touch_cache();
         cache_reply_t ans={.magic=0x35584951,.epoch=m.epoch,.index=m.ch,.count=used,.bytes=capacity};
         if(m.ch<used&&!read_frame(m.ch,&ans.frame)){

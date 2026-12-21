@@ -74,14 +74,16 @@ static void ethernet_poll(void){
     if(strcmp(line,"INFO")&&strcmp(line,"STOP")&&strcmp(line,"HOME")&&
        strncmp(line,"CFG 2 ",6)&&strncmp(line,"RUN ",4)&&strncmp(line,"ARM ",4)&&
        strncmp(line,"PULL ",5)&&strncmp(line,"FREE ",5)&&strncmp(line,"PRES ",5)&&
-       strncmp(line,"WHO ",4)&&strncmp(line,"PSTAT ",6))return;
+       strncmp(line,"WHO ",4)&&strncmp(line,"PSTAT ",6)&&
+       strncmp(line,"READ2 ",6)&&strncmp(line,"READ3 ",6))return;
+    // Preserve the original request nonce for all replies in this range.
+    memcpy(packet,packet+33,8);
     network_command=true;
     command(line);
     network_command=false;
 }
 static void reply_line(const char *out,int n){
     if(!network_command){emit(out,n);return;}
-    memcpy(packet,packet+33,8);
     memcpy(packet+8,out,n);
     sendto(eth_fd,packet,n+8,0,(struct sockaddr*)&client,sizeof(client));
 }

@@ -11,6 +11,7 @@ from transport import ETH, Burst, Ethernet, wire_row
 
 from .board_info import parse_info, query, verify_identity
 from .capacity import CACHE_TARGET, cache_duration_ms
+from .readout import PROTOCOL, Reader, negotiate
 
 SERIALS = {"68B1A67CFFBCF0118841157148E9DE0F": 2, "5C94142152": 0, "5C94141790": 1}
 
@@ -114,6 +115,10 @@ def scan_links(args):
 class Driver:
     def __init__(self, inventory):
         self.set_inventory(inventory)
+        self.read_limit = 3
+        self.window = 16
+        self.read_protocol = 1
+        self.pressure = lambda: False
         self.lab = None
         self.burst = None
         self.sending = False
@@ -191,6 +196,7 @@ class Driver:
         self.lab = Lab()
         self.lab.gen = self.c["gen"]
         self.line = "CFG {src} {ch} {mode} {force} {period} {gen}".format(**self.c)
+        board_info = {}
         for d in mine.values():
             i = d["firmware_id"]
             if d["path"] in ("air", "cache"):
@@ -209,12 +215,18 @@ class Driver:
             self.lab.buf[i] = bytearray()
             self.lab.crc[i] = 0
             _, extra = self.cmd(i, "INFO")
-            verify_identity(d, parse_info(extra, i))
+            board_info[i] = parse_info(extra, i)
+            verify_identity(d, board_info[i])
             self.cmd(i, "HOME")
         for d in mine.values():
             if d["path"] in ("cache", "air") and d.get("info"):
                 bridge = self.tx if d["path"] == "cache" else self.bridge
-                verify_identity(d, query(self.lab, bridge, d["firmware_id"]))
+                i = d["firmware_id"]
+                board_info[i] = query(self.lab, bridge, i)
+                verify_identity(d, board_info[i])
+        self.read_protocol = negotiate(
+            board_info.get(src), [board_info.get(i) for i in cache], self.read_limit
+        )
         if cache:
             time.sleep(0.45)
             self.burst = Burst(self.c, self.cmd)
@@ -243,6 +255,7 @@ class Driver:
                     )
                 report.update(
                     cache_capacity=status["capacity"],
+                    read_protocol=PROTOCOL[self.read_protocol],
                     count=status["count"],
                     source="RAM",
                 )
@@ -411,18 +424,32 @@ class Driver:
         stats["frozen_ns"] = time.monotonic_ns() - begin
         stats["expected"] = sum(n for _, n in buffered.values())
         tick = time.monotonic_ns() + 1_000_000_000
-        # Interleave reads to renew every receiver and stream both lanes to
-        # the Hub, even if one captured fewer packets than its peer.
-        for index in range(max((n for _, n in buffered.values()), default=0)):
-            for r, (i, count) in buffered.items():
-                if index >= count:
-                    continue
-                if not alive():
-                    raise TimeoutError("回传中断")
-                append({r: [self.burst.pull(i, index)]})
-                if p.get("trace_id") and time.monotonic_ns() >= tick:
-                    self.tele["transfer"] = {**stats, "trace_id": p.get("trace_id")}
-                    tick = time.monotonic_ns() + 1_000_000_000
+        if self.read_protocol > 1 and buffered:
+            capacities = {
+                r: self.burst.status[str(i)]["capacity"]
+                for r, (i, _) in buffered.items()
+            }
+            reader = Reader(
+                self.lab.ports[self.tx],
+                self.c["gen"],
+                self.read_protocol,
+                stats,
+                alive,
+                self.window,
+            )
+            records = reader.stream(buffered, capacities, self.pressure)
+        else:
+            records = self.legacy_stream(buffered, alive, stats)
+        for r, row in records:
+            append({r: [row]})
+            if p.get("trace_id") and time.monotonic_ns() >= tick:
+                self.tele["transfer"] = {
+                    **stats,
+                    "trace_id": p["trace_id"],
+                    "lanes": {k: dict(v) for k, v in stats["lanes"].items()},
+                    "elapsed_ns": time.monotonic_ns() - begin,
+                }
+                tick = time.monotonic_ns() + 500_000_000
         stats["readout_ns"] = time.monotonic_ns() - begin
         if (
             buffered
@@ -449,6 +476,25 @@ class Driver:
                 stats["bridge"] = None
         self.tele.pop("transfer", None)
         return summary
+
+    def legacy_stream(self, buffered, alive, stats):
+        stats["lanes"] = {
+            r: {"total": n, "verified": 0, "retries": 0}
+            for r, (_, n) in buffered.items()
+        }
+        for index in range(max((n for _, n in buffered.values()), default=0)):
+            for r, (i, count) in buffered.items():
+                if index >= count:
+                    continue
+                if not alive():
+                    raise TimeoutError("回传中断")
+                before = stats["retries"]
+                row = self.burst.pull(i, index)
+                if self.burst.status[str(i)]["count"] != count:
+                    raise RuntimeError(f"{r} 路缓存数量变化")
+                stats["lanes"][r]["verified"] += 1
+                stats["lanes"][r]["retries"] += stats["retries"] - before
+                yield r, row
 
     def close(self):
         if self.lab:
