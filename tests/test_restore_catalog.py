@@ -4,15 +4,17 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import h5py
 import pytest
 from bench_restore import run
 from test_calibration import publish
 from test_hub import auth, client, headers
+from test_joint import save, six
 from test_management import impact, recycle, stop
 from test_plans import checked
 from test_publication import sample, start
 
-from csi_lab import maintenance
+from csi_lab import maintenance, reader
 from csi_lab.app import create_app
 from csi_lab.store import digest, uid
 
@@ -81,6 +83,9 @@ def test_restore_retained_capture_and_frozen_publication(tmp_path):
     assert proof["releases_read"] == keys["release"] == 1
     assert proof["indexes_read"] == keys["package"] == 3
     assert proof["frames_read"] == 600
+    assert proof["matched_events"] == proof["selected_events"] == 300
+    assert proof["h5_links"] == proof["h5_result_rows"] == 2
+    assert proof["h5_raw_rows"] == 200
 
     with client(create_app(restored, "new")) as c:
         auth(c, "new")
@@ -128,6 +133,74 @@ def test_restore_retained_capture_and_frozen_publication(tmp_path):
     with pytest.raises(ValueError, match="备份文件校验失败"):
         maintenance.restore(backup, broken)
     assert not broken.exists()
+
+
+@pytest.mark.parametrize("fault", ["processed", "raw", "index"])
+def test_rehearsal_rejects_semantic_mismatch_even_with_valid_hashes(
+    tmp_path, fault, monkeypatch
+):
+    root = tmp_path / "source"
+    with client(create_app(root, "first")) as c:
+        auth(c)
+        b, draft, _, token = start(c, layout="independent", strategy="sequence")
+        release = publish(c, draft, token)
+        assert release["state"] == "ready"
+        rid = release["release_id"]
+        stop(b)
+    backup = maintenance.backup(root)
+    restored = tmp_path / "restored"
+    # Make the last B sample land on a separate reader page.
+    monkeypatch.setattr(reader, "LIMIT", 64 * 242)
+    report = run(backup, restored)
+    assert report["h5_links"] == 2
+    assert report["h5_result_rows"] == report["h5_raw_rows"] == 200
+
+    # Damage only a synthetic restored copy. Recreate the backup to make
+    # file-level hashes consistent, so that the replay must catch the error.
+    path = restored / "exports" / (rid + ".h5")
+    with closing(sqlite3.connect(restored / "lab.sqlite")) as cx, cx:
+        if fault == "index":
+            cx.execute(
+                "UPDATE item SET valid_count=valid_count-1 WHERE item_id=?",
+                (b.items["B"],),
+            )
+            reason = "有效或未配对计数不符"
+        else:
+            with h5py.File(path, "r+") as f:
+                if fault == "processed":
+                    data = next(iter(f["groups"].values()))["dataset/cfr"]
+                    data[1, -1, -1] += 2
+                else:
+                    data = f["packages"][b.pid]["items"][b.items["B"]]["cfr_raw"]
+                    data[-1, -1] += 2
+            cx.execute(
+                "UPDATE release SET sha256=?,size_bytes=? WHERE release_id=?",
+                (maintenance.sha(path), path.stat().st_size, rid),
+            )
+            reason = f"H5 {fault} 数值或掩码不符"
+    broken = maintenance.backup(restored)
+    maintenance.verify(broken)
+    with pytest.raises(ValueError, match=reason):
+        run(broken, tmp_path / "mismatch")
+
+
+def test_rehearsal_checks_queue_ownership_even_when_foreign_keys_pass(tmp_path):
+    root = tmp_path / "source"
+    with client(create_app(root, "first")) as c:
+        auth(c)
+        base, scope = six(c, points=2, n=2)
+        save(c, base, scope)
+    backup = maintenance.backup(root)
+    restored = tmp_path / "copy"
+    keys = run(backup, restored)["primary_keys"]
+    assert keys["queue_visit"] == 2 and keys["queue_line"] == 4
+    with closing(sqlite3.connect(restored / "lab.sqlite")) as cx, cx:
+        cx.execute("PRAGMA foreign_keys=ON")
+        cx.execute("UPDATE queue_line SET task_id=?", (scope["task_ids"][0],))
+        assert not cx.execute("PRAGMA foreign_key_check").fetchall()
+    broken = maintenance.backup(restored)
+    with pytest.raises(ValueError, match="联合队列与任务"):
+        run(broken, tmp_path / "wrong-task")
 
 
 def test_restore_pre_recycle_snapshot(tmp_path):
