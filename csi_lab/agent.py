@@ -210,13 +210,23 @@ class Preview:
 
 
 class Agent:
-    def __init__(self, call, node_id, boards, driver=None, scanner=None, probe=None):
+    def __init__(
+        self,
+        call,
+        node_id,
+        boards,
+        driver=None,
+        scanner=None,
+        probe=None,
+        describe=enrich,
+    ):
         self.call = call
         self.peer = {"node_id": node_id, "node_instance_id": str(uuid.uuid4())}
         self.driver = driver or Driver(boards)
         self.boards = boards
         self.scanner = scanner
         self.probe = probe
+        self.describe = describe
         self.refresh_id = None
         self.scan = None
         self.upload = None
@@ -471,7 +481,7 @@ class Agent:
                                 )
                                 latest["refresh_id"] = request_id
                             if info.get("board_info") == 1 and not self.allowed:
-                                enrich(latest)
+                                self.describe(latest)
                                 latest["trial_protocol"] = 1
                             self.driver.set_inventory(latest["devices"])
                             self.scan = latest

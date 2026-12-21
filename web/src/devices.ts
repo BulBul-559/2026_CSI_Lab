@@ -16,7 +16,32 @@ export const states = {
   conflict: "归属冲突",
 };
 type State = keyof typeof states;
+export type BoardInfo = {
+  physical_id: string;
+  firmware: string;
+  build_id: string;
+  built_at: string | null;
+  boot_id: string;
+  uptime_ms: number;
+  reset_reason: number;
+  psram_bytes: number;
+  slots: number | null;
+  protocols: number[];
+  bands: string[];
+  modes: number[];
+  paths: string[];
+  idle: boolean;
+};
+export type Binding = {
+  device_id: string;
+  firmware_id: number;
+  node_id: string;
+  path: string;
+  port: string;
+};
+export type Connections = Record<string, Binding>;
 export type BoardLink = {
+  info?: BoardInfo | null;
   port: string;
   path: string;
   node_id: string;
@@ -41,7 +66,15 @@ export type BoardLink = {
     error: string;
   } | null;
 };
-export type Board = Device & { state: State; links: BoardLink[] };
+export type Board = Device & {
+  state: State;
+  links: BoardLink[];
+  alias?: string;
+  physical_id?: string;
+  version: number;
+  last_success?: number;
+  last_fault?: { at: number; fault: string };
+};
 type Node = {
   completed_refresh?: string;
   node_id: string;
@@ -54,7 +87,18 @@ type Node = {
   scanned_at: number | null;
   devices: { firmware_id: number; port: string }[];
 };
-type Inventory = {
+export type Inventory = {
+  binding?: {
+    session_id: string;
+    state: string;
+    run_state: string | null;
+    devices: Connections;
+  } | null;
+  trial?: {
+    device_check_id: string;
+    state: string;
+    invalid_reason?: string;
+  } | null;
   nodes: Node[];
   devices: Board[];
   at: number;
@@ -66,7 +110,7 @@ const data = ref<Inventory>(),
   loading = ref(false);
 let subscribers = 0,
   timer = 0;
-async function reload() {
+export async function reload() {
   if (loading.value) return;
   loading.value = true;
   try {

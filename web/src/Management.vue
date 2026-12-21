@@ -11,6 +11,10 @@ import {
   Radio,
 } from "lucide-vue-next";
 import { api, action, busy, who } from "./api";
+import BoardDetails from "./BoardDetails.vue";
+import DeviceCheck from "./DeviceCheck.vue";
+import Topology from "./Topology.vue";
+import type { Connections } from "./devices";
 import type { Capabilities } from "./planning";
 import {
   useInventory,
@@ -24,6 +28,7 @@ import {
   type Board,
 } from "./devices";
 const { data, loading, issue, reload } = useInventory();
+const preview = ref<Connections>();
 const limit = ref<number>();
 const operators = ref<
   {
@@ -167,16 +172,25 @@ onMounted(() => action(refresh));
     <p v-if="issue" role="alert">无法获取实时状态 · {{ issue }}</p>
     <p v-if="message" role="status">{{ message }}</p>
     <template v-if="data">
+      <div class="desk">
+        <Topology :inventory="data" :preview="preview" />
+        <DeviceCheck :inventory="data" @preview="preview = $event" />
+      </div>
       <h2>
         <Cpu />ESP 板卡 <small>{{ data.devices.length }} 台</small>
       </h2>
       <div class="boards">
         <section v-for="b in data.devices" :key="b.device_id">
           <div class="title">
-            <h3>{{ b.label }}</h3>
+            <h3>{{ b.alias || b.label }}</h3>
             <span class="pill" :class="b.state">{{ states[b.state] }}</span>
           </div>
-          <small>固件 ID {{ b.firmware_id }} · ESP32-{{ b.model }}</small>
+          <small
+            >{{ b.label }} · 固件 ID {{ b.firmware_id }} · ESP32-{{
+              b.model
+            }}</small
+          >
+          <BoardDetails :board="b" @reload="reload" />
           <template
             v-for="link in b.links.filter(
               (l, i, all) =>
@@ -195,13 +209,18 @@ onMounted(() => action(refresh));
           </template>
           <p v-if="!b.links.length" class="detail">没有采集节点报告这块板卡</p>
           <div class="detail" v-for="l in b.links" :key="l.node_id + l.path">
+            <small v-if="b.state === 'conflict'">{{
+              l.info?.physical_id || "物理标识未上报"
+            }}</small>
             <div class="title">
               <b
                 ><Wifi v-if="l.path === 'cache' || l.path === 'air'" /><Cable
                   v-else
                 />{{ paths[l.path] }}</b
               >
-              <span :class="{ failed: !l.available }">{{ l.node_name }}{{ l.available ? "" : " · 离线" }}</span>
+              <span :class="{ failed: !l.available }"
+                >{{ l.node_name }}{{ l.available ? "" : " · 离线" }}</span
+              >
             </div>
             <small
               >{{ l.port
@@ -271,6 +290,8 @@ onMounted(() => action(refresh));
           <div class="ports">
             <span v-for="d in n.devices" :key="d.port"
               >{{
+                data.devices.find((b) => b.firmware_id === d.firmware_id)
+                  ?.alias ||
                 data.devices.find((b) => b.firmware_id === d.firmware_id)?.label
               }}
               · {{ d.port }}</span
@@ -300,6 +321,18 @@ onMounted(() => action(refresh));
   </main>
 </template>
 <style scoped>
+.desk {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 36%);
+  gap: 16px;
+  align-items: start;
+  margin-top: 22px;
+}
+@media (max-width: 980px) {
+  .desk {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .pill.offline {
   color: var(--bad);
   background: var(--bad-bg);

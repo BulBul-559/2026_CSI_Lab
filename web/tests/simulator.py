@@ -20,6 +20,15 @@ class Boards:
         self.tele = {}
         self.rows = []
 
+    def set_inventory(self, boards):
+        self.inventory = boards
+
+    def trial_transmit(self, target):
+        self.rows = self.packet[:target]
+
+    def release_trial(self, p):
+        self.close()
+
     def configure(self, p, observation):
         self.close()
         cfg = p["config"]
@@ -61,6 +70,9 @@ class Boards:
 
     def drain(self, c, append, alive):
         append(self.read())
+        if c["type"] == "trial_drain":
+            append({"B": self.packet[:20]})
+            return {"A": {"crc_errors": 0}, "B": {"cache_count": 20}}
         append({"B": self.packet})
         return {"B": {"cache_count": len(self.packet)}}
 
@@ -96,7 +108,35 @@ def simulate(store):
             }
             for i in range(3)
         ]
-        node = Agent(call, node, boards, Boards())
+
+        def describe(scan):
+            for b in scan["devices"]:
+                fid = b["firmware_id"]
+                b["info"] = {
+                    "physical_id": f"f0000000000{fid}",
+                    "firmware": "simulation",
+                    "boot_id": "simulation",
+                    "build_id": "mock",
+                    "built_at": None,
+                    "uptime_ms": 12345,
+                    "reset_reason": 1,
+                    "psram_bytes": 8388608,
+                    "slots": b["cache_capacity"],
+                    "protocols": [1],
+                    "bands": ["2.4", "5"],
+                    "modes": list(range(18)),
+                    "paths": [b["path"]],
+                    "idle": True,
+                }
+
+        node = Agent(
+            call,
+            node,
+            boards,
+            Boards(),
+            scanner=lambda: {"devices": [b.copy() for b in boards]},
+            describe=describe,
+        )
         thread = threading.Thread(target=node.run)
         thread.start()
         try:

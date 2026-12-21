@@ -1,0 +1,52 @@
+import { expect, test } from "@playwright/test";
+
+test("设备身份、接法差异、只读检查与独立试发", async ({ page }, info) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await button("管理").click();
+  await expect(page.locator(".diagram")).toBeVisible();
+  await expect(page.locator(".identity").first()).toContainText("f00000000000");
+  await button("改别名").first().click();
+  await page.getByLabel("板卡别名").fill("窗边参考机");
+  await button("保存").click();
+  await expect(page.locator(".boards h3").first()).toHaveText("窗边参考机");
+  await button("建预设").click();
+  await page.getByLabel("预设名称").fill("网口与双 USB");
+  await page.getByLabel("tx 预期接口").selectOption("ethernet");
+  await page.getByLabel("B 预期接口").selectOption("usb");
+  await button("保存预设").click();
+  await expect(page.getByLabel("期望接法")).not.toHaveValue("");
+  await button("只读检查").click();
+  await expect(page.locator(".checker .report")).toContainText("未试发");
+  await expect(button("试发自检")).toBeDisabled();
+  await page.getByLabel("按当前接法继续").check();
+  await button("试发自检").click();
+  await expect(button("确认试发")).toBeVisible();
+  await page.screenshot({ path: info.outputPath("check.png") });
+  await button("确认试发").click();
+  await expect(page.locator(".checker .report")).toContainText("试发通过", {
+    timeout: 14000,
+  });
+  await expect(page.locator(".report")).toContainText("已配对 20 个事件");
+  await page.getByLabel("外观主题").selectOption("dark");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator(".diagram")).not.toBeVisible();
+  await expect(page.locator(".routes")).toContainText("Tx 桥接");
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    path: info.outputPath("mobile.png"),
+    fullPage: true,
+  });
+  await button("改别名").first().click();
+  await page.getByLabel("板卡别名").fill("");
+  await button("保存").click();
+  await expect(page.locator(".boards h3").first()).toHaveText("C5 A");
+  expect(errors).toEqual([]);
+});
