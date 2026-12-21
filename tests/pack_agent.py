@@ -44,7 +44,8 @@ def pack_agent(output: Path):
         source = ROOT / name
         if source.resolve(strict=True) != source:
             raise ValueError(f"源码路径含链接，已停止打包 {name}")
-        files[name] = source.read_bytes()
+        # Match Git's LF blobs even when a Windows checkout converts to CRLF.
+        files[name] = source.read_bytes().replace(b"\r\n", b"\n")
 
     # Read version declarations from exactly the bytes being shipped.
     version = constant(files["csi_lab/__init__.py"], "__version__")

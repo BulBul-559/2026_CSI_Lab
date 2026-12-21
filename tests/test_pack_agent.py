@@ -52,7 +52,7 @@ def test_agent_zip_and_isolated_startup(tmp_path):
         assert manifest["sha256"].keys() == expected
         for name, checksum in manifest["sha256"].items():
             data = package.read(name)
-            assert data == (ROOT / name).read_bytes()
+            assert data == (ROOT / name).read_bytes().replace(b"\r\n", b"\n")
             assert hashlib.sha256(data).hexdigest() == checksum
         package.extractall(install)
 
@@ -93,6 +93,24 @@ for name in manifest["sha256"]:
     assert all(
         flag in started.stdout for flag in ("--ids", "--all-boards", "--auto-paths")
     )
+
+
+def test_agent_checkout_line_endings(tmp_path, monkeypatch):
+    import pack_agent
+
+    monkeypatch.setattr(pack_agent, "ROOT", tmp_path.resolve())
+    for ending, name in ((b"\n", "lf"), (b"\r\n", "crlf")):
+        for path in pack_agent.SOURCES:
+            out = tmp_path / path
+            out.parent.mkdir(exist_ok=True)
+            out.write_bytes(
+                (ROOT / path)
+                .read_bytes()
+                .replace(b"\r\n", b"\n")
+                .replace(b"\n", ending)
+            )
+        pack_agent.pack_agent(tmp_path / (name + ".zip"))
+    assert (tmp_path / "lf.zip").read_bytes() == (tmp_path / "crlf.zip").read_bytes()
 
 
 def test_agent_packaging_requires_new_path(tmp_path):

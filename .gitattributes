@@ -1,0 +1,2 @@
+# Vue scoped style IDs depend on the source bytes, including line endings.
+web/** text=auto eol=lf
