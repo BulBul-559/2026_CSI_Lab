@@ -27,7 +27,11 @@ Hub 与 Agent 同步更新到 0.7.0，板卡继续使用 0.5.0 单协议版。�
 
 ## 快速启动
 
-首次安装请按 [启动与节点接入](docs/开发与验证.md) 配置 Python 3.13、Node.js 22 和网页构建。已有环境从项目根目录启动。
+首次安装请按 [启动与节点接入](docs/开发与验证.md) 配置 Python 3.13、Node.js 22 和网页构建。
+
+**已部署的双机实验室**在 PC-A 项目根目录运行 `.\Start-Lab.ps1 -Preview` 查看配置。确认已备份、服务尚未启动且位于可信测试网后，运行 `.\Start-Lab.ps1`，同时启动 Hub、本机 Agent 和手机 HTTPS 入口。MiniHost 的 Agent 随系统启动。两台主机空闲时均自动识别已登记板卡，换 USB 口或在两台电脑间移动板卡无需指定 A、B。见[节点升级和回退](docs/开发与验证.md#同步-pc-a-与-minihost-的节点程序)。
+
+**仅本机建档和规划**可单独启动 Hub。
 
 ```powershell
 & .venv/Scripts/python.exe -m csi_lab --root lab-data --port 8790

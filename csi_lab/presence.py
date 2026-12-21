@@ -7,6 +7,8 @@ from modes import Lab
 from radio import open_port
 from transport import Ethernet
 
+from .board_info import verify_usb
+
 
 def _read(lab, bridge, peer, nonce):
     result = lab.cmd(bridge, f"PRES {peer} {nonce}")
@@ -40,6 +42,8 @@ def poll(links, force=False):
                 continue
             try:
                 with closing(Lab()) as lab:
+                    if b["path"] == "usb":
+                        verify_usb(b)
                     port = (
                         Ethernet()
                         if b["path"] == "ethernet"

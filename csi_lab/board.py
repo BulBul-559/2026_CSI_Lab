@@ -9,11 +9,9 @@ from modes import Lab
 from radio import open_port
 from transport import ETH, Burst, Ethernet, wire_row
 
-from .board_info import query, verify_identity
+from .board_info import SERIALS, query, verify_identity, verify_usb
 from .capacity import CACHE_TARGET, cache_duration_ms
 from .readout import Reader, transfer_stats
-
-SERIALS = {"68B1A67CFFBCF0118841157148E9DE0F": 2, "5C94142152": 0, "5C94141790": 1}
 
 
 def discover(
@@ -91,6 +89,10 @@ def scan_links(args):
             "hardware_id": "ethernet-2",
         }
         links.insert(0 if args.ethernet else len(links), ethernet)
+    # An empty host has no bridge for an automatic wireless candidate. Keep
+    # the Agent online with an empty inventory until a registered board arrives.
+    if args.auto_paths and not any(d["path"] in ("usb", "ethernet") for d in links):
+        links = [d for d in links if not d.get("cache_fallback")]
     # A wireless C5 can be either a delayed receiver or the transmitter
     # controlled by a wired C5. A missing serial port does not prove power.
     if args.auto_paths and any(
@@ -175,12 +177,7 @@ class Driver:
                 if d["path"] == "ethernet":
                     port = Ethernet()
                 else:
-                    if not any(
-                        port.device == d["port"]
-                        and port.serial_number == d["hardware_id"]
-                        for port in list_ports.comports()
-                    ):
-                        raise ValueError("USB 序列号或端口发生变化")
+                    verify_usb(d)
                     port = open_port(d["port"], 921600 if i == 2 else 4000000)
                     port.timeout = 0.01
                 lab.ports[i] = port

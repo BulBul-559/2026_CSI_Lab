@@ -90,7 +90,9 @@ for name in manifest["sha256"]:
 """
     started = run_python(install, "-c", probe)
     assert started.returncode == 0, started.stderr
-    assert "--ids" in started.stdout and "--auto-paths" in started.stdout
+    assert all(
+        flag in started.stdout for flag in ("--ids", "--all-boards", "--auto-paths")
+    )
 
 
 def test_agent_packaging_requires_new_path(tmp_path):

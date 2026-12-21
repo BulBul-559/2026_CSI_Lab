@@ -10,7 +10,7 @@ from test_hub import hub as hub_fixture
 from test_inventory import scan
 from test_plans import checked, create_plans
 
-from csi_lab import board
+from csi_lab import agent, board
 from csi_lab.inventory import compatible
 
 hub = hub_fixture
@@ -91,6 +91,40 @@ def test_role_resolves_same_c5_either_way(monkeypatch, hub):
             ][0]["path"]
             == "usb"
         )
+
+
+def test_all_boards_can_exchange_hosts_without_restarting(monkeypatch, hub):
+    with ExitStack() as stack:
+        names = ["PC-A", "MiniHost"]
+        nodes = [Node(hub, stack, name, []) for name in names]
+        options = [
+            agent.parse_args(
+                [
+                    "--name",
+                    name,
+                    "--url",
+                    "https://localhost",
+                    "--all-boards",
+                    "--auto-paths",
+                ]
+            )
+            for name in names
+        ]
+        request = observe(hub, 2, 0, 1)
+        for first, second in [
+            ([0, 2], [1]),
+            ([1, 2], [0]),
+            ([0, 1], [2]),
+            ([], [0, 1, 2]),
+        ]:
+            for node, opts, ids in zip(nodes, options, (first, second), strict=True):
+                scan(node, simulated_scan(monkeypatch, ids, ids=opts.ids))
+            profile = checked(hub.post("sessions/preflight", json=request))
+            for role, fid in (("tx", 2), ("A", 0), ("B", 1)):
+                actual = profile["devices"][role]
+                owner = nodes[0] if fid in first else nodes[1]
+                assert actual["node_id"] == owner.peer["node_id"]
+                assert actual["path"] == "usb"
 
 
 def test_no_bridge_rejected(monkeypatch, hub):

@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import __version__
-from .board import Driver, scan_links
+from .board import SERIALS, Driver, scan_links
 from .board_info import enrich
 from .capacity import RANGE_PROTOCOL
 from .frames import Frame, pack
@@ -631,15 +631,22 @@ class Agent:
             raise self.failure
 
 
-def main():
-    from .presence import poll
-
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--ca")
-    parser.add_argument("--ids", nargs="+", type=int, required=True, choices=range(3))
-    parser.add_argument("--air", type=int, choices=range(3))
+    known = sorted(set(SERIALS.values()))
+    boards = parser.add_mutually_exclusive_group(required=True)
+    boards.add_argument("--ids", nargs="+", type=int, choices=known)
+    boards.add_argument(
+        "--all-boards",
+        dest="ids",
+        action="store_const",
+        const=known,
+        help="空闲时自动识别此版本登记的全部板卡，支持空机启动和换线",
+    )
+    parser.add_argument("--air", type=int, choices=known)
     parser.add_argument("--ethernet", action="store_true")
     parser.add_argument(
         "--auto-paths",
@@ -650,7 +657,13 @@ def main():
     parser.add_argument(
         "--credentials", type=Path, default=Path("node-credentials.json")
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main():
+    from .presence import poll
+
+    args = parse_args()
     api = Endpoint(args.url, args.ca)
     file = args.credentials
     if file.exists():

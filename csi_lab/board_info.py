@@ -4,11 +4,25 @@ import re
 import secrets
 from contextlib import closing
 
+from serial.tools import list_ports
+
 from modes import Lab
 from radio import open_port
 from transport import Ethernet
 
 from .capacity import range_issue
+
+SERIALS = {"68B1A67CFFBCF0118841157148E9DE0F": 2, "5C94142152": 0, "5C94141790": 1}
+
+
+def verify_usb(board):
+    """A port name can be reassigned between enumeration and an idle probe."""
+    identity = board.get("hardware_id")
+    if SERIALS.get(identity) != board["firmware_id"] or not any(
+        port.device == board["port"] and port.serial_number == identity
+        for port in list_ports.comports()
+    ):
+        raise ValueError("USB 序列号或端口发生变化")
 
 
 def parse_info(raw, fid):
@@ -88,6 +102,7 @@ def enrich(scan):
                 if b["path"] == "ethernet":
                     port = Ethernet()
                 else:
+                    verify_usb(b)
                     port = open_port(b["port"], 921600 if bridge == 2 else 4000000)
                     port.timeout = 0.012
                 lab.ports[bridge] = port
