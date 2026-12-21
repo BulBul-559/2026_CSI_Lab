@@ -195,6 +195,11 @@ def protect(request: Request, kind: Kind, key: str, data: Protection):
         cx.execute(
             f"UPDATE {table} SET version=version+1 WHERE {table}_id=?", (target,)
         )
+        if table == "package":
+            # Each lane exposes the same protection with its own If-Match version.
+            cx.execute(
+                "UPDATE item SET version=version+1 WHERE package_id=?", (target,)
+            )
         return Change(
             "data.protection",
             target,

@@ -20,15 +20,20 @@ def inventory(cx, key):
     return d, base, mx.candidates(cx, base)
 
 
+def recycled_picks(cx, key):
+    return one(
+        cx,
+        """SELECT count(*) n FROM selection s JOIN hidden h
+        ON h.kind='package' AND h.entity_id=s.package_id WHERE s.dataset_id=?""",
+        key,
+    )["n"]
+
+
 def snapshot(cx, key, choice=None):
     d, base, options = inventory(cx, key)
     if choice is None:
         require(
-            not one(
-                cx,
-                "SELECT 1 FROM selection s JOIN hidden h ON h.kind='package' AND h.entity_id=s.package_id WHERE s.dataset_id=?",
-                key,
-            ),
+            not recycled_picks(cx, key),
             409,
             "SOURCE_RECYCLED",
             "有选样记录位于回收站，请恢复或重新选样",
@@ -118,7 +123,8 @@ def change(request: Request, key: str, data: mx.Scope):
         )
         base = mx.scope(cx, data)
         picks = mx.saved(cx, key)
-        if picks:
+        # A restored selection must still belong to this draft's scope.
+        if picks or recycled_picks(cx, key):
             require(
                 all(
                     d["spec"][f] == getattr(data, f)
@@ -133,6 +139,7 @@ def change(request: Request, key: str, data: mx.Scope):
                 "SELECTION_EXISTS",
                 "请先清空选择，或另建草稿",
             )
+        if picks:
             mx.build(base, mx.candidates(cx, base), picks)
         cx.execute(
             "UPDATE dataset SET name=?,spec=?,version=version+1,updated_at=? WHERE dataset_id=?",
@@ -192,11 +199,12 @@ def preview_selection(request: Request, key: str, data: mx.Choose):
     with read(request) as (cx, _):
         _, snap, picks, sha = snapshot(cx, key, data)
         prev = mx.saved(cx, key)
+        hidden = recycled_picks(cx, key)
     return {
         **summary(snap),
         "preview_hash": sha,
         "added": len(picks.items() - prev.items()),
-        "removed": len(prev.items() - picks.items()),
+        "removed": len(prev.items() - picks.items()) + hidden,
     }
 
 

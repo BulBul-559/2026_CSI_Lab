@@ -1,7 +1,8 @@
 from test_hub import auth, client, headers
 from test_hub import hub as fixture
+from test_layouts import layout
 from test_management import browse, impact, recycle, stop, verify
-from test_plans import checked
+from test_plans import checked, setup_job
 from test_publication import sample, start
 from test_recording import Bench
 
@@ -117,6 +118,86 @@ def test_retention_and_protection(hub, monkeypatch):
     assert hub.get(route + "/impact").status_code == 409
     checked(hub.post(route + "/restore", headers=headers(uid(), 2), json={}))
     assert "论文" in impact(hub, target)["blocked"]
+
+
+def test_package_protection_invalidates_both_item_versions(hub):
+    b = Bench(hub)
+    sample(b, "accepted")
+    stop(b)
+    package = "packages/" + b.pid
+    a, other = ("items/" + b.items[role] for role in "AB")
+
+    def protect(route, reason, version):
+        return hub.post(
+            "manage/" + route + "/protection",
+            headers=headers(uid(), version),
+            json={"reason": reason},
+        )
+
+    prior = impact(hub, other)["version"]
+    checked(protect(a, "待核对", impact(hub, a)["version"]))
+    assert protect(other, "", prior).status_code == 412
+    versions = {route: impact(hub, route)["version"] for route in (a, other)}
+    checked(protect(package, "论文", impact(hub, package)["version"]))
+    for route, version in versions.items():
+        assert protect(route, "", version).status_code == 412
+    plan = impact(hub, package)
+    assert "论文" in plan["blocked"]
+    assert recycle(hub, package, plan).status_code == 409
+    checked(protect(other, "", impact(hub, other)["version"]))
+    assert not impact(hub, package)["blocked"]
+
+
+def test_scene_site_lists_exclude_recycled_job_until_restored(hub):
+    job, _ = setup_job(hub)
+    scene = job["scene_version_id"]
+    route = layout(hub, scene, "Private", copy_job_id=job["job_id"])
+    owner = route.split("/")[1]
+
+    def points():
+        return {
+            (row["job_id"], row[key])
+            for endpoint, key in (
+                ("locations", "location_id"),
+                ("tx-sites", "tx_site_id"),
+            )
+            for row in checked(hub.get(f"scenes/{scene}/{endpoint}?all_jobs=true"))[
+                "items"
+            ]
+        }
+
+    before = points()
+    shared = {point for point in before if point[0] != owner}
+    assert shared and shared < before
+    batch = checked(recycle(hub, route, impact(hub, route)))["recycle_id"]
+    assert points() == shared
+    checked(hub.post("recycle/" + batch + "/restore", headers=headers(uid()), json={}))
+    assert points() == before
+
+
+def test_recycled_selection_keeps_draft_scope_until_explicitly_cleared(hub):
+    b, path, _, _ = start(hub)
+    stop(b)
+    route = "packages/" + b.pid
+    batch = checked(recycle(hub, route, impact(hub, route)))["recycle_id"]
+    other = next(r for r in browse(hub, "tasks")["items"] if r["task_id"] != b.task)
+    draft = checked(hub.get(path))
+    spec = {**draft["spec"], "plan_version_ids": [other["active_plan_version_id"]]}
+    change = hub.patch(path, json=spec, headers=headers(uid(), draft["version"]))
+    assert change.status_code == 409
+    assert change.json()["error"]["code"] == "SELECTION_EXISTS"
+    preview = checked(hub.post(path + "/selection-preview", json={"picks": []}))
+    assert preview["removed"] == 1 and preview["added"] == 0
+    cleared = checked(
+        hub.put(
+            path + "/selection",
+            json={"picks": [], "preview_hash": preview["preview_hash"]},
+            headers=headers(uid(), draft["version"]),
+        )
+    )
+    checked(hub.patch(path, json=spec, headers=headers(uid(), cleared["version"])))
+    checked(hub.post("recycle/" + batch + "/restore", headers=headers(uid()), json={}))
+    assert not checked(hub.get(path + "/selection"))["rounds"]
 
 
 def test_backup_recycle(tmp_path):

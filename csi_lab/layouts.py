@@ -443,7 +443,7 @@ def list_sites(
         args = (layout.scene,) if full else layout.params
         items = rows(
             cx,
-            f"""SELECT * FROM {table} WHERE {where}
+            f"""SELECT * FROM visible_{table} WHERE {where}
                      AND (? IS NULL OR z>=?) AND (? IS NULL OR z<=?)
                      ORDER BY job_id,sort_order LIMIT ? OFFSET ?""",
             *args,
