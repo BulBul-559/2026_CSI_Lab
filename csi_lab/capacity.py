@@ -23,6 +23,7 @@ def drain_timeout_ms(target, cached_receivers):
 
 
 RANGE_FIRMWARE = "0.5.0"
+RANGE_PROTOCOL = 3
 
 
 def range_issue(info):
@@ -34,7 +35,10 @@ def range_issue(info):
             + RANGE_FIRMWARE
             + " 专用版"
         )
-    if info.get("protocols") != [3] or info.get("firmware") != RANGE_FIRMWARE:
+    if (
+        info.get("protocols") != [RANGE_PROTOCOL]
+        or info.get("firmware") != RANGE_FIRMWARE
+    ):
         return (
             "固件不兼容，请将参与板卡统一升级到 " + RANGE_FIRMWARE + " 的 RANGE 专用版"
         )

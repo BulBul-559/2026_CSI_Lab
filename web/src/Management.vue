@@ -288,6 +288,12 @@ onMounted(() => action(refresh));
             }}</span>
           </div>
           <div>Agent {{ n.driver || "未上报" }}</div>
+          <div v-if="n.protocol_issue" class="node-issue" role="alert">
+            {{ n.protocol_issue }}
+          </div>
+          <div v-else-if="n.online && n.readout_protocol">
+            回传 · RANGE v{{ n.readout_protocol }}
+          </div>
           <div>心跳 · {{ age(n.last_seen_at) }}</div>
           <div class="ports">
             <span v-for="d in n.devices" :key="d.port"
@@ -430,6 +436,12 @@ onMounted(() => action(refresh));
 .current {
   background: var(--shade);
   color: var(--accent);
+}
+.node-issue {
+  border-inline-start: 3px solid var(--bad);
+  padding: 8px 12px;
+  color: var(--bad);
+  background: var(--bad-bg);
 }
 .verified,
 .detected {

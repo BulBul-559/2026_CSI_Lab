@@ -83,6 +83,8 @@ type Node = {
   online: boolean;
   last_seen_at: number | null;
   driver: string | null;
+  protocol_issue?: string | null;
+  readout_protocol?: number | null;
   revoked_at: number | null;
   ethernet: "up" | "no_interface" | "no_reply" | "unsupported" | null;
   scanned_at: number | null;
@@ -184,6 +186,8 @@ export function inspect(set: Selection, info?: Inventory) {
     !b ? "未登记设备" : b.label + " · " + states[b.state];
   function describe(b: Board, l: BoardLink) {
     links.set(b.device_id, l);
+    if (l.protocol_issue && !warnings.includes(l.protocol_issue))
+      warnings.push(l.protocol_issue);
     const candidate =
       ["cache", "air"].includes(l.path) && l.state !== "verified";
     labels.push(

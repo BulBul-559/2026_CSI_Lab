@@ -11,6 +11,7 @@ from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
 from . import archive, checks, control, live
+from .capacity import RANGE_PROTOCOL
 from .frames import MAX_BYTES
 from .http import Body, Change, Label, Problem, command, find, match, read, require
 from .inventory import directory, register_identities, remember, stable_links, status
@@ -63,6 +64,7 @@ class Instance(Body):
 
 class Hello(Instance):
     protocol: Literal[1]
+    readout_protocol: int | None = None
     driver: Label
     devices: list[Board] = Field(max_length=3)
 
@@ -243,6 +245,7 @@ def hello(request: Request, data: Hello):
         caps = {
             "hub_epoch": store.epoch,
             "driver": data.driver,
+            "readout_protocol": data.readout_protocol,
             "devices": [b.model_dump() for b in data.devices],
         }
         same = n["node_instance_id"] == data.node_instance_id and all(
@@ -279,6 +282,7 @@ def hello(request: Request, data: Hello):
             "accept_scan": True,
             "accept_presence": True,
             "board_info": 1,
+            "readout_protocol": RANGE_PROTOCOL,
             "queue_protocol": 1,
             "heartbeat_ms": 1000,
             "lease_ms": LEASE,
@@ -294,6 +298,7 @@ def exchange(request: Request, data: Ping):
         caps = json.loads(n["capabilities"])
         require(caps["hub_epoch"] == store.epoch, 409, "STALE_INSTANCE", "需要重新登记")
         caps["telemetry"] = data.telemetry
+        compatible = caps.get("readout_protocol") == RANGE_PROTOCOL
         session = member(cx, data.node_id)
         if data.scan and not session:
             boards = data.scan.devices
@@ -307,7 +312,8 @@ def exchange(request: Request, data: Ping):
                 "扫描报告内设备路径或物理标识重复",
             )
             latest = [b.model_dump() for b in boards]
-            register_identities(cx, latest)
+            if compatible:
+                register_identities(cx, latest)
             caps["trial_protocol"] = data.scan.trial_protocol
             caps["queue_protocol"] = data.scan.queue_protocol
             if stable_links(latest) != stable_links(caps["devices"]):
@@ -353,14 +359,16 @@ def exchange(request: Request, data: Ping):
             "UPDATE node SET last_seen_at=?,capabilities=? WHERE node_id=?",
             (now(), encode(caps), data.node_id),
         )
-        if data.scan and not session:
+        if compatible and data.scan and not session:
             checks.recover_released(cx, store.epoch)
         return {
             "hub_epoch": store.epoch,
             "lease_ms": LEASE,
             "session": session,
             "refresh_id": caps.get("refresh_id"),
-            "commands": control.inbox(cx, n, data.last_command_no),
+            "commands": control.inbox(cx, n, data.last_command_no)
+            if compatible
+            else [],
         }
 
 

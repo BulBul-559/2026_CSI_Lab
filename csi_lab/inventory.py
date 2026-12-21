@@ -3,7 +3,7 @@
 import json
 from copy import deepcopy
 
-from .capacity import CACHE_TARGET, WIRED_TARGET, range_issue
+from .capacity import CACHE_TARGET, RANGE_PROTOCOL, WIRED_TARGET, range_issue
 from .http import find, require
 from .store import emit, now, one, rows
 
@@ -90,6 +90,12 @@ def directory(cx, epoch):
             ):
                 b["identity_conflict"] = True
         n["driver"] = caps.get("driver")
+        n["readout_protocol"] = caps.get("readout_protocol")
+        n["protocol_issue"] = (
+            f"{n['name']} 的 Agent 未确认 RANGE v{RANGE_PROTOCOL}，请升级该节点的 Agent 并重启"
+            if n["online"] and n["readout_protocol"] != RANGE_PROTOCOL
+            else None
+        )
         n["trial_protocol"] = caps.get("trial_protocol")
         n["queue_protocol"] = caps.get("queue_protocol")
         n["telemetry"] = caps.get("telemetry", {})
@@ -97,7 +103,7 @@ def directory(cx, epoch):
         n["ethernet"] = caps.get("ethernet")
         n["checks"] = caps.get("checks", {})
         n["presence"] = caps.get("presence", {})
-        n["can_probe"] = caps.get("can_probe", False)
+        n["can_probe"] = not n["protocol_issue"] and caps.get("can_probe", False)
         n["completed_refresh"] = caps.get("completed_refresh")
     # A wireless candidate is not another owner when a different online
     # node has this board connected or explicitly assigned.
@@ -222,7 +228,8 @@ def status(cx, epoch):
                         "node_id": n["node_id"],
                         "node_name": n["name"],
                         "available": n["online"],
-                        "protocol_issue": range_issue(b.get("info")),
+                        "protocol_issue": n["protocol_issue"]
+                        or range_issue(b.get("info")),
                         "state": state,
                         "presence": report,
                         "paused": paused,
@@ -447,6 +454,7 @@ def resolve(cx, inventory, spec, preferred_nodes=()):
         path=path,
     )
     n, b = hits[0]
+    require(not n["protocol_issue"], 409, "BAD_PROTOCOL", n["protocol_issue"] or "")
     info = b.get("info")
     issue = range_issue(info)
     require(

@@ -27,7 +27,7 @@ def info(fid, boot="0011223344556677"):
 
 
 class Node:
-    def __init__(self, hub, stack, name, firmware_ids):
+    def __init__(self, hub, stack, name, firmware_ids, readout=3):
         self.c = stack.enter_context(
             TestClient(
                 node_app(hub.app.state.store), base_url="https://localhost/node/v1/"
@@ -59,9 +59,16 @@ class Node:
         hello = checked(
             self.c.post(
                 "hello",
-                json={**self.peer, "driver": "test", "protocol": 1, "devices": boards},
+                json={
+                    **self.peer,
+                    "driver": "test",
+                    "protocol": 1,
+                    "devices": boards,
+                    **({"readout_protocol": readout} if readout is not None else {}),
+                },
             )
         )
+        assert hello["readout_protocol"] == 3
         self.peer["hub_epoch"] = hello["hub_epoch"]
         self.no = 0
 

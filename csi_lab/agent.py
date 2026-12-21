@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from . import __version__
 from .board import Driver, scan_links
 from .board_info import enrich
+from .capacity import RANGE_PROTOCOL
 from .frames import Frame, pack
 from .trial import Trial
 
@@ -501,10 +502,25 @@ class Agent:
         self.last = c["command_no"]
 
     def run(self):
-        info = self.call(
-            "hello",
-            {**self.peer, "driver": __version__, "protocol": 1, "devices": self.boards},
-        )
+        try:
+            info = self.call(
+                "hello",
+                {
+                    **self.peer,
+                    "driver": __version__,
+                    "protocol": 1,
+                    "readout_protocol": RANGE_PROTOCOL,
+                    "devices": self.boards,
+                },
+            )
+        except Rejected as exc:
+            if str(exc).startswith("hello 422"):
+                raise Rejected(
+                    "Hub 拒绝节点登记，请核对接线配置并升级 Hub 至支持 RANGE v3 的版本"
+                ) from exc
+            raise
+        if info.get("readout_protocol") != RANGE_PROTOCOL:
+            raise Rejected("Hub 未确认 RANGE v3，请升级 Hub 并重启")
         self.peer["hub_epoch"] = info["hub_epoch"]
         next_scan = 0
         beat = threading.Thread(target=self.heartbeat, name="heartbeat")

@@ -3,12 +3,13 @@
 from contextlib import ExitStack
 
 import pytest
-from test_control import Node, info
+from test_control import Node, info, info_reply
 from test_hub import headers
 from test_hub import hub as hub_fixture
 from test_inventory import ETH, TX, A
 from test_plans import checked
 
+from csi_lab.agent import Agent, Rejected
 from csi_lab.board_info import parse_info, verify_identity
 from csi_lab.store import uid
 
@@ -47,6 +48,9 @@ def test_board_info_compatibility_and_boot():
     assert parse_info(b"", 1) is None
     with pytest.raises(ValueError):
         parse_info(b"@CAP 1 2 invalid", 1)
+    for mask in (b"260", b"-252"):
+        with pytest.raises(ValueError):
+            parse_info(info_reply(1).replace(b"1228 4 ", b"1228 " + mask + b" "), 1)
     assert info(1)["protocols"] == [3] and 4 in info(1)["modes"]
     for stale in (
         None,
@@ -59,6 +63,38 @@ def test_board_info_compatibility_and_boot():
         verify_identity({"info": info(1)}, None)
     with pytest.raises(ValueError):
         verify_identity({"info": info(1)}, info(1, "1122334455667788"))
+
+
+@pytest.mark.parametrize("capability", [None, 2])
+def test_incompatible_agent_remains_visible_but_cannot_drive_range(hub, capability):
+    with ExitStack() as stack:
+        n = Node(hub, stack, "MiniHost", [0, 2], readout=capability)
+        report = advertise(n, {**A, "info": info(0)}, {**TX, "info": info(2)})
+        assert not report["commands"]
+        inventory = checked(hub.get("inventory"))
+        node = inventory["nodes"][0]
+        assert node["online"] and not node["can_probe"]
+        assert "升级" in node["protocol_issue"]
+        assert (
+            inventory["devices"][0]["links"][0]["protocol_issue"]
+            == node["protocol_issue"]
+        )
+        error = hub.post("sessions/preflight", json=spec(hub)).json()["error"]
+        assert error["code"] == "BAD_PROTOCOL"
+        assert "MiniHost" in error["message"] and "Agent" in error["message"]
+        assert not n.poll()
+
+
+@pytest.mark.parametrize("reply", [{}, {"readout_protocol": 2}, None])
+def test_agent_never_starts_with_unconfirmed_hub(reply):
+    def call(path, data):
+        assert path == "hello" and data["readout_protocol"] == 3
+        if reply is None:
+            raise Rejected("hello 422")
+        return reply
+
+    with pytest.raises(Rejected, match="升级 Hub"):
+        Agent(call, "MiniHost", [], driver=object()).run()
 
 
 def test_pin_identity_rename_and_conflict(hub):

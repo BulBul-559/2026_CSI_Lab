@@ -41,6 +41,7 @@ def parse_info(raw, fid):
         or not all(re.fullmatch("[0-9a-f]{16}", s) for s in (boot, build))
         or min(int(up), int(reset), int(ram)) < 0
         or int(slots) < -1
+        or not 0 <= int(proto) <= 0xFF
         or not re.fullmatch(r"\d+\.\d+\.\d+", fw)
         or len(built) > 60
         or not set(paths.split(",")) <= {"usb", "air", "ethernet", "cache"}
