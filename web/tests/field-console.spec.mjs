@@ -164,7 +164,7 @@ test("选采待审跨端推送到总览和覆盖页并定位准确站次", async
   observer.on("request", (r) => {
     if (
       r.method() === "POST" &&
-      /\/(stop|start|runs|cancel|reviews)$/.test(r.url())
+      /\/(claim|lease|stop|start|runs|cancel|reviews)$/.test(r.url())
     )
       actions.push(r.url());
   });
@@ -189,6 +189,12 @@ test("选采待审跨端推送到总览和覆盖页并定位准确站次", async
   await observer.screenshot({ path: info.outputPath("optional-review.png") });
   await pending.getByRole("button", { name: "前往复核" }).click();
   await expect(observer).toHaveURL(baseURL + station);
+  await expect(
+    observer.getByRole("button", { name: "整组通过" }),
+  ).toBeEnabled();
+  await expect(observer.getByRole("button", { name: "停止会话" })).toHaveCount(
+    0,
+  );
   await observer.goto("/#coverage/" + jobId);
   await expect(pending).toContainText("本 Job 待复核 1 组");
   await expect(pending).toContainText("第 2 站 · 选采");
@@ -202,6 +208,60 @@ test("选采待审跨端推送到总览和覆盖页并定位准确站次", async
   await observer.close();
 });
 
+test("普通任务显式换端，观察者不续期，录制中只能查看进度", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(60000);
+  const { stops } = await publish(page, 1, false, 6000);
+  const path = "/#station/" + stops[0].station_id;
+  const phone = await browser.newPage({
+    baseURL,
+    viewport: { width: 390, height: 844 },
+  });
+  const button = (p, name) => p.getByRole("button", { name, exact: true });
+  const arrival = (p) => p.getByRole("checkbox", { name: /人员已离场/ });
+  const mutations = [];
+  phone.on("request", (r) => {
+    if (
+      r.method() === "POST" &&
+      /\/(claim|lease|stop|runs|cancel)$/.test(r.url())
+    )
+      mutations.push(r.url().split("/").at(-1));
+  });
+  await page.goto(path);
+  await button(page, "连接任务设备").click();
+  await arrival(page).check();
+  await phone.goto(path);
+  await expect(button(phone, "在本机接手")).toBeEnabled();
+  await expect(button(phone, "停止会话")).toHaveCount(0);
+  await expect(arrival(phone)).toHaveCount(0);
+  expect(mutations).toEqual([]);
+  await button(phone, "在本机接手").click();
+  await expect(arrival(phone)).toBeVisible();
+  await expect(arrival(phone)).not.toBeChecked();
+  await expect(button(phone, "开始录制")).toBeDisabled();
+  await expect(button(page, "在本机接手")).toBeVisible();
+  await expect(arrival(page)).toHaveCount(0);
+  await arrival(phone).check();
+  await button(phone, "开始录制").click();
+  await expect(page.getByLabel("录制状态")).toBeVisible();
+  await expect(page.getByText(/其他终端正在采集/)).toBeVisible();
+  await expect(button(page, "在本机接手")).toHaveCount(0);
+  await expect(page.getByText("取消本次", { exact: true })).toHaveCount(0);
+  await expect(button(phone, "整组通过")).toBeEnabled({ timeout: 25000 });
+  await button(phone, "整组通过").click();
+  await expect(button(phone, "整组通过")).toHaveCount(0);
+  await button(page, "在本机接手").click();
+  await expect(arrival(page)).toBeVisible();
+  await expect(arrival(page)).not.toBeChecked();
+  await button(page, "停止会话").click();
+  expect(mutations.filter((x) => x !== "lease")).toEqual(["claim", "runs"]);
+  await phone.close();
+});
+
 test("轮询间离线和操作人交接均不能沿用前一次到位确认", async ({ page }) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
   const { stops, send, queue } = await publish(page, 1);
@@ -210,9 +270,28 @@ test("轮询间离线和操作人交接均不能沿用前一次到位确认", as
   const button = (name) => page.getByRole("button", { name, exact: true });
   const person = page.locator("button.person");
   const switchTo = async (name) => {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    await page.route(
+      "**/api/v1/access/peers",
+      async (route) => {
+        await gate;
+        await route.continue();
+      },
+      { times: 1 },
+    );
     await person.click();
-    await page.getByLabel("当前身份").selectOption({ label: name });
+    const picker = page.getByLabel("当前身份");
+    try {
+      await expect(picker).toBeDisabled();
+    } finally {
+      release();
+    }
+    await picker.selectOption({ label: name });
     await expect(person).toHaveText(name);
+    await expect(picker.locator("option:checked")).toHaveText(name);
     await page.locator(".dialog .row").first().getByRole("button").click();
   };
   const interrupt = () =>

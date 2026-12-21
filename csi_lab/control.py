@@ -13,7 +13,7 @@ from .http import Body, Change, Label, command, find, match, read, require
 from .inventory import LEASE, bind_paths, owners, stable_links
 from .plans import detail_task, editable
 from .radio import Capture, Devices, Option, normalize
-from .recording import active_run, run_info
+from .recording import active_run, require_controller, run_info
 from .store import digest, emit, encode, now, one, rows, uid
 from .trial import TARGET
 
@@ -411,6 +411,7 @@ def info(request: Request, key: str):
 
 @router.post("/sessions/{key}/lease")
 @router.post("/sessions/{key}/stop")
+@router.post("/sessions/{key}/claim")
 def update(request: Request, key: str, data: Lease):
     def apply(cx, who):
         s = find(cx, "session", key)
@@ -433,6 +434,29 @@ def update(request: Request, key: str, data: Lease):
             "SESSION_CHANGED",
             "会话已失效",
         )
+        if request.url.path.endswith("/claim"):
+            match(request, s)
+            require(not active_run(cx), 409, "RUN_BUSY", "请等当前录制结束后再接手")
+            require(not unavailable(cx, key), 409, "NODE_LOST", "参与节点已失联")
+            require(
+                s["task_id"]
+                and s["state"] == "ready"
+                and (s["lease_until"] or 0) > now(),
+                409,
+                "SESSION_CHANGED",
+                "仅可接手仍在有效期内的就绪任务会话",
+            )
+            require(
+                s["client_id"] != who["client_id"], 409, "ALREADY_HELD", "本机已在控制"
+            )
+            # Only the browser owner changes. No commands or new RF session.
+            cx.execute(
+                "UPDATE session SET client_id=?,version=version+1,lease_until=? WHERE session_id=?",
+                (who["client_id"], now() + WEB_LEASE, key),
+            )
+            return Change("session.claimed", key, detail(cx, key))
+        if s["task_id"]:
+            require_controller(s, who["client_id"])
         if request.url.path.endswith("/stop"):
             match(request, s)
             require(not active_run(cx), 409, "RUN_BUSY", "请先完成或明确取消当前录制")

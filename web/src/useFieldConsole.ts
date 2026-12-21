@@ -64,6 +64,7 @@ export type Run = {
 };
 type Session = {
   session_id: string;
+  client_id: string;
   task_id?: string;
   state: string;
   version: number;
@@ -160,6 +161,12 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
         !!(
           view.value?.session?.queue_id || view.value?.session?.device_check_id
         ),
+    ),
+    otherTerminal = computed(
+      () =>
+        !managed.value &&
+        !!session.value?.task_id &&
+        session.value.client_id !== who.value?.client_id,
     ),
     reviewQueue = computed(() => view.value?.pending_review[0]?.queue_id),
     online = ref(false),
@@ -278,8 +285,10 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       if (
         old?.session_id !== s?.session_id ||
         old?.generation !== s?.generation ||
+        old?.version !== s?.version ||
         s?.state !== "ready" ||
-        managed.value
+        managed.value ||
+        otherTerminal.value
       ) {
         arrival.value = false;
       }
@@ -295,6 +304,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
         }
         if (
           !managed.value &&
+          !otherTerminal.value &&
           s.state !== "stopping" &&
           Date.now() - lastLease > 4500
         ) {
@@ -423,9 +433,33 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       await refresh();
     });
   }
+  function claim() {
+    action(async () => {
+      const s = session.value;
+      if (
+        !otherTerminal.value ||
+        run.value ||
+        s?.state !== "ready" ||
+        !online.value
+      )
+        return;
+      arrival.value = false;
+      request++;
+      try {
+        await api(
+          "sessions/" + s.session_id + "/claim",
+          { generation: s.generation },
+          "POST",
+          s.version,
+        );
+      } finally {
+        await refresh();
+      }
+    });
+  }
   function stop() {
     action(async () => {
-      if (managed.value || !session.value) return;
+      if (managed.value || otherTerminal.value || !session.value) return;
       arrival.value = false;
       request++;
       const s = session.value!;
@@ -451,6 +485,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       if (
         !ready.value ||
         !activeForTask.value ||
+        otherTerminal.value ||
         !arrival.value ||
         document.hidden ||
         run.value ||
@@ -517,7 +552,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
 
   function cancel(reason: string) {
     action(async () => {
-      if (managed.value || !here.value) return;
+      if (managed.value || otherTerminal.value || !here.value) return;
       request++;
       const r = here.value!;
       await api(
@@ -581,6 +616,8 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     view,
     session,
     managed,
+    otherTerminal,
+    claim,
     reviewQueue,
     pending,
     online,

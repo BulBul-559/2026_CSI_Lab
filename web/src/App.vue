@@ -308,7 +308,11 @@ async function created(data: object) {
   editor.value = false;
 }
 function switchOperator(evt: Event) {
-  const id = (evt.target as HTMLSelectElement).value;
+  const select = evt.target as HTMLSelectElement;
+  const id = select.value;
+  // Keep showing the confirmed identity until the server accepts the switch.
+  select.value = who.value?.operator_id ?? "";
+  if (id === select.value) return;
   action(async () => {
     await api(
       "access/operator",
@@ -711,7 +715,11 @@ function addPerson() {
         <span class="grow" /><button @click="account = false"><X /></button>
       </div>
       <label
-        >当前身份<select :value="who.operator_id" @change="switchOperator">
+        >当前身份<select
+          :value="who.operator_id"
+          :disabled="busy"
+          @change="switchOperator"
+        >
           <option
             v-for="p in people"
             :key="p.operator_id"

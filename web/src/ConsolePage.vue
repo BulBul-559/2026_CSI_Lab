@@ -46,6 +46,8 @@ const {
   view,
   session,
   managed,
+  otherTerminal,
+  claim,
   reviewQueue,
   pending,
   online,
@@ -350,7 +352,7 @@ function back() {
       <template v-if="session">
         <span class="stationLink"><Radio />{{ labels[session.state] }}</span>
         <button
-          v-if="!managed"
+          v-if="!managed && !otherTerminal"
           class="outline stop"
           :disabled="!!run || busy || session.state === 'stopping'"
           @click="stop"
@@ -391,6 +393,21 @@ function back() {
       v-else-if="pending && pending.station_id !== stationId"
     >
       有一组录制待复核<a :href="'#station/' + pending.station_id">前往复核 →</a>
+    </div>
+    <div v-if="otherTerminal" role="status" class="line warn">
+      <Radio :size="18" />
+      <span v-if="run">其他终端正在采集，本机只读。请等本组结束后再接手。</span>
+      <span v-else
+        >其他终端已连接设备。本机可查看和复核，接手后需重新确认到位。</span
+      >
+      <button
+        v-if="!run && session?.state === 'ready'"
+        class="outline"
+        :disabled="busy || !online"
+        @click="claim"
+      >
+        在本机接手
+      </button>
     </div>
     <div v-if="run && !here && !managed" class="line warn">
       {{ labels[run.state]
@@ -433,6 +450,7 @@ function back() {
           >请先停止其他会话</span
         >
         <button
+          v-if="!otherTerminal"
           class="outline"
           :disabled="!!run || busy || session.state === 'stopping'"
           @click="stop"
@@ -508,7 +526,7 @@ function back() {
             :key="here.run_id"
             :run="here"
             :cached="cached"
-            :read-only="managed"
+            :read-only="managed || otherTerminal"
             @cancel="cancel"
           />
           <StationMap
@@ -715,6 +733,7 @@ function back() {
                 !station.skip_reason &&
                 online &&
                 !managed &&
+                !otherTerminal &&
                 !reviewQueue
               "
             >

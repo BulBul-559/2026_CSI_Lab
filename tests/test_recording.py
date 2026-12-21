@@ -160,6 +160,42 @@ class Bench:
         return checked(self.hub.get("coverage", params={"task_id": self.task}))
 
 
+def test_ordinary_session_needs_an_explicit_idle_handoff(hub):
+    from csi_lab.store import now
+
+    b = Bench(hub)
+    phone = client(hub.app)
+    invite = checked(
+        hub.post("access/invitations", json={"name": "换端", "kind": "client"})
+    )
+    auth(phone, invite["code"], "pair")
+    root = f"sessions/{b.session}"
+    data = {"generation": 1}
+
+    def send(c, path, version=1):
+        return c.post(root + "/" + path, json=data, headers=headers(uid(), version))
+
+    assert send(phone, "lease").status_code == 409
+    assert send(phone, "stop").status_code == 409
+    assert phone.post(b.path + "preflight", json=b.req).status_code == 409
+    with b.store.transaction(True) as cx:
+        cx.execute("UPDATE node SET last_seen_at=?", (now(),))
+    checked(send(hub, "lease"))
+    session = checked(send(phone, "claim"))
+    assert session["state"] == "ready" and session["version"] == 2
+    assert (
+        session["client_id"] == checked(phone.get("snapshot"))["identity"]["client_id"]
+    )
+    assert not checked(hub.get("snapshot"))["active_run"]
+    assert send(hub, "lease").status_code == 409
+    assert send(hub, "stop", 2).status_code == 409
+    assert send(hub, "claim", 1).status_code == 412
+    checked(send(phone, "lease", 2))
+    with b.store.transaction(True) as cx:
+        cx.execute("UPDATE session SET lease_until=?", (now() - 1,))
+    assert send(hub, "claim", 2).status_code == 409
+
+
 def test_two_clients_one_capture(hub):
     b = Bench(hub)
     phone = client(hub.app)
@@ -179,7 +215,24 @@ def test_two_clients_one_capture(hub):
         results = list(pool.map(start_here, clients))
     assert sorted(r.status_code for r in results) == [202, 409]
     winner = next(n for n, r in enumerate(results) if r.status_code == 202)
+    assert winner == 0
     b.key = results[winner].json()["run_id"]
+    assert (
+        phone.post(
+            f"sessions/{b.session}/claim",
+            json={"generation": 1},
+            headers=headers(uid()),
+        ).status_code
+        == 409
+    )
+    assert (
+        phone.post(
+            f"runs/{b.key}/cancel",
+            json={"package_id": None, "reason": "只读终端"},
+            headers=headers(uid()),
+        ).status_code
+        == 409
+    )
     with b.store.transaction(True) as cx:
         b.epoch += 1
         progress(cx, b.key, {"settling"}, "arming", frame_epoch=b.epoch)

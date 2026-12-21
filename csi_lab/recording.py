@@ -146,10 +146,21 @@ def checked_station(cx, key, plan_id, session_id, generation, attempt_id=None):
     return station, task, session
 
 
-def check(cx, key, data, attempt_id=None):
+def require_controller(record, client_id):
+    require(
+        record["client_id"] == client_id,
+        409,
+        "OTHER_TERMINAL",
+        "其他终端正在控制采集，请在该组结束后接手",
+    )
+
+
+def check(cx, key, data, attempt_id=None, *, client_id=None):
     station, task, session = checked_station(
         cx, key, data.plan_version_id, data.session_id, data.generation, attempt_id
     )
+    if client_id is not None:
+        require_controller(session, client_id)
     current = active_run(cx)
     require(
         not current,
@@ -210,8 +221,8 @@ def check(cx, key, data, attempt_id=None):
 
 @router.post("/stations/{key}/preflight")
 def preflight(request: Request, key: str, data: Admission):
-    with read(request) as (cx, _):
-        return check(cx, key, data)
+    with read(request) as (cx, who):
+        return check(cx, key, data, client_id=who["client_id"])
 
 
 def create_run(cx, who, key, data, result):
@@ -251,7 +262,7 @@ def create_run(cx, who, key, data, result):
 @router.post("/stations/{key}/runs")
 def start(request: Request, key: str, data: Admission):
     def apply(cx, who):
-        result = check(cx, key, data)
+        result = check(cx, key, data, client_id=who["client_id"])
         match(request, result)
         run = create_run(cx, who, key, data, result)
         return Change("run.created", run, run_info(cx, run), 202)
@@ -361,6 +372,8 @@ def cancel(request: Request, key: str, data: Cancellation):
         active = joint.active(cx)
         if active and active["run_id"] == key:
             queues.owns(joint.get(cx, active["queue_id"]), who, data.token or "")
+        else:
+            require_controller(run, who["client_id"])
         match(request, run)
         require(
             data.package_id == run["package_id"],
