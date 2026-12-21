@@ -9,7 +9,7 @@ import pytest
 from csi_lab.capacity import RANGE_FIRMWARE
 
 
-def sample(i, path="usb", period=10, count=100):
+def base_sample(i, path="usb", period=10, count=100):
     devices = {}
     boards = {}
     for role in ("tx", "A", "B"):
@@ -72,7 +72,8 @@ def sample(i, path="usb", period=10, count=100):
 
 @pytest.fixture
 def parse(monkeypatch, tmp_path):
-    def replay(root, data):
+    def replay(root, data, *, formal):
+        assert formal
         assert root == tmp_path
         return sum(data["verified"]["counts"].values())
 
@@ -178,7 +179,7 @@ def test_missing_bridge_stats_and_bad_replay_cannot_be_waived(
     result = bench.assess_p01(matrix + [record])
     assert result["cells"][0]["success_rate"] == 0.99 and not result["passed"]
 
-    def corrupt(*args):
+    def corrupt(*args, **kwargs):
         raise ValueError("digest mismatch")
 
     monkeypatch.setattr(bench, "verify", corrupt)
@@ -189,10 +190,10 @@ def test_missing_bridge_stats_and_bad_replay_cannot_be_waived(
 
 def test_cli_requires_exact_series_and_rejects_injection(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    folder = tmp_path / "lab-backups" / "bench" / "example"
-    folder.mkdir(parents=True)
     d = sample(10)
-    del d["software"]
+    folder = tmp_path / "lab-backups" / "bench" / d["id"]
+    folder.mkdir(parents=True)
+    del d["verified"]["payload_bytes"]
     path = folder / "report.json"
     path.write_text(json.dumps(d))
     for name, code in [("formal", 1), (d["id"][:5], 2)]:
@@ -209,12 +210,16 @@ def test_cli_requires_exact_series_and_rejects_injection(tmp_path, monkeypatch, 
     assert exc.value.code == 2
 
 
+def sample(i, path="usb", period=10, count=100):
+    return control(i, "double", "formal", path=path, period=period, count=count)
+
+
 def control(i, rx="mixed", series="base", **kwargs):
-    d = sample(i, **kwargs)
+    d = base_sample(i, **kwargs)
     key = f"{series}-{rx}-{d['id']}"
     d.update(id=key, rx=rx, series=series, software=f"release-{series}", visit=False)
     t, v = d["trace"], d["verified"]
-    duration = 99_999 if i < 3 else 1000 if series == "base" else 1100
+    duration = 99_999 if i < 3 else 1000 if series != "next" else 1100
     t.update(
         run_id=f"run-{key}",
         package_id=f"pkg-{key}",
@@ -226,7 +231,7 @@ def control(i, rx="mixed", series="base", **kwargs):
         drain_ms=duration,
         matched=d["count"],
     )
-    links = {"tx": d["path"], **bench.CONTROLS[rx]}
+    links = {"tx": d["path"], **bench.RECEIVERS[rx]}
     t["config"].update(
         tx_path=d["path"],
         tx_device_id="tx",
@@ -260,6 +265,10 @@ def control(i, rx="mixed", series="base", **kwargs):
     if rx == "wired":
         driver.clear()
         driver.update(protocol="wired", requests=0, retries=0, frames=0, expected=0)
+    elif rx == "double":
+        driver.update(
+            frames=sum(v["counts"].values()), expected=sum(v["counts"].values())
+        )
     else:
         del driver["lanes"]["B"]
         driver.update(frames=v["counts"]["A"], expected=v["counts"]["A"])
@@ -273,8 +282,8 @@ def control(i, rx="mixed", series="base", **kwargs):
 
 @pytest.fixture
 def read_control(tmp_path, monkeypatch):
-    def replay(root, d, *, controls):
-        assert controls
+    def replay(root, d, *, formal):
+        assert formal
         return sum(d["verified"]["counts"].values())
 
     monkeypatch.setattr(bench, "verify", replay)
@@ -472,7 +481,7 @@ def test_control_checks_local_agent_and_sealed_raw_receipts(monkeypatch):
     blocks = {"A": [block.copy()]}
 
     def check():
-        bench.verify_control_archive(None, d, package, manifest, blocks)
+        bench.verify_formal_archive(None, d, package, manifest, blocks)
 
     check()
     for obj, key, bad in [
@@ -516,3 +525,28 @@ def test_controls_cli_matches_whole_series_only(
         assert exc.value.code == code
     output = json.loads(capsys.readouterr().out)
     assert not output["controls"]["passed"] and len(output["samples"]) == 2
+
+
+def test_double_cache_binds_timing_and_origin(parse, matrix):
+    for key in ("trace_id", "package_id", "manifest_sha256", "run_id"):
+        rows = [*matrix]
+        rows[4] = {**rows[4], key: rows[5][key]}
+        result = bench.assess_p01(rows)
+        assert not result["passed"] and any(
+            "duplicate " + key in issue for issue in result["issues"]
+        )
+    d = sample(10)
+    d["trace"]["drain_ms"] -= 1
+    assert parse(d)["invalid_evidence"]
+    d = sample(10)
+    d["trace"]["devices"]["B"]["node_id"] = "different"
+    assert parse(d)["invalid_evidence"]
+    for change in (
+        {"remote_rx": 0},
+        {"slow_remote_ack": True},
+        {"warmup": "true"},
+        {"rx": "wired"},
+        {"hardware": False},
+    ):
+        with pytest.raises(ValueError, match="fault-free"):
+            parse({**sample(10), **change})

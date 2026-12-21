@@ -35,6 +35,8 @@ CONTROLS = {
     "wired": {"A": "usb", "B": "usb"},
 }
 
+RECEIVERS = {**CONTROLS, "double": {"A": "cache", "B": "cache"}}
+
 
 def wire(buf):
     return buf + CHECK.pack(zlib.crc32(buf))
@@ -75,7 +77,7 @@ def replay(frame, peer, gen, count):
     return decoded
 
 
-def verify_control_archive(cx, d, package, manifest, blocks):
+def verify_formal_archive(cx, d, package, manifest, blocks):
     """Bind reported timing, host, assignments and receipts to this sealed run."""
     t = d["trace"]
     if tracing.report(cx, t["run_id"]) != t:
@@ -110,7 +112,7 @@ def verify_control_archive(cx, d, package, manifest, blocks):
         != t["devices"]
     ):
         raise ValueError("unsealed or inconsistent session and manifest")
-    expected = set(CONTROLS[d["rx"]])
+    expected = set(RECEIVERS[d["rx"]])
     if sorted(item["role"] for item in manifest["items"]) != sorted(expected):
         raise ValueError("manifest lane set")
     fields = ("sha256", "source_index", "chunk_no", "record_count", "size_bytes")
@@ -133,13 +135,13 @@ def verify_control_archive(cx, d, package, manifest, blocks):
             or end["end_reason"] != "complete"
             or end["record_count"] != count
             or end["cache_count"]
-            != (count if CONTROLS[d["rx"]][role] == "cache" else None)
+            != (count if RECEIVERS[d["rx"]][role] == "cache" else None)
             or end["crc_errors"] != 0
         ):
             raise ValueError(f"{role}: invalid final receipt")
 
 
-def verify(root, d, *, controls=False):
+def verify(root, d, *, formal=False):
     t = d["trace"]
     ref = d["verified"]
     store = SimpleNamespace(root=root.resolve())
@@ -148,7 +150,7 @@ def verify(root, d, *, controls=False):
     # Refuse uncheckpointed snapshots rather than silently losing newer rows.
     wal = path.with_name("lab.sqlite-wal")
     pending = wal.exists() and wal.stat().st_size
-    if controls and pending:
+    if formal and pending:
         raise ValueError("archive WAL is not empty")
     mode = "?mode=ro" if pending else "?mode=ro&immutable=1"
     with closing(sqlite3.connect(path.as_uri() + mode, uri=True)) as cx:
@@ -182,8 +184,8 @@ def verify(root, d, *, controls=False):
             if asset["sha256"] != ref[name + "_sha256"]:
                 raise ValueError(name)
             assets[name] = json.loads(objects.load(store, asset))
-        if controls:
-            verify_control_archive(cx, d, package, assets["manifest"], blocks)
+        if formal:
+            verify_formal_archive(cx, d, package, assets["manifest"], blocks)
             if (
                 sum(len(f.qi) for lane in lanes.values() for f in lane)
                 != ref["payload_bytes"]
@@ -194,7 +196,7 @@ def verify(root, d, *, controls=False):
             target=d["count"],
             **{k: t["config"][k] for k in ("channel", "secondary", "fmt", "length")},
         )
-        if controls and any(
+        if formal and any(
             lane["valid_count"]
             != lane["record_count"] - len(actual["excluded"][lane["role"]])
             for lane in t["lanes"]
@@ -210,9 +212,9 @@ def verify(root, d, *, controls=False):
     return sum(map(len, lanes.values()))
 
 
-def p01_error(d, t, driver, *, controls=False):
+def p01_error(d, t, driver):
     """Check observed settings, not just the requested command line."""
-    receivers = CONTROLS[d["rx"]] if controls else {"A": "cache", "B": "cache"}
+    receivers = RECEIVERS[d["rx"]]
     cached = {role for role, link in receivers.items() if link == "cache"}
     paths = {"tx": d["path"], **receivers}
     cfg = t.get("config", {})
@@ -272,11 +274,10 @@ def p01_error(d, t, driver, *, controls=False):
         or d["verified"].get("payload_bytes") != sum(counts.values()) * 490
     ):
         return "missing transfer counters or unexpected HE SU payload"
-    if controls:
-        return control_trace_error(d, t, driver, sum(counts[k] for k in cached))
+    return formal_trace_error(d, t, driver, sum(counts[k] for k in cached))
 
 
-def control_trace_error(d, t, driver, cached_frames):
+def formal_trace_error(d, t, driver, cached_frames):
     cfg = t["config"]
     devices = t["devices"]
     counts = d["verified"]["counts"]
@@ -289,9 +290,11 @@ def control_trace_error(d, t, driver, cached_frames):
         or cfg.get("ltf") != "auto"
         or len(cfg["rx"]) != len(counts)
         or {x["role"]: (x["device_id"], x["path"]) for x in cfg["rx"]}
-        != {r: (devices[r]["device_id"], path) for r, path in CONTROLS[d["rx"]].items()}
+        != {
+            r: (devices[r]["device_id"], path) for r, path in RECEIVERS[d["rx"]].items()
+        }
     ):
-        return "control configuration differs"
+        return "configuration differs"
     stamps = [
         t.get(k + "_ns") for k in ("recording", "draining", "finalizing", "committed")
     ]
@@ -336,7 +339,7 @@ def control_trace_error(d, t, driver, cached_frames):
         return "inconsistent transfer, lane or match counts"
 
 
-def check_control_request(d):
+def check_formal_request(d, *, controls):
     if (
         d.get("hardware") is not True
         or d.get("capture") is not True
@@ -345,7 +348,7 @@ def check_control_request(d):
         or d.get("remote_rx") is not None
         or d.get("slow_remote_ack", False) is not False
         or {"suppressed", "locations", "delayed_acks"} & d.keys()
-        or d.get("rx") not in CONTROLS
+        or d.get("rx") not in (CONTROLS if controls else {"double"})
         or d.get("path") not in ("usb", "ethernet")
         or (d["rx"] == "wired" and d["path"] != "usb")
         or d.get("period") not in (10, 50)
@@ -357,13 +360,14 @@ def check_control_request(d):
             for k in ("id", "series", "software")
         )
     ):
-        raise ValueError("expected a local, fault-free P01 control recording")
+        raise ValueError("expected a local, fault-free P01 recording")
 
 
 def report(path, check=True, *, p01=False, controls=False, data=None):
     d = data if data is not None else json.loads(path.read_text(encoding="utf8"))
-    if controls:
-        check_control_request(d)
+    formal = p01 or controls
+    if formal:
+        check_formal_request(d, controls=controls)
     v = d.get("verified") or {}
     t = d.get("trace") or {}
     a = next((x["transfer"] for x in t.get("agents", []) if x.get("transfer")), {})
@@ -412,12 +416,12 @@ def report(path, check=True, *, p01=False, controls=False, data=None):
         "payload": v.get("payload_bytes"),
         "steps": len(d.get("progress", [])),
     }
-    if controls:
+    if formal:
         rec.update({key: t.get(key) for key in ("run_id", "trace_id", "package_id")})
         rec["manifest_sha256"] = v.get("manifest_sha256")
     if "error" in d and d["error"] is not None:
         rec["error"] = d["error"] or "attempt failed"
-        if controls and (v or t.get("state") == "completed"):
+        if formal and (v or t.get("state") == "completed"):
             rec["invalid_evidence"] = True
         return rec
     if (
@@ -430,12 +434,12 @@ def report(path, check=True, *, p01=False, controls=False, data=None):
         rec["error"] = "no verified result"
     elif d["count"] == 1024 and d["rx"] == "double" and rec["frames"] < 2400:
         rec["error"] = "workload below 2400"
-    elif p01 or controls:
-        rec["error"] = p01_error(d, t, f, controls=controls)
-    if (check or p01 or controls) and not rec["error"]:
+    elif formal:
+        rec["error"] = p01_error(d, t, f)
+    if (check or formal) and not rec["error"]:
         try:
-            if controls:
-                rec["replayed"] = verify(path.parent, d, controls=True)
+            if formal:
+                rec["replayed"] = verify(path.parent, d, formal=True)
                 if rec["replayed"] != rec["frames"]:
                     raise ValueError("replayed frame count")
             else:
@@ -540,18 +544,33 @@ def measured_cell(samples):
     return stats, reasons
 
 
+def evidence_issues(records):
+    seen = defaultdict(set)
+    issues = []
+    for r in records:
+        for field in ("id", "run_id", "trace_id", "package_id", "manifest_sha256"):
+            value = r.get(field)
+            if not value:
+                if not r["error"]:
+                    issues.append(f"{r['run']}: missing {field}")
+            elif value in seen[field]:
+                issues.append(f"{r['run']}: duplicate {field}")
+            else:
+                seen[field].add(value)
+        if not r["error"] and (not r.get("replayed") or r["replayed"] != r["frames"]):
+            issues.append(f"{r['run']}: no complete replay")
+    return issues
+
+
 def assess_p01(records):
     # Use the intended cell even for a failed discovery with no driver trace.
     cells = {
         (path, period, count): [] for path, count in LIMITS_MS for period in (10, 50)
     }
-    issues = []
-    seen = set()
+    issues = evidence_issues(records)
     for r in sorted(records, key=lambda r: r["id"]):  # UUIDv7 is time ordered.
         key = (r["path"], r["period"], r["count"])
-        if r["id"] in seen:
-            issues.append(f"{r['run']}: duplicate attempt")
-        elif key not in cells or (r["rx"], r["channel"], r["mode"]) != (
+        if key not in cells or (r["rx"], r["channel"], r["mode"]) != (
             "double",
             11,
             4,
@@ -559,7 +578,6 @@ def assess_p01(records):
             issues.append(f"{r['run']}: outside P01 matrix")
         else:
             cells[key].append(r)
-        seen.add(r["id"])
     if len({cohort(r) for r in records if not r["error"]}) > 1:
         issues.append("mixed series, software, firmware or board identities")
     summary = []
@@ -593,25 +611,13 @@ def assess_controls(records, baseline, candidate):
     groups = {name: defaultdict(list) for name in (baseline, candidate)}
     software = defaultdict(set)
     boards = defaultdict(set)
-    seen = defaultdict(set)
-    issues = []
+    issues = evidence_issues(records)
     for r in sorted(records, key=lambda r: r["id"]):
         name = r["series"]
         key = r["rx"], r["path"], r["period"], r["count"]
         groups[name][key].append(r)
         software[name].add(r["software"])
-        for field in ("id", "run_id", "trace_id", "package_id", "manifest_sha256"):
-            value = r.get(field)
-            if not value:
-                if not r["error"]:
-                    issues.append(f"{r['run']}: missing {field}")
-            elif value in seen[field]:
-                issues.append(f"{r['run']}: duplicate {field}")
-            else:
-                seen[field].add(value)
         if not r["error"]:
-            if not r.get("replayed") or r["replayed"] != r["frames"]:
-                issues.append(f"{r['run']}: no complete replay")
             for role, info in r["boards"].items():
                 boards[role].add(encode(info))
     for name, cells in groups.items():
@@ -687,7 +693,7 @@ def main():
             parser.error("请选择未注入故障的单次录制报告")
         found.update(selected)
         try:
-            if args.controls and d["id"] != path.parent.name:
+            if formal and d["id"] != path.parent.name:
                 raise ValueError("experiment ID differs from directory")
             records.append(
                 report(
