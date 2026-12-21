@@ -1,5 +1,6 @@
 """Exercise the offline audit against non-trivial archive indices in a temporary Hub."""
 
+import time
 from hashlib import sha256
 
 import h5py
@@ -19,6 +20,7 @@ from test_joint import (
     wait_review,
 )
 
+from csi_lab import coordinator, joint_lock
 from web.tests.simulator import Boards
 
 hub = hub_fixture
@@ -140,6 +142,7 @@ def test_rehearsal_checks_rejected_predecessor_without_relaxing_q01(hub):
     assert result["rehearsal"] == {
         "starts": 2,
         "review_submissions": 2,
+        "interrupted": [],
         "rejected": [
             {
                 "visit": 1,
@@ -155,6 +158,46 @@ def test_rehearsal_checks_rejected_predecessor_without_relaxing_q01(hub):
             "UPDATE package SET previous_package_id=NULL WHERE package_id=?", (new_id,)
         )
     with pytest.raises(ValueError, match="复采链"):
+        run(*args, points=1, rehearsal=True)
+
+
+def test_rehearsal_expiry_before_trigger(hub, monkeypatch):
+    store = hub.app.state.store
+    release = coordinator.release
+
+    def expired(cx, key, generation):
+        with monkeypatch.context() as patch:
+            patch.setattr(joint_lock, "now", lambda: 2**60)
+            return release(cx, key, generation)
+
+    with simulate(store):
+        ready(hub)
+        root, scope = six(hub, points=1)
+        path = save(hub, root, {**scope, "review": "visit"})
+        q = checked(hub.get(path))
+        with monkeypatch.context() as patch:
+            patch.setattr(coordinator, "release", expired)
+            begin(hub, path, q)
+            deadline = time.monotonic() + 20
+            while (state := checked(hub.get(path)))["state"] == "running":
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+        line = state["visits"][0]["lines"][0]
+        assert line["failure"] == "QUEUE_CHANGED" and not line["package_id"]
+        token = begin(hub, path, state)
+        state = wait_review(hub, path, token)
+        body = selection(hub, state["visits"][0], token)
+        checked(post(hub, path + "/reviews", body, state["version"]))
+    scene = checked(hub.get(root.removesuffix("/queues")))["scene_version_id"]
+    publish(hub, scene, q["plans"], 6)
+    rid = run(store.root)["releases"][0]["release_id"]
+    args = store.root, q["queue_id"], rid
+    result = run(*args, points=1, rehearsal=True)
+    assert result["official_pairs"] == 600
+    assert result["rehearsal"]["interrupted"][0]["run_id"] == line["run_id"]
+    with store.transaction(True) as cx:
+        cx.execute("UPDATE run SET failure='UNKNOWN' WHERE run_id=?", (line["run_id"],))
+    with pytest.raises(ValueError, match="中断记录"):
         run(*args, points=1, rehearsal=True)
 
 

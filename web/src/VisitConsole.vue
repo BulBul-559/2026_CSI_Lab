@@ -593,7 +593,12 @@ function groupStatus(l: Line) {
     <p v-else-if="reviewError" role="alert" class="fault">
       待复核详情读取失败 · {{ reviewError }}。正在自动重试，请稍候。
     </p>
-    <p v-if="q.fault" role="alert" class="fault">{{ q.fault }}</p>
+    <p v-if="q.fault === 'QUEUE_CHANGED'" role="alert" class="fault">
+      到位确认或队列执行权已失效，本组未完成。已归档的数据保留。
+      <template v-if="q.pending">请先复核待审的 {{ q.pending }} 组。</template>
+      重新核验本站设备并确认位置后，只补采未完成的组。
+    </p>
+    <p v-else-if="q.fault" role="alert" class="fault">{{ q.fault }}</p>
     <p v-if="q.held && !mine" class="notice">
       已有终端持有执行权。失联后等待当前录制结束，重新核对本站即可恢复。
     </p>
@@ -839,7 +844,11 @@ function groupStatus(l: Line) {
               <Activity />{{ show === l.package_id ? "收起" : "查看 Package" }}
             </button>
           </div>
-          <small v-if="l.failure" class="issue">{{ l.failure }}</small>
+          <small v-if="l.failure" class="issue">{{
+            l.failure === "QUEUE_CHANGED"
+              ? "执行中断，请重新核验并补采本组"
+              : l.failure
+          }}</small>
           <div
             v-if="l.package_id && l.state === 'review' && records[l.package_id]"
             class="flow details"

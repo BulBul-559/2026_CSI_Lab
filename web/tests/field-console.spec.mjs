@@ -356,6 +356,35 @@ test("弱网、后台与实测位置变化撤销未提交的到位确认", async
   expect(starts).toEqual([]);
 });
 
+test("队列执行权失效时提示先复核后补采，不自动重启", async ({ page }) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { queue } = await publish(page, 1);
+  const { queue_id } = await queue();
+  const root = "/api/v1/queues/" + queue_id;
+  const q = await (await page.request.get(root)).json();
+  Object.assign(q, { state: "faulted", fault: "QUEUE_CHANGED", pending: 5 });
+  Object.assign(q.visits[0].lines[0], {
+    state: "failed",
+    failure: "QUEUE_CHANGED",
+    attempts: 1,
+  });
+  const calls = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /\/(start|reviews|lease)$/.test(r.url()))
+      calls.push(r.url());
+  });
+  await page.route("**" + root, (route) => route.fulfill({ json: q }));
+  await page.goto("/#queue/" + queue_id);
+  await expect(page.getByText(/请先复核待审的 5 组/)).toBeVisible();
+  await expect(page.getByText("执行中断，请重新核验并补采本组")).toBeVisible();
+  await expect(page.getByText("QUEUE_CHANGED")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "核验本站设备" })).toHaveCount(
+    0,
+  );
+  expect(calls).toEqual([]);
+});
+
 test("弱网恢复后自动重取同一版本的待复核详情", async ({ page }) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
   test.setTimeout(50000);

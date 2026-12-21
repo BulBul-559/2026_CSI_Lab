@@ -54,10 +54,38 @@ def identify(options, key, prefix):
 
 
 def rehearsal_lines(cx, store, records, report):
-    """Only accept sealed, explicitly rejected predecessors in a desk rehearsal."""
+    """Keep rejected packages separate from attempts interrupted before trigger."""
     selected = []
     for _, attempts in groupby(records, key=lambda r: r["line_id"]):
         history = list(attempts)
+        for old, new in pairwise(history):
+            if old["package_id"] is not None:
+                continue
+            # visible_package alone would hide a recycled recording.
+            check(
+                old["failure"]
+                == old["run_failure"]
+                == old["session_fault"]
+                == "QUEUE_CHANGED"
+                and old["run_state"] == "interrupted"
+                and old["session_state"] == "faulted"
+                and old["config"] == new["config"]
+                and old["placement"] == new["placement"]
+                and old["ended_at"] <= new["started_at"]
+                and not one(cx, "SELECT 1 FROM package WHERE run_id=?", old["run_id"]),
+                f"第 {old['visit']} 站第 {old['ordinal']} 组中断记录不符",
+            )
+            report["interrupted"].append(
+                {
+                    "visit": old["visit"],
+                    "ordinal": old["ordinal"],
+                    "run_id": old["run_id"],
+                    "failure": old["failure"],
+                    "next_run_id": new["run_id"],
+                }
+            )
+        check(history[-1]["package_id"], "最后一次录制未产生 Package")
+        history = [r for r in history if r["package_id"] is not None]
         selected.append(history[-1])
         for old, new in pairwise(history):
             pid = old["package_id"]
@@ -127,6 +155,7 @@ def itinerary(cx, qid, points, *, required=CONFIGS, rehearsal=None, store=None):
         """
         SELECT v.ordinal visit, v.setup, l.ordinal, l.state, l.station_id, l.task_id,
                l.line_id,a.started_at,a.ended_at,p.previous_package_id,
+               r.failure run_failure, s.fault session_fault, s.state session_state,
                l.plan_version_id, a.placement, a.run_id, a.session_id, a.stage, a.failure,
                r.arrival, r.target_count, r.state run_state, s.config, p.package_id, p.status
         FROM queue_visit v JOIN queue_line l USING(queue_id,visit_id)
@@ -139,15 +168,19 @@ def itinerary(cx, qid, points, *, required=CONFIGS, rehearsal=None, store=None):
         qid,
     )
     if rehearsal is not None:
-        rehearsal.update(starts=starts, review_submissions=submissions, rejected=[])
+        rehearsal.update(
+            starts=starts, review_submissions=submissions, rejected=[], interrupted=[]
+        )
         attempts = len(records)
         records = rehearsal_lines(cx, store, records, rehearsal)
+        aborted = len(rehearsal["interrupted"])
+        sealed = attempts - aborted
         check(
-            points <= starts <= points + len(rehearsal["rejected"])
+            points + aborted <= starts <= points + aborted + len(rehearsal["rejected"])
             and (
-                submissions == attempts
+                submissions == sealed
                 if review == "each"
-                else starts <= submissions <= attempts
+                else starts - aborted <= submissions <= sealed
             ),
             "演练启动或审核次数不符",
         )
