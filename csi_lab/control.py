@@ -33,6 +33,10 @@ class Open(Body):
     )
 
 
+class OpenSession(Open):
+    cache_probe: bool = False
+
+
 class Lease(Body):
     generation: int
 
@@ -365,7 +369,7 @@ def reserve(cx, who, hub, data, profile, *, trial=False, queue_id=None):
 
 
 @router.post("/sessions")
-def start(request: Request, data: Open):
+def start(request: Request, data: OpenSession):
     def apply(cx, who):
         require(
             not current(cx) and not active_run(cx),
@@ -375,12 +379,21 @@ def start(request: Request, data: Open):
         )
         store = request.app.state.store
         profile = preset(cx, data, store.epoch)
-        require(
-            data.task_id or all(r["path"] == "usb" for r in profile["config"]["rx"]),
-            409,
-            "BAD_PATH",
-            "独立观测需要 USB 接收板。无线缓存请使用任务录制或试发自检",
-        )
+        rx = profile["config"]["rx"]
+        if data.cache_probe:
+            require(
+                not data.task_id and len(rx) == 1 and rx[0]["path"] == "cache",
+                409,
+                "BAD_PATH",
+                "缓存核验只允许单块无线缓存接收板，不能同时绑定任务",
+            )
+        else:
+            require(
+                data.task_id or all(r["path"] == "usb" for r in rx),
+                409,
+                "BAD_PATH",
+                "独立观测需要 USB 接收板。无线缓存请使用任务录制或试发自检",
+            )
         ready, reason = storage_status(store, profile)
         require(ready, 409, "STORAGE_UNAVAILABLE", reason)
         key = reserve(cx, who, store.epoch, data, profile)

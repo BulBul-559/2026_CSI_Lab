@@ -274,6 +274,7 @@ export async function verifyCache(receiver: Board, info: Inventory) {
   if (!sender || !route)
     throw new Error("未找到同节点的有线发射板，请检查供电和接线。");
   const s = await api("sessions", {
+    cache_probe: true,
     devices: {
       tx_device_id: sender.device_id,
       tx_path: route.path,

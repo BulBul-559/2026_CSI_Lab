@@ -197,6 +197,22 @@ def test_task_start_rechecks_critical_conditions(hub, monkeypatch, fault):
         assert not n.poll()
 
 
+@pytest.mark.parametrize("receiver", [CACHE, A])
+def test_explicit_cache_probe_never_opens_a_live_usb_observation(hub, receiver):
+    with ExitStack() as stack:
+        n = Node(hub, stack, "PC-A", [0, 2])
+        advertise(n, {**receiver, "info": info(0)}, {**TX, "info": info(2)})
+        reply = post(hub, "sessions", {**spec(hub), "cache_probe": True})
+        if receiver is CACHE:
+            assert reply.status_code == 202
+            (cmd,) = n.poll()
+            assert cmd["type"] == "configure" and not cmd["run_id"]
+            assert cmd["payload"]["config"]["rx"][0]["path"] == "cache"
+        else:
+            assert reply.json()["error"]["code"] == "BAD_PATH"
+            assert not n.poll()
+
+
 def test_cache_is_available_for_checks_but_not_standalone_observation(hub):
     with ExitStack() as stack:
         n = Node(hub, stack, "PC-A", [0, 2])
