@@ -1,5 +1,5 @@
 import type { Task } from "./planning";
-import type { XYZ } from "./api";
+import { api, type XYZ } from "./api";
 export type Point = {
   point_id: string;
   device_id: string;
@@ -13,6 +13,7 @@ export type Point = {
   orientation: Record<string, XYZ> | null;
 };
 export type Line = {
+  leg?: string;
   task_id: string;
   station_id: string;
   station_no: number;
@@ -104,5 +105,51 @@ export function radio(t: Task) {
   return "CH " + t.radio.channel + " · " + t.radio.phy;
 }
 export function label(v: Visit) {
-  return v.setup.points.map((p) => p.role + " " + p.code).join("　");
+  return v.setup.points.map((p) => sceneRole(p.role) + " " + p.code).join("　");
+}
+
+export function sceneRole(role: string) {
+  return role.toLowerCase() === "tx" ? "BS" : "UE " + role;
+}
+export function legLabel(leg = "DL") {
+  return leg === "DL" ? "下行 DL" : "上行 UL · UE " + leg.slice(3);
+}
+
+// A station may need several recordings. Always create their ordered queue
+// through the same preview hash check as the full multi-task planner.
+export async function openFieldQueue(
+  jobId: string,
+  taskId: string,
+  stationId?: string,
+  advance = false,
+  gapsOnly = !stationId,
+) {
+  const root = "jobs/" + jobId + "/queues";
+  const scope = {
+    task_ids: [taskId],
+    station_ids: stationId ? [stationId] : undefined,
+    order: "task",
+    review: "each",
+    gaps_only: gapsOnly,
+  };
+  const preview = await api<Preview>(root + "/preview", scope);
+  if (!preview.groups)
+    throw Error("没有可执行的组。请先核对待审记录和站次状态。");
+  const result = await api(root, { scope, preview_hash: preview.preview_hash });
+  try {
+    localStorage.setItem(
+      "csi.queue." + result.queue_id,
+      JSON.stringify({ advance, onlyNew: gapsOnly }),
+    );
+  } catch {
+    /* Local preferences may be disabled. */
+  }
+  const to = "#queue/" + result.queue_id;
+  const from = location.hash;
+  try {
+    sessionStorage.setItem("field-origin", JSON.stringify({ from, to }));
+  } catch {
+    /* Opening the field is still possible without return history. */
+  }
+  location.hash = to;
 }

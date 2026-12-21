@@ -33,7 +33,7 @@ test("选采待审跨端推送到总览和覆盖页并定位准确站次", async
   await expect(pending).toHaveCount(0);
   await page.goto(station);
   await button("连接任务设备").click();
-  await page.getByRole("checkbox", { name: /人员已离场/ }).check();
+  await page.getByRole("button", { name: "现场环境已就绪" }).click();
   await button("开始录制").click();
   await expect(button("整组通过")).toBeVisible({ timeout: 20000 });
   await expect(pending).toContainText("全系统待复核 1 组", { timeout: 9000 });
@@ -79,7 +79,7 @@ test("普通任务显式换端，观察者不续期，录制中只能查看进�
     viewport: { width: 390, height: 844 },
   });
   const button = (p, name) => p.getByRole("button", { name, exact: true });
-  const arrival = (p) => p.getByRole("checkbox", { name: /人员已离场/ });
+  const arrival = (p) => p.getByRole("button", { name: "现场环境已就绪" });
   const mutations = [];
   phone.on("request", (r) => {
     if (
@@ -90,7 +90,7 @@ test("普通任务显式换端，观察者不续期，录制中只能查看进�
   });
   await page.goto(path);
   await button(page, "连接任务设备").click();
-  await arrival(page).check();
+  await arrival(page).click();
   await phone.goto(path);
   await expect(button(phone, "在本机接手")).toBeEnabled();
   await expect(button(phone, "停止会话")).toHaveCount(0);
@@ -98,11 +98,11 @@ test("普通任务显式换端，观察者不续期，录制中只能查看进�
   expect(mutations).toEqual([]);
   await button(phone, "在本机接手").click();
   await expect(arrival(phone)).toBeVisible();
-  await expect(arrival(phone)).not.toBeChecked();
+  await expect(arrival(phone)).toHaveAttribute("aria-pressed", "false");
   await expect(button(phone, "开始录制")).toBeDisabled();
   await expect(button(page, "在本机接手")).toBeVisible();
   await expect(arrival(page)).toHaveCount(0);
-  await arrival(phone).check();
+  await arrival(phone).click();
   await button(phone, "开始录制").click();
   await expect(page.getByLabel("录制状态")).toBeVisible();
   await expect(page.getByText(/其他终端正在采集/)).toBeVisible();
@@ -113,7 +113,7 @@ test("普通任务显式换端，观察者不续期，录制中只能查看进�
   await expect(button(phone, "整组通过")).toHaveCount(0);
   await button(page, "在本机接手").click();
   await expect(arrival(page)).toBeVisible();
-  await expect(arrival(page)).not.toBeChecked();
+  await expect(arrival(page)).toHaveAttribute("aria-pressed", "false");
   await button(page, "停止会话").click();
   expect(mutations.filter((x) => x !== "lease")).toEqual(["claim", "runs"]);
   await phone.close();
@@ -167,16 +167,23 @@ test("轮询间离线和操作人交接均不能沿用前一次到位确认", as
   const first = (await person.innerText()).trim();
   await button("连接任务设备").click();
   await page.getByText("实测位置与备注", { exact: true }).click();
+  await expect(page.locator(".stationMap .mapNav .camera")).toBeVisible();
+  await expect(page.locator(".stationMap .viewport .tools")).toHaveCount(0);
+  await expect(page.locator(".stationMap .pinLinks .next")).toHaveCount(0);
   const position = page.getByLabel("B 实测位置");
   await position.fill("1.25 1 1");
-  const arrived = page.getByLabel("收发设备已到位", { exact: false });
-  await arrived.check();
+  const arrived = page.getByRole("button", { name: "现场环境已就绪" });
+  await arrived.click();
+  await expect(button("开始录制")).toBeEnabled();
+  await arrived.click();
+  await expect(button("开始录制")).toBeDisabled();
+  await arrived.click();
   await interrupt();
-  await expect(arrived).not.toBeChecked();
+  await expect(arrived).toHaveAttribute("aria-pressed", "false");
   await expect(position).toHaveValue("1.25 1 1");
-  await arrived.check();
+  await arrived.click();
   await switchTo(next);
-  await expect(arrived).not.toBeChecked();
+  await expect(arrived).toHaveAttribute("aria-pressed", "false");
   await expect(position).toHaveValue("");
   await expect(button("开始录制")).toBeDisabled();
   await button("停止会话").click();
@@ -189,16 +196,16 @@ test("轮询间离线和操作人交接均不能沿用前一次到位确认", as
   await measured.check();
   await page.getByLabel("B X", { exact: true }).fill("1.25");
   const inspect = button("核验本站设备");
-  const checked = page.getByLabel("已核对全部收发位置");
+  const checked = page.getByRole("button", { name: "现场环境已就绪" });
   await inspect.click();
-  await checked.check();
+  await checked.click();
   await interrupt();
-  await expect(checked).toHaveCount(0);
+  await expect(checked).toHaveAttribute("aria-pressed", "false");
   await expect(measured).toBeChecked();
   await inspect.click();
-  await checked.check();
+  await checked.click();
   await switchTo(first);
-  await expect(checked).toHaveCount(0);
+  await expect(checked).toHaveAttribute("aria-pressed", "false");
   await expect(measured).not.toBeChecked();
   await expect(inspect).toBeEnabled();
   await inspect.click();
@@ -231,8 +238,25 @@ test("跨配置移动同时标出反向位移、原地转向与纯升降", async
   await page.goto("/#queue/" + queue_id);
   await button("简洁").click();
   const guide = page.getByLabel("移动指引");
+  const map = page.locator(".stationMap");
+  await expect(map.locator("canvas")).toBeVisible();
+  await expect(
+    map.locator(".mapNav").getByRole("button", { name: "俯视" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(guide.locator("svg")).toHaveCount(0);
+  await button("专业").click();
+  await expect(map.locator("canvas")).toBeVisible();
+  await button("简洁").click();
+  await button("现场设置").click();
+  await button("仅文字").click();
+  await expect(map).toBeHidden();
+  await expect(guide).toBeVisible();
+  await button("地图与文字").click();
+  await button("现场设置").click();
+  await expect(map.locator("canvas")).toBeVisible();
+  await expect(map.locator(".pinLinks .next").first()).toBeVisible();
   const card = (device) => guide.locator(".target").filter({ hasText: device });
-  await expect(card("Rx A")).toContainText("目标朝向 forward (1, 0, 0)");
+  await expect(card("UE A")).toContainText("目标朝向 forward (1, 0, 0)");
   await expect(page.locator(".configuration")).toContainText("CH 11");
   await button("现场设置").click();
   await page.getByLabel("通过后切站").check();
@@ -244,20 +268,25 @@ test("跨配置移动同时标出反向位移、原地转向与纯升降", async
   await page.getByLabel("B X", { exact: true }).fill("2");
   await page.getByLabel("B Y", { exact: true }).fill("3");
   await button("核验本站设备").click();
-  await page.getByLabel("已核对全部收发位置").check();
+  await page.getByRole("button", { name: "现场环境已就绪" }).click();
   await button("确认并开始本站").click();
   await expect(button("整组通过")).toBeEnabled({ timeout: 25000 });
   await button("整组通过").click();
   await expect(page.locator(".configuration")).toContainText("CH 6");
+  await expect(map.locator(".pinLinks .previous").first()).toBeVisible();
+  await expect(button("现场环境已就绪")).toHaveAttribute(
+    "aria-pressed",
+    "false",
+  );
   await expect(guide.locator(".moving")).toHaveCount(3);
-  await expect(card("Tx")).toContainText("上站实测 T01");
-  await expect(card("Tx")).toContainText("降低 0.40 m");
-  await expect(card("Rx A")).toContainText("原地调整朝向");
-  await expect(card("Rx A")).toContainText("上站朝向 forward (1, 0, 0)");
-  await expect(card("Rx A")).toContainText("目标朝向 forward (0, -1, 0)");
-  await expect(card("Rx B")).toContainText("向南 1.00 m · 向西 1.00 m");
-  await expect(card("Rx B")).toContainText("请核对朝向");
-  await expect(card("Rx B")).toContainText("目标 1 / 2 / 1");
+  await expect(card("BS")).toContainText("上站实测 T01");
+  await expect(card("BS")).toContainText("降低 0.40 m");
+  await expect(card("UE A")).toContainText("原地调整朝向");
+  await expect(card("UE A")).toContainText("上站朝向 forward (1, 0, 0)");
+  await expect(card("UE A")).toContainText("目标朝向 forward (0, -1, 0)");
+  await expect(card("UE B")).toContainText("向南 1.00 m · 向西 1.00 m");
+  await expect(card("UE B")).toContainText("请核对朝向");
+  await expect(card("UE B")).toContainText("目标 1 / 2 / 1");
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(320);
@@ -266,7 +295,7 @@ test("跨配置移动同时标出反向位移、原地转向与纯升降", async
   await page.reload();
   await expect(guide).toContainText("按计划摆位");
   await expect(guide).not.toContainText("上站");
-  await expect(card("Rx A")).toContainText("目标朝向 forward (0, -1, 0)");
+  await expect(card("UE A")).toContainText("目标朝向 forward (0, -1, 0)");
   expect(starts).toHaveLength(1);
 });
 
@@ -304,55 +333,55 @@ test("弱网、后台与实测位置变化撤销未提交的到位确认", async
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/#station/" + stops[0].station_id);
   await button("连接任务设备").click();
-  const arrival = page.getByLabel("收发设备已到位", { exact: false });
-  await arrival.check();
+  const arrival = page.getByRole("button", { name: "现场环境已就绪" });
+  await arrival.click();
   await page.route("**/api/v1/snapshot", (r) => r.abort(), { times: 1 });
   await expect(page.locator(".deviceNotice")).toContainText("Hub 连接中断");
   await expect(arrival).toBeVisible();
-  await expect(arrival).not.toBeChecked();
-  await arrival.check();
+  await expect(arrival).toHaveAttribute("aria-pressed", "false");
+  await arrival.click();
   await lateReply("**/stations/*/preflight");
   await button("开始录制").click();
   await expect(arrival).toBeEnabled();
-  await expect(arrival).not.toBeChecked();
+  await expect(arrival).toHaveAttribute("aria-pressed", "false");
   await expect(button("开始录制")).toBeDisabled();
-  await arrival.check();
+  await arrival.click();
   await button("停止会话").click();
   await expect(page.locator(".stationPanel")).toContainText("设备已停发");
   await button("连接任务设备").click();
   await expect(arrival).toBeVisible();
-  await expect(arrival).not.toBeChecked();
+  await expect(arrival).toHaveAttribute("aria-pressed", "false");
   await button("停止会话").click();
   await expect(page.locator(".stationPanel")).toContainText("设备已停发");
 
   const { queue_id } = await queue();
   await page.goto("/#queue/" + queue_id);
   const inspect = button("核验本站设备");
-  const confirmed = page.getByLabel("已核对全部收发位置");
+  const confirmed = page.getByRole("button", { name: "现场环境已就绪" });
   await lateReply("**/queues/*/inspect");
   await inspect.click();
   await expect(inspect).toBeEnabled();
-  await expect(confirmed).toHaveCount(0);
+  await expect(confirmed).toHaveAttribute("aria-pressed", "false");
   await inspect.click();
-  await confirmed.check();
+  await confirmed.click();
   await page.getByLabel("填写实测位置").last().check();
-  await expect(confirmed).not.toBeChecked();
-  await confirmed.check();
+  await expect(confirmed).toHaveAttribute("aria-pressed", "false");
+  await confirmed.click();
   await page.getByLabel("B X", { exact: true }).fill("1.25");
-  await expect(confirmed).not.toBeChecked();
-  await confirmed.check();
+  await expect(confirmed).toHaveAttribute("aria-pressed", "false");
+  await confirmed.click();
   await page.route("**/queues/*/status", (r) => r.abort(), { times: 1 });
   await expect(page.locator(".console [role=alert]")).toContainText(
     "状态更新中断",
   );
   await expect(inspect).toBeEnabled({ timeout: 8000 });
-  await expect(confirmed).toHaveCount(0);
+  await expect(confirmed).toHaveAttribute("aria-pressed", "false");
   await expect(page.getByLabel("B X", { exact: true })).toHaveValue("1.25");
   await inspect.click();
   await expect(button("确认并开始本站")).toBeDisabled();
-  await confirmed.check();
+  await confirmed.click();
   await background();
-  await expect(button("确认并开始本站")).toHaveCount(0);
+  await expect(button("确认并开始本站")).toBeDisabled();
   expect(starts).toEqual([]);
 });
 
@@ -382,7 +411,7 @@ test("手机集中复核区分全组并集和正式配对窗口的缺号", async
   const button = (name) => page.getByRole("button", { name, exact: true });
   await page.goto("/#queue/" + queue_id);
   await button("核验本站设备").click();
-  await page.getByLabel("已核对全部收发位置").check();
+  await page.getByRole("button", { name: "现场环境已就绪" }).click();
   await button("确认并开始本站").click();
   const line = page.locator(".details .continuity");
   await expect(line).toContainText("缺 72 个序号", { timeout: 25000 });
@@ -451,7 +480,7 @@ test("弱网恢复后自动重取同一版本的待复核详情", async ({ page 
   });
   await page.goto("/#queue/" + queue_id);
   await button("核验本站设备").click();
-  await page.getByLabel("已核对全部收发位置").check();
+  await page.getByRole("button", { name: "现场环境已就绪" }).click();
   await button("确认并开始本站").click();
   const warning = page.getByText(/待复核详情读取失败/);
   await expect(warning).toBeVisible({ timeout: 25000 });
@@ -509,7 +538,7 @@ test("第二端只读查看联合队列和试发，不代续期或接管复核",
   await page.goto("/#queue/" + queue_id);
   const button = (name) => page.getByRole("button", { name, exact: true });
   await button("核验本站设备").click();
-  await page.getByLabel("已核对全部收发位置").check();
+  await page.getByRole("button", { name: "现场环境已就绪" }).click();
   const started = page.waitForResponse(
     "**/api/v1/queues/" + queue_id + "/start",
   );
@@ -586,6 +615,9 @@ test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶�
   };
   await page.goto("/#station/" + stops[0].station_id);
   await expect(canvas).toBeVisible();
+  await button("现场设置").click();
+  await page.getByLabel("通过后切站").uncheck();
+  await button("现场设置").click();
   await button("俯视").click();
   await map.getByLabel("移动路线").check();
   await page.getByText("实测位置与备注", { exact: true }).click();
@@ -606,6 +638,8 @@ test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶�
   ).toHaveCount(0);
   await expect(canvas).toHaveAttribute("data-proof", "original");
   await expect(button("俯视")).toHaveClass(/on/);
+  await expect(map.locator(".pinLinks .previous").first()).toBeVisible();
+  await expect(map.locator(".pinLinks .next").first()).toBeVisible();
   await expect(map.getByLabel("移动路线")).toBeChecked();
   await page.screenshot({ path: info.outputPath("position.png") });
   await narrow(390);
@@ -614,12 +648,25 @@ test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶�
   await button("上一站").click();
   await expect(page.getByText("第 1 站", { exact: true })).toBeVisible();
   await button("连接任务设备").click();
-  const arrived = page.getByRole("checkbox", { name: /人员已离场/ });
-  await arrived.check();
+  const arrived = page.getByRole("button", { name: "现场环境已就绪" });
+  await arrived.click();
   await button("下一站").click();
   await expect(page.getByText("第 2 站", { exact: true })).toBeVisible();
-  await expect(arrived).not.toBeChecked();
-  await arrived.check();
+  await expect(arrived).toHaveAttribute("aria-pressed", "false");
+  await button("简洁").click();
+  await expect(
+    map.locator(".mapNav").getByRole("button", { name: "俯视" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(map.locator("canvas")).toBeVisible();
+  await arrived.click();
+  await expect(arrived).toHaveAttribute("aria-pressed", "true");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await expect(button("开始录制")).toBeInViewport();
+  await page.screenshot({
+    path: info.outputPath("mobile-station.png"),
+    fullPage: true,
+  });
+  await button("专业").click();
   await button("开始录制").click();
   await expect(page.getByLabel("录制状态")).toBeVisible();
   await expect(button("下一站")).toBeDisabled();
@@ -851,14 +898,14 @@ test("筛选跨页站次、连接失败提示与整组接受后切站", async ({
   );
   await page.screenshot({ path: info.outputPath("connection-fault.png") });
   await button("连接任务设备").click();
-  const arrived = page.getByRole("checkbox", { name: /人员已离场/ });
-  await arrived.check();
+  const arrived = page.getByRole("button", { name: "现场环境已就绪" });
+  await arrived.click();
   await button("开始录制").click();
   await expect(button("整组通过")).toBeVisible({ timeout: 20000 });
   await button("整组通过").click();
   await expect(page.locator(".ordinal strong")).toHaveText("第 4 站");
   await expect(button("上一站")).toBeDisabled();
-  await expect(arrived).not.toBeChecked();
+  await expect(arrived).toHaveAttribute("aria-pressed", "false");
   await expect(button("开始录制")).toBeDisabled();
   await button("停止会话").click();
   await expect(page.locator(".stationPanel")).toContainText("设备已停发");
@@ -890,7 +937,7 @@ test("联合队列，同点跨 Task 逐组审核与集中复核", async ({ page 
     await expect(page.locator(".configuration article")).toHaveCount(2);
     await button("核验本站设备").click();
     await expect(button("确认并开始本站")).toBeDisabled();
-    await page.getByLabel("已核对全部收发位置").check();
+    await page.getByRole("button", { name: "现场环境已就绪" }).click();
     if (mode === "visit") {
       await page.getByLabel("外观主题").selectOption("dark");
       await page.setViewportSize({ width: 390, height: 844 });
@@ -994,8 +1041,11 @@ test("总览与补采按需导航，窄屏简洁模式保留实测起点且不�
   await page.getByLabel("填写实测位置").last().check();
   await page.getByLabel("B X", { exact: true }).fill("1.25");
   await page.locator(".placements summary").click();
-  await button("核验本站设备").click();
-  await page.getByLabel("已核对全部收发位置").check();
+  await button("现场环境已就绪").click();
+  await expect(button("确认并开始本站")).toBeEnabled();
+  await button("现场环境已就绪").click();
+  await expect(button("确认并开始本站")).toBeDisabled();
+  await button("现场环境已就绪").click();
   await button("确认并开始本站").click();
   await button("专业").click();
   await button("简洁").click();

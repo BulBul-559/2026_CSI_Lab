@@ -56,8 +56,8 @@ const keys = {
   plan_version_id: "计划 ID",
 } as const;
 const fields = {
-  tx: "Tx 点号或设备",
-  rx: "Rx 点号或角色",
+  tx: "BS 点号或设备",
+  rx: "UE 点号或角色",
   phy: "PHY",
   device: "设备 ID 或别名",
   batch: "运行 / 会话 / 重启 ID",
@@ -72,7 +72,7 @@ const metrics = {
 const orderBy = {
   triggered_at: "采集时间",
   ordinal: "站次",
-  location_code: "接收点",
+  location_code: "UE 点",
   rssi: "RSSI",
   snr: "估计 SNR",
   corr: "相关性",
@@ -328,7 +328,14 @@ onUnmounted(() => {
         <label v-for="(label, k) in metrics" :key="k"
           >{{ label }}<input type="number" step="any" v-model.number="f[k]"
         /></label>
-        <label>接收角色<input type="search" v-model.trim="f.role" /></label>
+        <label
+          >链路方向<select v-model="f.direction">
+            <option value="">全部</option>
+            <option value="DL">下行 DL</option>
+            <option value="UL">上行 UL</option>
+          </select></label
+        >
+        <label>UE 角色<input type="search" v-model.trim="f.role" /></label>
         <label
           >起始时间（本地）<input
             type="datetime-local"
@@ -440,7 +447,7 @@ onUnmounted(() => {
         <b>{{ operations[operation] }} · 命中 {{ preview.items }} 条 Item</b>
         <p v-if="operation === 'retake'">
           同站去重后 {{ preview.affected }} 站，按 {{ preview.jobs }} 个 Job
-          建立队列。各站全部接收机共同复采，默认逐组审核，不自动启动设备。
+          建立队列。各站按原计划复采所有方向和分组，默认逐组审核，不自动启动设备。
         </p>
         <p v-if="operation === 'note'">
           按 Package 去重后追加到
@@ -482,8 +489,8 @@ onUnmounted(() => {
               <th>选择</th>
               <th>采集时间 / 审核</th>
               <th>项目 / Job / Task</th>
-              <th>接收点 / 设备</th>
-              <th>Tx / 无线配置</th>
+              <th>UE 点 / 设备</th>
+              <th>BS / 无线配置</th>
               <th>RSSI / SNR</th>
               <th>相关性 P05</th>
               <th>H5 发布记录 / 备注</th>
@@ -527,11 +534,12 @@ onUnmounted(() => {
               </td>
               <td>
                 {{ r.role }} · {{ r.location_code
-                }}<small>{{ r.alias }} · {{ r.z }} m</small>
+                }}<small>{{ r.ue_label }} · {{ r.z }} m</small>
               </td>
               <td>
-                {{ r.tx_code }} · CH {{ r.channel
-                }}<small>{{ r.phy }} · {{ r.ltf }}</small>
+                {{ r.direction === "UL" ? "上行" : "下行" }} · {{ r.tx_code }} ·
+                CH {{ r.channel
+                }}<small>{{ r.bs_label }} · {{ r.phy }} · {{ r.ltf }}</small>
               </td>
               <td>
                 {{ numberText(r.rssi) }} dBm<small

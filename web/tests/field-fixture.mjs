@@ -7,7 +7,7 @@ export async function publish(
   multi = false,
   settleMs = multi ? 0 : 2500,
   referenceOrientations = [],
-  { required = true } = {},
+  { required = true, direction = "DL" } = {},
 ) {
   const send = async (path, data, version, method = "POST") => {
     const res = await page.request.fetch("/api/v1/" + path, {
@@ -76,6 +76,7 @@ export async function publish(
     id,
     {
       name: "现场采集",
+      direction,
       tx_site_ids: [tx.items[0].tx_site_id],
       radio_options: (multi ? [11, 6] : [11]).map((channel) => ({
         channel,
@@ -84,7 +85,7 @@ export async function publish(
       })),
       device_sets: [
         {
-          tx_device_id: s.device_id,
+          tx_device_id: direction === "UL" ? b.device_id : s.device_id,
           rx: [
             {
               role: "A",
@@ -92,7 +93,10 @@ export async function publish(
               movement: "fixed",
               purpose: "reference",
             },
-            { role: "B", device_id: b.device_id },
+            {
+              role: "B",
+              device_id: direction === "UL" ? s.device_id : b.device_id,
+            },
           ],
         },
       ],

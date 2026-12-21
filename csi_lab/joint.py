@@ -101,15 +101,19 @@ def check_line(cx, store, q, line):
     prev = one(
         cx,
         """SELECT p.package_id FROM queue_attempt a JOIN visible_package p USING(run_id)
-        WHERE a.line_id=? ORDER BY a.attempt_id DESC LIMIT 1""",
-        line["line_id"],
+        JOIN queue_line l USING(line_id)
+        WHERE l.queue_id=? AND l.station_id=? ORDER BY a.attempt_id DESC LIMIT 1""",
+        line["queue_id"],
+        line["station_id"],
     )
     require(
         not station["skip_reason"]
         and (last and last["package_id"])
         == (prev["package_id"] if prev else line["baseline_package"])
         and (
-            line["state"] != "waiting" or line["original_version"] == station["version"]
+            prev
+            or line["state"] != "waiting"
+            or line["original_version"] == station["version"]
         ),
         409,
         "STATION_CHANGED",
@@ -118,6 +122,7 @@ def check_line(cx, store, q, line):
     req = checks.Check(
         kind="inspect",
         task_id=t["task_id"],
+        leg=line["leg"],
         task_version=t["version"],
         target_count=t["capture"]["target_count"],
         wiring_id=q["scope"]["wiring_id"],

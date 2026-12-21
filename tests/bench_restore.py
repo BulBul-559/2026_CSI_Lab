@@ -98,6 +98,7 @@ def snapshot(cx):
     }
     if "queue_line" in present:
         check_queue(cx)
+    legacy = not any(r[1] == "leg" for r in cx.execute("PRAGMA table_info(run)"))
     counts = dict.fromkeys(KEYS, 0)
     keys = sha256()
     refs = sha256()
@@ -126,15 +127,20 @@ def snapshot(cx):
             "queue_attempt",
         ):
             for row in cx.execute(f"SELECT * FROM {name} ORDER BY {columns}"):
-                refs.update(encode([name, *row]).encode())
+                extra = ["DL"] if legacy and name == "queue_line" else []
+                refs.update(encode([name, *row, *extra]).encode())
     if "hidden" not in present:
         # Old versions had no recycle bin. Keep compatibility views in the
         # read-only source connection's temporary schema, never in the backup.
         for name in ("scene_version", "job", "task", "station", "run", "package"):
             cx.execute(f"CREATE TEMP VIEW visible_{name} AS SELECT * FROM main.{name}")
+    base = coverage.BASE.format(where="")
+    if legacy:
+        # Before schema 17 every station had only the downlink group.
+        base = base.replace("DISTINCT r.leg", "DISTINCT 'DL'")
     cells = rows(
         cx,
-        coverage.BASE.format(where="")
+        base
         + """SELECT job_id,task_id,plan_version_id,station_id,state,passed,reviews,recordings
            FROM cells ORDER BY job_id,task_id,station_id""",
     )

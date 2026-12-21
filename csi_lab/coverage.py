@@ -31,7 +31,10 @@ Status = Literal[
 BASE = f"""
 WITH required AS (
  SELECT p.station_id,p.ordinal,p.plan_version_id,s.skip_reason,s.first_triggered_at,
-        t.task_id,t.job_id,t.tx_site_id,t.tx_device_id,t.install,v.project_id
+        t.task_id,t.job_id,t.tx_site_id,t.tx_device_id,t.install,v.project_id,
+        CASE json_extract(t.radio,'$.direction')
+          WHEN 'UL' THEN json_array_length(t.radio,'$.rx')
+          WHEN 'BOTH' THEN 1+json_array_length(t.radio,'$.rx') ELSE 1 END required_groups
  FROM plan_station p JOIN visible_task t ON t.active_plan_version_id=p.plan_version_id
  JOIN visible_station s USING(station_id) JOIN visible_job j ON j.job_id=t.job_id
  JOIN visible_scene_version v ON v.scene_version_id=j.scene_version_id
@@ -39,6 +42,7 @@ WITH required AS (
 ), activity AS (
  SELECT r.station_id,count(g.package_id) recordings,
         count(*) FILTER(WHERE g.status='accepted') passed,
+        count(DISTINCT r.leg) FILTER(WHERE g.status='accepted') passed_groups,
         count(*) FILTER(WHERE g.status='pending_review') reviews,
         max(r.state IN {ACTIVE}) busy,
         max(g.package_id) latest_id,max(r.created_at) last_at
@@ -48,7 +52,7 @@ WITH required AS (
  SELECT d.*, coalesce(a.recordings,0) recordings,coalesce(a.passed,0) passed,
         coalesce(a.reviews,0) reviews,coalesce(a.busy,0) busy,
         a.latest_id,a.last_at,g.status latest_status,g.matched,
-        CASE WHEN a.passed>0 THEN 'completed' WHEN a.reviews>0 THEN 'pending_review'
+        CASE WHEN a.passed_groups=d.required_groups THEN 'completed' WHEN a.reviews>0 THEN 'pending_review'
              WHEN d.skip_reason IS NOT NULL THEN 'skipped'
              WHEN d.first_triggered_at IS NULL THEN 'unvisited' ELSE 'retry' END state
  FROM required d LEFT JOIN activity a USING(station_id)
@@ -158,7 +162,7 @@ def matrix(
         tasks = rows(
             cx,
             """SELECT t.task_id,t.name,t.tx_site_id,x.code tx_code,t.channel,
-             json_extract(t.radio,'$.phy') phy,t.active_plan_version_id plan_version_id
+             coalesce(json_extract(t.radio,'$.direction'),'DL') direction,json_extract(t.radio,'$.phy') phy,t.active_plan_version_id plan_version_id
              FROM visible_task t JOIN visible_tx_site x USING(tx_site_id)
              WHERE t.job_id=? AND t.active_plan_version_id IS NOT NULL
              ORDER BY x.code,t.channel,t.mode_id,t.task_id""",
@@ -174,7 +178,7 @@ def matrix(
             selected or not (tx_site_id or task_id),
             409,
             "PLAN_CHANGED",
-            "任务或发射点已更新，请返回完整看板",
+            "任务或 BS 点已更新，请返回完整看板",
         )
         base = BASE.format(where="AND t.job_id=?")
         all_counts = one(cx, base + " SELECT " + COUNTS + EXTRA + " FROM cells", key)
@@ -295,17 +299,28 @@ def remaining_time(cx, hint):
     if hint["action"] == "queue":
         remaining = rows(
             cx,
-            """SELECT plan_version_id,count(*) n
+            """SELECT plan_version_id,leg,count(*) n
             FROM queue_line WHERE queue_id=? AND state IN ('waiting','failed','rejected')
-            GROUP BY plan_version_id""",
+            GROUP BY plan_version_id,leg""",
             hint["queue_id"],
         )
     elif hint["action"] == "station":
         remaining = rows(
             cx,
             BASE.format(where="AND t.task_id=?")
-            + """ SELECT plan_version_id,count(*) n FROM cells
-            WHERE NOT busy AND state IN ('retry','unvisited') GROUP BY plan_version_id""",
+            + """, planned AS (
+                SELECT c.station_id,c.plan_version_id,'DL' leg FROM cells c JOIN task t USING(task_id)
+                WHERE NOT busy AND state IN ('retry','unvisited')
+                AND coalesce(json_extract(t.radio,'$.direction'),'DL') != 'UL'
+                UNION ALL
+                SELECT c.station_id,c.plan_version_id,'UL:'||u.role FROM cells c
+                JOIN task t USING(task_id) JOIN task_rx u USING(task_id)
+                WHERE NOT busy AND state IN ('retry','unvisited')
+                AND json_extract(t.radio,'$.direction') IN ('UL','BOTH')
+            ) SELECT plan_version_id,leg,count(*) n FROM planned l
+            WHERE NOT EXISTS (SELECT 1 FROM visible_run r JOIN visible_package p USING(run_id)
+                WHERE r.station_id=l.station_id AND r.leg=l.leg AND p.status='accepted')
+            GROUP BY plan_version_id,leg""",
             hint["task_id"],
         )
     else:
@@ -318,9 +333,9 @@ def remaining_time(cx, hint):
     samples = rows(
         cx,
         """WITH ranked AS (
-        SELECT r.plan_version_id,s.config_hash,r.target_count,r.settle_ms,
+        SELECT r.plan_version_id,r.leg,s.config_hash,r.target_count,r.settle_ms,
                p.ended_at-r.created_at AS duration_ms,
-               row_number() OVER (PARTITION BY r.plan_version_id ORDER BY p.ended_at DESC,r.run_id DESC) AS rn
+               row_number() OVER (PARTITION BY r.plan_version_id,r.leg ORDER BY p.ended_at DESC,r.run_id DESC) AS rn
         FROM visible_run r JOIN visible_package p USING(run_id)
         JOIN session s USING(session_id)
         WHERE r.plan_version_id IN (SELECT value FROM json_each(?)) AND r.state='completed'
@@ -335,10 +350,12 @@ def remaining_time(cx, hint):
             or (sample["duration_ms"] or 0) <= sample["settle_ms"]
         ):
             return None
-        by_plan.setdefault(sample["plan_version_id"], []).append(sample)
+        by_plan.setdefault((sample["plan_version_id"], sample["leg"]), []).append(
+            sample
+        )
     total = 0
     for group in remaining:
-        recent = by_plan.get(group["plan_version_id"], [])
+        recent = by_plan.get((group["plan_version_id"], group["leg"]), [])
         if (
             len(recent) != ESTIMATE_SAMPLES
             or len(
@@ -352,7 +369,7 @@ def remaining_time(cx, hint):
         "groups": sum(g["n"] for g in remaining),
         "duration_ms": total,
         "samples_per_plan": ESTIMATE_SAMPLES,
-        "plans": len(remaining),
+        "plans": len({g["plan_version_id"] for g in remaining}),
     }
 
 

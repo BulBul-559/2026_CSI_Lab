@@ -121,21 +121,27 @@ def detail(cx, key):
 def preview(request: Request, job: str, data: route_plan.Scope):
     with read(request) as (cx, _):
         result = route_plan.preview(cx, job, data)
-        issues = {}
-        for key, t in result["plans"].items():
+        issues = {key: [] for key in result["plans"]}
+        for key, leg in dict.fromkeys(
+            (line["task_id"], line["leg"])
+            for visit in result["visits"]
+            for line in visit["lines"]
+        ):
+            t = result["plans"][key]
             outcome = checks.assess(
                 cx,
                 request.app.state.store,
                 checks.Check(
                     kind="inspect",
                     task_id=key,
+                    leg=leg,
                     task_version=t["version"],
                     target_count=t["capture"]["target_count"],
                     wiring_id=data.wiring_id,
                 ),
             )
-            issues[key] = [
-                i["reason"]
+            issues[key] += [
+                (leg + " · " if leg != "DL" else "") + i["reason"]
                 for i in outcome["items"]
                 if i["state"] in ("warning", "unknown", "fail")
             ]
@@ -181,7 +187,7 @@ def create(cx, who, job, result):
             (vid, key, v["ordinal"], encode(v["setup"])),
         )
         cx.executemany(
-            """INSERT INTO queue_line VALUES(?,?,?,?,?,?,?,?,?,?,'waiting')""",
+            """INSERT INTO queue_line VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',?)""",
             [
                 (
                     uid(),
@@ -194,6 +200,7 @@ def create(cx, who, job, result):
                     l["station_no"],
                     l["original_version"],
                     l["baseline_package"],
+                    l["leg"],
                 )
                 for i, l in enumerate(v["lines"], 1)
             ],
@@ -278,6 +285,18 @@ def reorder(request: Request, key: str, data: Reorder):
                 "ORDER_CHANGED",
                 "只能在同一到访内重排",
             )
+            groups = {}
+            offsets = {line_id: j for j, line_id in enumerate(ids)}
+            for line in v["lines"]:
+                groups.setdefault(line["station_id"], []).append(line["line_id"])
+            for seq in groups.values():
+                start = offsets[seq[0]]
+                require(
+                    ids[start : start + len(seq)] == seq,
+                    409,
+                    "ORDER_CHANGED",
+                    "同一站次的上下行组必须按计划连续执行",
+                )
             for j, l in enumerate(v["lines"]):
                 if l["attempts"]:
                     require(

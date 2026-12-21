@@ -2,8 +2,16 @@
 import { ref, computed, watch, onMounted } from "vue";
 import { ListChecks, Route, ChevronRight, Plus } from "lucide-vue-next";
 import { api, busy, action, error, type Site } from "./api";
-import { titles, radio, label, type Preview, type Summary } from "./joint";
-import type { Task } from "./planning";
+import {
+  titles,
+  radio,
+  label,
+  legLabel,
+  sceneRole,
+  type Preview,
+  type Summary,
+} from "./joint";
+import { legs, directionName, type Task } from "./planning";
 import VisitConsole from "./VisitConsole.vue";
 const props = defineProps<{ tasks: Task[]; sites: Site[]; jobId: string }>();
 const root = "jobs/" + props.jobId + "/queues";
@@ -21,8 +29,8 @@ const selected = ref(tasks.map((t) => t.task_id)),
 const presets = ref<{ wiring_id: string; name: string }[]>([]),
   wiring = ref("");
 const orders = [
-  ["rx", "接收位置优先"],
-  ["tx", "发射位置优先"],
+  ["rx", "UE 位置优先"],
+  ["tx", "BS 位置优先"],
   ["task", "按 Task"],
   ["shortest", "估算最短移动"],
   ["custom", "自定义顺序"],
@@ -113,13 +121,18 @@ function back() {
           class="row"
           :class="{ picked: selected.includes(t.task_id) }"
           ><input type="checkbox" v-model="selected" :value="t.task_id" /><span
-            >{{ sites.find((p) => p.tx_site_id === t.tx_site_id)?.code }} ·
-            {{ radio(t) }}<br /><small
+            >BS {{ sites.find((p) => p.tx_site_id === t.tx_site_id)?.code }} ·
+            {{ radio(t) }} · {{ directionName(t.radio.direction) }}<br /><small
               >{{
                 t.name || "组合 " + (Number(t.combination.split(".")[2]) + 1)
               }}
-              · {{ t.capture.target_count }}
-              {{ t.radio.rx.length === 1 ? "包" : "对" }}</small
+              · 每站 {{ legs(t.radio, t.radio.direction).length }} 组 ×
+              {{ t.capture.target_count }}
+              {{
+                t.radio.rx.length === 1 || t.radio.direction === "UL"
+                  ? "包"
+                  : "对"
+              }}</small
             ></span
           ></label
         >
@@ -219,12 +232,20 @@ function back() {
               <summary>
                 第 {{ v.ordinal }} 次　{{ label(v) }}　<small
                   >{{ v.lines.length }} 组 ·
-                  {{ v.move.length ? "移动 " + v.move.join("、") : "原位"
+                  {{
+                    v.move.length
+                      ? "移动 " + v.move.map(sceneRole).join("、")
+                      : "原位"
                   }}{{ v.setup.unknown ? " · 需核对布置" : "" }}</small
                 >
               </summary>
-              <div v-for="l in v.lines" :key="l.station_id" class="detail">
-                {{ radio(preview.plans[l.task_id]) }} · 原站号
+              <div
+                v-for="l in v.lines"
+                :key="l.station_id + l.leg"
+                class="detail"
+              >
+                {{ legLabel(l.leg) }} · {{ radio(preview.plans[l.task_id]) }} ·
+                原站号
                 {{ l.station_no }}
                 <small class="issue">{{
                   preview.issues[l.task_id]?.join(" · ")
@@ -246,7 +267,7 @@ function back() {
           </template>
         </template>
         <p v-else>
-          选择同一 Job 的多个 Task，预览每次需要摆放的设备和录制的配置。
+          选择同一 Job 的一个或多个 Task，预览每次需要摆放的设备和录制的配置。
         </p>
       </section>
       <section class="paper stack" v-if="saved.length">

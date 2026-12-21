@@ -5,6 +5,7 @@ import { api } from "./api";
 const props = defineProps<{
   path?: string;
   tasks?: string[];
+  roles?: string[];
   enabled?: boolean;
 }>();
 const emit = defineEmits<{ compatible: [ok: boolean] }>();
@@ -25,7 +26,7 @@ const scope = computed(() => {
   const [type, id] = (props.path || "").split("/");
   if (type === "packages") return { package_id: id };
   if (type === "sessions") return { session_id: id };
-  return { task_ids: props.tasks };
+  return { task_ids: props.tasks, roles: props.roles };
 });
 const valid = computed(
   () => info.value?.entries.filter((x) => x.allowed).length || 0,
@@ -86,8 +87,7 @@ watch(() => JSON.stringify(scope.value), refresh, { immediate: true });
             : enabled
               ? "已选择补偿"
               : "未选择补偿"
-        }}</strong
-        ><button
+        }}</strong><button
           type="button"
           class="outline"
           :disabled="busy"

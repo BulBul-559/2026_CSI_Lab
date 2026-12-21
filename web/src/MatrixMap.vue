@@ -67,11 +67,11 @@ function assign(r: Link) {
       @focus="focused = $event"
     />
     <div class="routeKeys">
-      <b :style="{ color: txColor }">Tx · {{ tx.length }} 个发射点</b>
+      <b :style="{ color: txColor }">{{ tx.length }} 个 BS 基站点</b>
       <b v-for="r in routes" :key="r.role" :style="{ color: r.color }"
-        >{{ r.role }} · {{ r.points.length }} 个点</b
+        >UE {{ r.role }} · {{ r.points.length }} 个点</b
       >
-      <small v-if="!focused">点选接收点可调整布置</small>
+      <small v-if="!focused">点选 UE 终端点可调整布置</small>
     </div>
     <div v-if="focused" class="routeKeys">
       <b>{{ focused.code }}</b> <small>{{ focused.xyz_m.join(" / ") }} m</small>
@@ -85,8 +85,8 @@ function assign(r: Link) {
         >
           {{
             r.movement === "fixed"
-              ? "设为 " + r.role + " 固定点"
-              : "追加至 " + r.role + " 点列"
+              ? "设为 UE " + r.role + " 固定点"
+              : "追加至 UE " + r.role + " 点列"
           }}
         </button>
       </template>

@@ -63,6 +63,7 @@ def summary(snap):
                 "config": g["config"],
                 "shape": g["shape"],
                 "axes": g["axes"],
+                "scene_axes": mx.scene_axes(g["axes"]),
                 "count": len(g["cells"]),
             }
             for gid, g in snap["groups"].items()
@@ -265,17 +266,23 @@ class Cell(Body):
 @router.post("/datasets/{key}/preview")
 def preview(request: Request, key: str, data: Cell):
     with read(request) as (cx, _):
-        d, _, picks, _ = snapshot(cx, key)
+        d, snap, picks, _ = snapshot(cx, key)
     require(
         data.package_id in picks and data.version == d["version"],
         409,
         "SELECTION_CHANGED",
         "选择或草稿已变更",
     )
+    cell = next(
+        c
+        for g in snap["groups"].values()
+        for c in g["cells"]
+        if c["package_id"] == data.package_id
+    )
     return analysis.preview(
         request,
         data.package_id,
-        analysis.Preview(**d["spec"]["recipe"], roles=d["spec"]["roles"]),
+        analysis.Preview(**d["spec"]["recipe"], roles=cell["roles"]),
     )
 
 

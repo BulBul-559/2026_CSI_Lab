@@ -8,7 +8,7 @@ import numpy as np
 
 from . import analysis, calibration, processing
 from .http import find, require
-from .matrix import radio_key
+from .matrix import radio_key, scene_axes
 from .store import encode, rows
 
 CONTRACT = "csi_lab_measurement_hdf5"
@@ -26,10 +26,21 @@ def extract(store, group, cell, spec):
         bundle = analysis.source(store, cx, cell["package_id"])
         pkg, manifest, _, _ = bundle
         asset = find(cx, "asset", pkg["manifest_asset_id"])
+        cfg = json.loads(manifest["session"]["config"])
         require(
             asset["sha256"] == cell["manifest_sha256"]
             and pkg["station_id"] == cell["station_id"]
-            and radio_key(json.loads(manifest["session"]["config"])) == group["config"],
+            and radio_key(cfg) == radio_key(group["config"])
+            and cfg.get("leg", "DL") == cell.get("leg", "DL")
+            and all(
+                any(
+                    i["role"] == role and i["device_id"] == lane["device_id"]
+                    for i in pkg["items"]
+                    for lane in cfg["rx"]
+                    if lane["role"] == role
+                )
+                for role in cell.get("roles", spec["roles"])
+            ),
             409,
             "SOURCE_CHANGED",
             "原始数据或配置不一致",
@@ -54,7 +65,7 @@ def extract(store, group, cell, spec):
             "SELECT q.* FROM review_quality v JOIN quality q USING(quality_id) WHERE review_id=?",
             review["review_id"],
         )
-    request = analysis.Preview(roles=spec["roles"], **spec["recipe"])
+    request = analysis.Preview(roles=cell.get("roles", spec["roles"]), **spec["recipe"])
     values = analysis.compute(bundle, request)
     return bundle, values, review, reports
 
@@ -70,28 +81,48 @@ def initialize(parent, g, spec):
         20000000 if g["config"]["ltf"] == "force_lltf" else g["config"]["bandwidth_hz"]
     )
     freq["primary_hz"] = g["config"]["primary_hz"]
+    direction = g["config"].get("direction", "DL")
+    up = direction == "UL"
     parent["radio"] = encode(g["config"])
+    parent["direction"] = direction
     top = parent.create_group("topology")
-    top["tx_site_ids"] = g["tx_ids"]
+    top["bs_site_ids"] = g["tx_ids"]
+    top["tx_site_ids"] = (
+        top["bs_site_ids"] if not up else [loc for loc, _ in g["rounds"]]
+    )
     top["roles"] = spec["roles"]
     txs = [g["tx"][i] for i in g["tx_ids"]]
     targets = [g["targets"][i] for i, _ in g["rounds"]]
     if targets:
         top["location_ids"] = [r["location_id"] for r in targets]
+        top["ue_location_ids"] = top["location_ids"]
     top["round_no"] = [n for _, n in g["rounds"]]
     top.create_dataset(
         "round_ids", data=[str(n) for _, n in g["rounds"]], dtype=h5py.string_dtype()
     )
-    for name, sites in [("tx", txs), ("rx", targets)]:
+    for name, sites in [("bs", txs), ("ue", targets)]:
         top[name + "_positions_m"] = np.asarray(
             [[p[k] for k in "xyz"] for p in sites], dtype=float
         ).reshape(-1, 3)
         if sites:
             top[name + "_labels"] = [r["code"] for r in sites]
+    # Keep the matrix indexed by UE then BS in either direction. Expose
+    # actual signal endpoints separately, without copying coordinate data.
+    for physical, logical in [
+        ("tx", "ue" if up else "bs"),
+        ("rx", "bs" if up else "ue"),
+    ]:
+        for suffix in ("_positions_m", "_labels"):
+            if logical + suffix in top:
+                top[physical + suffix] = top[logical + suffix]
     data = parent.create_group("dataset")
     data.attrs.update(
         layout=spec["layout"],
         index_order=encode(g["axes"]),
+        scene_index_order=encode(scene_axes(g["axes"])),
+        direction=direction,
+        tx_role="UE" if up else "BS",
+        rx_role="BS" if up else "UE",
         coherent=False,
         tx_time_multiplexed=True,
     )
@@ -104,10 +135,11 @@ def initialize(parent, g, spec):
         "tone_mask", shape, dtype="?", fillvalue=False, compression="lzf"
     )
     capture = parent.create_group("capture")
+    lanes = 1 if up else len(spec["roles"])
     shape = (
-        (len(g["cells"]) * len(spec["roles"]),)
+        (len(g["cells"]) * lanes,)
         if spec["layout"] == "independent"
-        else (shape[0], shape[1], len(spec["roles"]))
+        else (shape[0], shape[1], lanes)
     )
     capture.create_dataset("sources", shape, dtype=h5py.string_dtype("utf-8"))
     capture.create_dataset(
@@ -118,7 +150,7 @@ def initialize(parent, g, spec):
         compression="lzf",
         dtype=[
             ("row", "<u4"),
-            ("tx", "<u4"),
+            ("bs" if up else "tx", "<u4"),
             ("role", "<u4"),
             ("snapshot", "<u4"),
             ("source_index", "<u4"),
@@ -158,7 +190,9 @@ def write_package(root, group, spec, cell, number, store, data, capture):
         process["template_k"] = k
         process["correction"] = factor
         process.attrs.update(source="he20_com13.csv", unit="complex rotation")
-    for di, role in enumerate(spec["roles"]):
+    roles = cell.get("roles", spec["roles"])
+    actual = json.loads(manifest["session"]["config"])
+    for di, role in enumerate(roles):
         item = next(i for i in pkg["items"] if i["role"] == role)
         # Management notes are mutable. Only publish the validated snapshot,
         # even if a phone edits an Item while the export is in the queue.
@@ -168,7 +202,12 @@ def write_package(root, group, spec, cell, number, store, data, capture):
         for revision in review.get("annotations", []):
             if revision["xyz_m"] is None:
                 continue
-            for site in [arrival["tx"], *arrival.get("rx", [])]:
+            sites = [arrival["tx"], *arrival.get("rx", [])]
+            if "physical_tx" in arrival:
+                sites.extend([arrival["physical_tx"], *arrival["physical_rx"]])
+            if "receiver" in item["placement"]:
+                sites.append(item["placement"]["receiver"])
+            for site in sites:
                 if site.get("role", "tx") == revision["role"]:
                     site.update(xyz_m=revision["xyz_m"], source="annotation")
             if revision["role"] == role:
@@ -210,7 +249,7 @@ def write_package(root, group, spec, cell, number, store, data, capture):
         val = output[role]
         single = spec["recipe"]["strategy"] != "sequence"
         if spec["layout"] == "independent":
-            row = number * len(spec["roles"]) + di
+            row = number * len(roles) + di
             location = (row,)
             dest = (row,)
         else:
@@ -218,7 +257,7 @@ def write_package(root, group, spec, cell, number, store, data, capture):
             dest = location[:2]
         if not single:
             dest += (slice(0, len(val)),)
-        if spec["layout"] != "independent" and len(spec["roles"]) > 1:
+        if spec["layout"] != "independent" and len(roles) > 1:
             dest += (di,)
         data["cfr"][dest] = val[0] if single else val
         data["valid_mask"][dest] = True
@@ -232,7 +271,7 @@ def write_package(root, group, spec, cell, number, store, data, capture):
                 (
                     location[0],
                     cell["column"],
-                    di,
+                    spec["roles"].index(role),
                     0 if single else no,
                     e["source_index"][role],
                     e["seq"],
@@ -248,6 +287,12 @@ def write_package(root, group, spec, cell, number, store, data, capture):
         capture["sources"][location] = encode(
             {
                 **cell,
+                "direction": group["config"].get("direction", "DL"),
+                "tx_device_id": actual.get("tx_device_id"),
+                "acquisition_mode": "paired"
+                if len(actual.get("rx", [])) > 1
+                else "single",
+                "rx_device_id": item.get("device_id"),
                 "role": role,
                 "item": item,
                 "arrival": arrival,
@@ -308,13 +353,16 @@ def export(store, path, snapshot, meta, progress):
             if tuple(g["shape"]) != d["cfr"].shape:
                 raise ValueError("输出维度不一致")
             expected = sum(
-                (spec["recipe"]["last"] or c["target_count"])
-                - spec["recipe"]["first"]
-                + 1
-                if spec["recipe"]["strategy"] == "sequence"
-                else 1
+                (
+                    (spec["recipe"]["last"] or c["target_count"])
+                    - spec["recipe"]["first"]
+                    + 1
+                    if spec["recipe"]["strategy"] == "sequence"
+                    else 1
+                )
+                * len(c.get("roles", spec["roles"]))
                 for c in g["cells"]
-            ) * len(spec["roles"])
+            )
             mask = d["valid_mask"]
             if (
                 mask.size
@@ -344,11 +392,15 @@ def verify_boundaries(store, path, snapshot):
             c = g["cells"][i]
             _, v, _, _ = extract(store, g, c, spec)
             output = v[6]
-            for ri, role in enumerate(spec["roles"]):
-                idx = {"sample": c["row"], "tx": c["column"]}
+            roles = c.get("roles", spec["roles"])
+            for ri, role in enumerate(roles):
+                idx = {
+                    "sample": c["row"],
+                    "bs" if "bs" in g["axes"] else "tx": c["column"],
+                }
                 if spec["layout"] == "independent":
-                    idx = {"link": i * len(spec["roles"]) + ri}
-                elif len(spec["roles"]) > 1:
+                    idx = {"link": i * len(roles) + ri}
+                elif len(roles) > 1:
                     idx["role"] = ri
                 last = len(output[role]) - 1
                 if "snapshot" in g["axes"]:

@@ -18,6 +18,8 @@ import {
 import { api, action, error, busy, requestId, type XYZ } from "./api";
 import {
   radio,
+  sceneRole,
+  legLabel,
   label,
   titles,
   type Queue,
@@ -37,7 +39,9 @@ import WindowContinuity, { type Continuity } from "./WindowContinuity.vue";
 import CaptureProgress from "./CaptureProgress.vue";
 import FieldSettings from "./FieldSettings.vue";
 import MoveGuide from "./MoveGuide.vue";
-import { fieldMode } from "./useFieldPrompts";
+import FieldReady from "./FieldReady.vue";
+import VisitMap from "./VisitMap.vue";
+import { mapGuide, fieldMode } from "./useFieldPrompts";
 import { origin, type Origin } from "./movement";
 import { useQueueOptions } from "./stationQueue";
 import Waves from "./Waves.vue";
@@ -45,6 +49,8 @@ const props = defineProps<{ queueId: string; direct?: boolean }>(),
   emit = defineEmits<{ exit: [] }>();
 const root = "queues/" + props.queueId,
   token = requestId();
+const map = mapGuide(),
+  preview = ref(false);
 const simple = fieldMode(),
   settings = ref<InstanceType<typeof FieldSettings>>();
 const { advance, onlyNew } = useQueueOptions(() => props.queueId);
@@ -90,6 +96,19 @@ const q = shallowRef<Queue>(),
 const positions = ref<Record<string, XYZ>>({}),
   override = ref<Record<string, boolean>>({}),
   reason = ref("");
+const actual = computed(() =>
+  Object.fromEntries(
+    Object.keys(override.value)
+      .filter((k) => override.value[k])
+      .map((k) => [k, positions.value[k].join(" ")]),
+  ),
+);
+watch([visitId, map], () => {
+  preview.value = false;
+});
+watch(preview, () => {
+  confirm.value = false;
+});
 const records = shallowRef<Record<string, RecordView>>({}),
   readingReview = ref(false),
   reviewError = ref(""),
@@ -149,11 +168,25 @@ const pending = computed(
 const changes = computed(
   () => scan.value?.lines.flatMap((l) => l.differences) || [],
 );
-const pathSummary = computed(() =>
-  Object.entries(scan.value?.lines[0]?.paths || {})
-    .map(([r, b]) => r + " · " + b.port)
-    .join("　"),
-);
+function airRole(leg: string | undefined, key: string) {
+  if (!leg?.startsWith("UL:")) return sceneRole(key);
+  return key === "tx" ? "UE " + leg.slice(3) : "BS";
+}
+function unit(l: Line) {
+  return !l.leg?.startsWith("UL:") &&
+    (visit.value?.setup.points.length || 0) > 2
+    ? "对"
+    : "包";
+}
+const pathSummary = computed(() => {
+  const names = new Set<string>();
+  for (const item of scan.value?.lines || []) {
+    const leg = visit.value?.lines.find((l) => l.line_id === item.line_id)?.leg;
+    for (const [r, b] of Object.entries(item.paths || {}))
+      names.add(airRole(leg, r) + " · " + b.port);
+  }
+  return Array.from(names).join("　");
+});
 let timer = 0,
   alive = true,
   sequence = 0,
@@ -316,7 +349,7 @@ onUnmounted(() => {
   sequence++;
   clearTimeout(timer);
 });
-function inspect() {
+function inspect(ready = false) {
   action(async () => {
     clearInspection();
     const current = inspection;
@@ -328,8 +361,14 @@ function inspect() {
       throw Error("待采站已变化，请重新核验。");
     }
     scan.value = result;
+    if (ready && result.can_start && !changes.value.length && !preview.value)
+      confirm.value = true;
     if (!result.can_start) settings.value?.signal("fault", result.fingerprint);
   });
+}
+function setReady(value: boolean) {
+  if (value && !scan.value?.can_start) inspect(true);
+  else confirm.value = value;
 }
 function arrival(p: Point) {
   return {
@@ -347,6 +386,7 @@ function begin() {
       !v ||
       !ck?.can_start ||
       !confirm.value ||
+      preview.value ||
       v.visit_id !== ck.visit_id ||
       document.hidden ||
       lost.value ||
@@ -495,20 +535,52 @@ function eligible(l: Line) {
     rec.reports.every((r) => !!metric(r))
   );
 }
+// When a station spans DL and several UL transmissions, move its lines as a unit.
+const blocks = computed(() => {
+  const groups = new Map<string, Line[]>();
+  for (const line of visit.value?.lines || []) {
+    const block = groups.get(line.station_id) ?? [];
+    block.push(line);
+    groups.set(line.station_id, block);
+  }
+  return Array.from(groups.values());
+});
+function blockIndex(line: Line) {
+  return blocks.value.findIndex((b) => b[0].station_id === line.station_id);
+}
+function canMove(index: number) {
+  return (
+    !simple.value &&
+    editable.value &&
+    blocks.value[index]?.every((l) => !l.attempts)
+  );
+}
 const dragging = ref<{ id: string; index: number }>();
 function move(id: string, from: number, to: number) {
   if (!editable.value || from === to || from < 0 || to < 0) return;
   action(async () => {
     const list = q.value!.visits.map((v) => v.lines.map((l) => l.line_id));
-    const target = id
-      ? list[q.value!.visits.findIndex((v) => v.visit_id === id)]
-      : list;
-    if (!target || to >= target.length) return;
     function shift<T>(a: T[]) {
       a.splice(to, 0, ...a.splice(from, 1));
     }
-    if (id) shift(target as string[]);
-    else shift(list);
+    if (id) {
+      if (id !== visitId.value || !canMove(from) || !canMove(to)) return;
+      const groups = [...blocks.value];
+      const before = groups.map((b) => b[0].station_id);
+      shift(groups);
+      if (
+        groups.some(
+          (b, i) => b.some((l) => l.attempts) && b[0].station_id !== before[i],
+        )
+      )
+        return;
+      list[q.value!.visits.findIndex((v) => v.visit_id === id)] = groups
+        .flat()
+        .map((l) => l.line_id);
+    } else {
+      if (to >= list.length || from >= list.length) return;
+      shift(list);
+    }
     await api(root + "/reorder", { visits: list }, "POST", q.value!.version);
     lostConnection();
     await refresh();
@@ -588,6 +660,7 @@ function groupStatus(l: Line) {
     <FieldSettings
       ref="settings"
       v-model:simple="simple"
+      v-model:map="map"
       v-model:advance="advance"
       v-model:only-new="onlyNew"
       :run="run"
@@ -655,15 +728,14 @@ function groupStatus(l: Line) {
           >第 {{ activeIndex + 1 }} / {{ visit.lines.length }} 组　{{
             radio(q.plans[active.task_id])
           }}
-          · {{ groupStatus(active) }}</strong
+          · {{ legLabel(active.leg) }} · {{ groupStatus(active) }}</strong
         >
         <span
           >目标 {{ q.plans[active.task_id].capture.target_count }}
-          {{ visit.setup.points.length > 2 ? "对" : "包" }} ·
-          请保持设备供电和位置不变</span
+          {{ unit(active) }} · 请保持设备供电和位置不变</span
         >
         <span v-for="(device, role) in paths" :key="role"
-          >{{ role }} · {{ device.port }} ·
+          >{{ airRole(active.leg, role) }} · {{ device.port }} ·
           {{
             device.path === "cache"
               ? "无线缓存"
@@ -693,8 +765,20 @@ function groupStatus(l: Line) {
         :read-only="!mine || !!lost"
         @cancel="cancel"
       />
+      <VisitMap
+        v-if="map"
+        v-show="!q.held && !pending.length"
+        :queue="q"
+        :visit="visit"
+        :previous="previous"
+        :actual="actual"
+        :compact="simple"
+        :only-new="onlyNew"
+        :locked="!editable"
+        @preview="preview = $event"
+      />
       <MoveGuide
-        v-if="!q.held && !pending.length && !finished"
+        v-if="!q.held && !pending.length && !finished && !preview"
         :points="visit.setup.points"
         :previous="previous"
       />
@@ -706,7 +790,7 @@ function groupStatus(l: Line) {
         <summary>设备与实测位置</summary>
         <div class="points">
           <div v-for="p in visit.setup.points" :key="p.role" class="point">
-            <strong>{{ p.role }} · {{ p.code }}</strong
+            <strong>{{ sceneRole(p.role) }} · {{ p.code }}</strong
             ><small>{{ p.label }} · {{ p.reference }}</small>
             <span>{{ p.xyz_m.join(" / ") }} m</span>
             <small>{{ p.orientation || "朝向待现场核对" }}</small>
@@ -719,7 +803,7 @@ function groupStatus(l: Line) {
                   @change="confirm = false"
                 />填写实测位置</label
               >
-              <div class="xyz" v-if="override[p.role]">
+              <div class="measuredXYZ" v-if="override[p.role]">
                 <input
                   v-for="(k, i) in ['X', 'Y', 'Z']"
                   :aria-label="p.role + ' ' + k"
@@ -737,16 +821,12 @@ function groupStatus(l: Line) {
       </details>
       <div
         v-if="!q.held && q.next_visit_id === visitId && !q.pending"
-        class="stack"
+        class="stack verification"
       >
-        <div class="flow">
-          <button
-            :class="simple && !scan?.can_start ? 'primary' : 'outline'"
-            :disabled="busy || !!lost"
-            @click="inspect"
-          >
+        <div class="flow manualCheck">
+          <button class="outline" :disabled="busy || !!lost" @click="inspect()">
             <RefreshCw />核验本站设备</button
-          ><small>{{ pathSummary || "开始前检查设备、接法与存储" }}</small>
+          ><small>{{ pathSummary || "确认就绪时自动核验设备与接法" }}</small>
         </div>
         <template v-if="scan">
           <div v-if="!scan.can_start" class="fault" role="alert">
@@ -771,33 +851,50 @@ function groupStatus(l: Line) {
                 {{ d.role }} · {{ d.field }}　{{ d.expected }} → {{ d.actual }}
               </p>
               <label class="row"
-                ><input type="checkbox" v-model="accept" />按当前接法继续</label
-              >
-            </div>
-            <input placeholder="本站摆位备注（可选）" v-model.trim="reason" />
-            <div class="flow startAction">
-              <label class="row"
                 ><input
                   type="checkbox"
-                  v-model="confirm"
-                />已核对全部收发位置、朝向与天线布置，人员已离场</label
-              ><span class="grow" />
-              <button
-                class="primary"
-                :disabled="
-                  busy || !confirm || (!!changes.length && !accept) || !!lost
-                "
-                @click="begin"
+                  v-model="accept"
+                  @change="confirm = false"
+                />按当前接法继续</label
               >
-                <Play />确认并开始本站
-              </button>
             </div>
+            <input
+              class="visitMemo"
+              placeholder="本站摆位备注（可选）"
+              v-model.trim="reason"
+            />
           </template>
         </template>
+        <div class="startAction">
+          <FieldReady
+            :model-value="confirm"
+            @update:model-value="setReady"
+            :disabled="
+              busy ||
+              !!lost ||
+              preview ||
+              (!!changes.length && !!scan?.can_start && !accept)
+            "
+          />
+          <button
+            class="primary"
+            :disabled="
+              busy ||
+              preview ||
+              !scan?.can_start ||
+              !confirm ||
+              (!!changes.length && !accept) ||
+              !!lost
+            "
+            @click="begin"
+          >
+            <Play />确认并开始本站
+          </button>
+        </div>
       </div>
       <CalibrationCard
         v-if="!simple"
-        :tasks="visit.lines.map((l) => l.task_id)"
+        :tasks="[...new Set(visit.lines.map((l) => l.task_id))]"
       />
       <div class="configuration">
         <article
@@ -805,47 +902,54 @@ function groupStatus(l: Line) {
           :key="l.line_id"
           class="slot"
           :class="l.state"
-          :draggable="!simple && editable && !l.attempts"
-          @dragstart="dragging = { id: visitId, index }"
+          :draggable="!!canMove(blockIndex(l))"
+          @dragstart="dragging = { id: visitId, index: blockIndex(l) }"
           @dragover.prevent
-          @drop.prevent="drop(visitId, index)"
+          @drop.prevent="drop(visitId, blockIndex(l))"
         >
           <div class="flow">
-            <div v-if="!simple && editable && !l.attempts" class="row controls">
-              <GripVertical /><button
+            <div
+              v-if="
+                canMove(blockIndex(l)) &&
+                blocks[blockIndex(l)][0] === l &&
+                blocks.length > 1
+              "
+              class="row controls"
+            >
+              <GripVertical />
+              <button
                 class="icon"
                 aria-label="配置上移"
-                :disabled="!index || !!visit.lines[index - 1].attempts"
-                @click="move(visitId, index, index - 1)"
+                title="整站配置上移"
+                :disabled="!canMove(blockIndex(l) - 1)"
+                @click="move(visitId, blockIndex(l), blockIndex(l) - 1)"
               >
                 <ArrowUp />
               </button>
               <button
                 class="icon"
                 aria-label="配置下移"
-                :disabled="
-                  index === visit.lines.length - 1 ||
-                  !!visit.lines[index + 1]?.attempts
-                "
-                @click="move(visitId, index, index + 1)"
+                title="整站配置下移"
+                :disabled="!canMove(blockIndex(l) + 1)"
+                @click="move(visitId, blockIndex(l), blockIndex(l) + 1)"
               >
                 <ArrowDown />
               </button>
             </div>
-            <strong>{{ index + 1 }}　{{ radio(q.plans[l.task_id]) }}</strong>
+            <strong
+              >{{ index + 1 }}　{{ radio(q.plans[l.task_id]) }} ·
+              {{ legLabel(l.leg) }}</strong
+            >
             <small
               >原站 {{ l.station_no }} ·
               {{ q.plans[l.task_id].radio.period_us / 1000 }} ms · 目标
-              {{ q.plans[l.task_id].capture.target_count }} · 静置
+              {{ q.plans[l.task_id].capture.target_count }} {{ unit(l) }} · 静置
               {{ q.plans[l.task_id].capture.settle_ms / 1000 }} s</small
             >
             <span class="grow" /><strong class="state">{{
               groupStatus(l)
             }}</strong>
-            <span v-if="l.matched != null"
-              >{{ l.matched }}
-              {{ visit.setup.points.length > 2 ? "对" : "包" }}</span
-            >
+            <span v-if="l.matched != null">{{ l.matched }} {{ unit(l) }}</span>
             <button
               v-if="l.package_id && l.state !== 'recording'"
               class="link"
@@ -886,9 +990,9 @@ function groupStatus(l: Line) {
       </div>
       <div
         v-if="q.review === 'visit' && pending.length && canReview"
-        class="flow"
+        class="flow batchReview"
       >
-        <small>逐组核对两路数据后勾选。拒收请进入对应 Package 填写原因。</small
+        <small>逐组核对数据后勾选。拒收请进入对应 Package 填写原因。</small
         ><span class="grow" />
         <button
           class="primary"
@@ -1018,6 +1122,27 @@ function groupStatus(l: Line) {
 .simple .slot {
   padding-block: 9px;
 }
+.startAction {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr));
+}
+.measuredXYZ {
+  display: grid;
+  gap: 5px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.simple .verification .manualCheck,
+.simple .visitMemo {
+  order: 1;
+}
+.simple .placements {
+  order: 1;
+}
+.simple .configuration,
+.simple .batchReview {
+  order: 2;
+}
 .simple .startAction {
   background: var(--panel);
   padding-block: 8px;
@@ -1129,13 +1254,25 @@ summary {
     min-height: 44px;
     min-width: 44px;
   }
+  .simple .startAction {
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding-block: 0;
+    border: none;
+  }
+  .simple .startAction .primary {
+    padding-inline: 4px;
+    gap: 4px;
+    font-size: 13px;
+  }
   .simple .primary {
     width: 100%;
   }
   .console .paper {
-    padding: 12px;
+    padding: 10px;
   }
   .console .stack {
+    gap: 8px;
     min-width: 0;
     grid-template-columns: minmax(0, 1fr);
   }

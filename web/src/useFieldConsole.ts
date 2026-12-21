@@ -16,7 +16,7 @@ import { sealedCounts, type ItemCounts } from "./captureCounts";
 
 type Visit = Stop & {
   tx: Site & { orientation?: unknown };
-  task: Task;
+  task: Task & { job_id: string };
   plan_version_id: string;
   job_name: string;
 };
@@ -25,6 +25,7 @@ type Item = ItemCounts & {
   missing_reason?: string;
 };
 export type Group = {
+  leg?: string;
   run_id: string;
   package_id: string;
   station_id: string;

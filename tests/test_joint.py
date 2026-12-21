@@ -17,7 +17,7 @@ def post(c, path, data, version=1):
     return c.post(path, headers=headers(uid(), version), json=data)
 
 
-def six(c, points=17, n=6, settle_ms=0):
+def six(c, points=17, n=6, settle_ms=0, direction="DL"):
     root = "scenes/" + checked(scene(c))["scene_version_id"] + "/"
     tx = checked(
         post(
@@ -43,12 +43,15 @@ def six(c, points=17, n=6, settle_ms=0):
         )
     )["items"]
     a, b, s = [d["device_id"] for d in checked(c.get("devices"))["items"]]
+    if direction == "UL":
+        b, s = s, b
     job = checked(
         post(
             c,
             root + "jobs",
             {
                 "name": "六种配置",
+                "direction": direction,
                 "tx_site_ids": [tx["tx_site_id"]],
                 "radio_options": [
                     {"channel": ch, "mode_id": mode, "period_us": 10000}
@@ -57,7 +60,7 @@ def six(c, points=17, n=6, settle_ms=0):
                 ][:n],
                 "device_sets": [
                     {
-                        "tx_device_id": s,
+                        "tx_device_id": a if direction == "BOTH" else s,
                         "rx": [
                             {
                                 "role": "A",
@@ -66,7 +69,7 @@ def six(c, points=17, n=6, settle_ms=0):
                                 "purpose": "reference",
                             },
                             {"role": "B", "device_id": b},
-                        ],
+                        ][1 if direction == "BOTH" else 0 :],
                     }
                 ],
             },
@@ -86,6 +89,9 @@ def six(c, points=17, n=6, settle_ms=0):
         ],
         "capture": {"target_count": 100, "settle_ms": settle_ms},
     }
+    if direction == "BOTH":
+        for station in data["stations"]:
+            station["rx"] = station["rx"][1:]
     data["preview_hash"] = checked(c.post(path + "task-preview", json=data))[
         "preview_hash"
     ]

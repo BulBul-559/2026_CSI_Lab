@@ -32,12 +32,13 @@ const opts = ref({
 const names: Record<string, string> = {
   snapshot: "快照",
   tx: "发射点",
+  bs: "基站 BS",
   rx: "接收点",
   rx_ant: "接收天线",
   tx_ant: "发射天线",
   link: "链路",
-  sample: "目标点",
-  role: "接收角色",
+  sample: "终端 UE",
+  role: "UE 角色",
   processed: "发布结果",
   raw: "原始包",
   estimated: "估计值",
@@ -61,6 +62,22 @@ const target = computed(() =>
       : "rx",
 );
 const sim = computed(() => meta.value?.source_kind === "simulation");
+const uplink = computed(() => group.value?.direction === "UL");
+function axisName(a: string) {
+  return !sim.value && a === "tx" ? names.bs : names[a];
+}
+function direction(g: any) {
+  return g?.direction === "UL" ? "上行 · UE → BS" : "下行 · BS → UE";
+}
+function coordinateName(a: string) {
+  if (sim.value) return a;
+  if (a === "target") return "计划 UE";
+  return (
+    (a === "tx" ? group.value.tx_role : group.value.rx_role) +
+    " · " +
+    a.toUpperCase()
+  );
+}
 const first = ref(1),
   last = ref(1),
   frame = ref(0),
@@ -118,6 +135,7 @@ async function open(payload: unknown) {
   problem.value = "";
   try {
     meta.value = await api("views", payload);
+    gid.value = Object.keys(meta.value.groups)[0];
     if (props.release) {
       const current = await api("releases/" + props.release);
       changed.value = new Set([
@@ -125,7 +143,6 @@ async function open(payload: unknown) {
         ...current.changed_annotations,
       ]).size;
     }
-    gid.value = Object.keys(meta.value.groups)[0];
     await reset();
   } catch (e) {
     problem.value = (e as Error).message;
@@ -162,10 +179,10 @@ function desc(a: string) {
   const m = group.value,
     i = indices.value[a] - 1;
   return a === "sample"
-    ? m.rx[i]?.code + " · 第 " + m.rounds[i] + " 轮"
+    ? m[uplink.value ? "tx" : "rx"][i]?.code + " · 第 " + m.rounds[i] + " 轮"
     : a === "role"
       ? m.roles[i]
-      : m[a]?.[i]?.code || "";
+      : m[a === "bs" ? "rx" : a]?.[i]?.code || "";
 }
 function shift(a: string, i: number) {
   if (i < 1 || i > size(a) || waiting.value) return;
@@ -238,12 +255,18 @@ const points = computed(() => {
     ...p,
     x: 20 + (p.xyz_m[1] - left) * scale,
     y: 20 + (top - p.xyz_m[0]) * scale,
-    axis: p.a === "rx" ? target.value : "tx",
+    axis: uplink.value
+      ? p.a === "tx"
+        ? target.value
+        : "bs"
+      : p.a === "rx"
+        ? target.value
+        : "tx",
   }));
 });
 function active(p: any) {
   if (target.value === "link")
-    return p.i === (p.a === "rx" ? info.value?.row : info.value?.column);
+    return p.i === (p.axis === "link" ? info.value?.row : info.value?.column);
   return indices.value[p.axis] === p.i + 1;
 }
 </script>
@@ -279,7 +302,10 @@ function active(p: any) {
       </template>
       <span class="grow" /><span v-if="waiting">读取中…</span>
       <template v-if="meta"
-        ><b>{{ sim ? "仿真" : "实采 · 分时 Tx" }}　{{ meta.schema_version }}</b
+        ><b
+          >{{ sim ? "仿真" : "实采 · " + direction(group) }}　{{
+            meta.schema_version
+          }}</b
         ><small
           >{{ (meta.size_bytes / 1048576).toFixed(2) }} MB</small
         ></template
@@ -301,7 +327,11 @@ function active(p: any) {
               <option v-for="(g, key) in meta.groups" :value="key">
                 {{
                   g.radio.phy
-                    ? g.radio.phy + " · CH " + g.radio.channel
+                    ? direction(g) +
+                      " · " +
+                      g.radio.phy +
+                      " · CH " +
+                      g.radio.channel
                     : "仿真"
                 }}
                 · {{ g.shape.join(" × ") }}
@@ -322,13 +352,13 @@ function active(p: any) {
               </circle>
             </g>
           </svg>
-          <small>橙色 Tx · 蓝色目标 Rx · 纵向 +X，横向 +Y</small>
+          <small>橙色 Tx · 蓝色 Rx · 纵向 +X，横向 +Y</small>
           <div class="fields">
             <label v-for="a in axes" :key="a"
-              >{{ names[a] }} / {{ size(a)
+              >{{ axisName(a) }} / {{ size(a)
               }}<input
                 type="number"
-                :aria-label="names[a]"
+                :aria-label="axisName(a)"
                 min="1"
                 :max="size(a)"
                 v-model.number="indices[a]"
@@ -353,7 +383,7 @@ function active(p: any) {
           </div>
           <div class="coord" v-if="data">
             <p v-for="(c, a) in data.coordinates">
-              {{ a === "target" ? "目标" : a }} · {{ c.code }}　{{
+              {{ coordinateName(String(a)) }} · {{ c.code }}　{{
                 c.xyz_m?.map((v: number) => v.toFixed(3)).join(" , ")
               }}
             </p>

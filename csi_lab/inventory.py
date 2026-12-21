@@ -343,6 +343,13 @@ def compatible(planned, actual):
     if planned == actual:
         return True
     cfg = deepcopy(planned)
+    if (
+        "leg" not in cfg
+        and cfg.get("direction", "DL") == "DL"
+        and actual.get("leg") == "DL"
+    ):
+        # Deployment plans (including schema 16) omit the runtime leg.
+        cfg.update(direction="DL", leg="DL")
     cfg["tx_path"] = actual.get("tx_path")
     cfg["planned_limit"] = actual.get("planned_limit")
     for a, b in zip(cfg["rx"], actual.get("rx", [])):

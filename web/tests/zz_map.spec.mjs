@@ -113,7 +113,7 @@ test("3D map follows the current job, visit order and selected station", async (
   });
   try {
     await pick("发布此计划");
-    await expect(map.locator(".mapNav")).toContainText("B Rx999");
+    await expect(map.locator(".viewport")).toContainText("UE B · Rx999");
     await expect(stationTwo).toBeDisabled();
     await expect(map.getByTitle("查看后一站")).toBeDisabled();
   } finally {
@@ -124,9 +124,9 @@ test("3D map follows the current job, visit order and selected station", async (
   ).toBeEnabled();
   await expect(map.locator(".viewport[aria-busy=false] canvas")).toBeVisible();
   await expect(map.locator(".hint")).toHaveCount(0);
-  await expect(map.locator(".mapNav")).toContainText("B Rx999");
+  await expect(map.locator(".viewport")).toContainText("UE B · Rx999");
   await stationTwo.click();
-  await expect(map.locator(".mapNav")).toContainText("B Rx1000");
+  await expect(map.locator(".viewport")).toContainText("UE B · Rx1000");
   await map.getByRole("button", { name: "俯视" }).click();
   const target = await map
     .locator(".mapLabel")

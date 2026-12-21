@@ -188,3 +188,73 @@ def capabilities(request: Request):
             "cache_limit": CACHE_TARGET,
             "requires_device_check": True,
         }
+
+
+def legs(plan):
+    """Ordered independent transmissions at one BS/UE placement."""
+    direction = plan.get("direction", "DL")
+    return (["DL"] if direction != "UL" else []) + (
+        ["UL:" + r["role"] for r in plan["rx"]] if direction != "DL" else []
+    )
+
+
+def runtime_radio(plan, leg):
+    """Translate spatial BS/UE slots into one real Tx and physical receiver(s)."""
+    require(leg in legs(plan), 422, "BAD_LEG", "当前计划中没有这个收发组")
+    if leg == "DL":
+        return {**plan, "direction": "DL", "leg": "DL"}
+    ue = next(r for r in plan["rx"] if r["role"] == leg[3:])
+    return {
+        **plan,
+        "direction": "UL",
+        "leg": leg,
+        "tx_device_id": ue["device_id"],
+        "tx_path": "auto",
+        "rx": [
+            {
+                **ue,
+                "device_id": plan["tx_device_id"],
+                "movement": "fixed",
+                "path": "auto",
+            }
+        ],
+    }
+
+
+def deployment(cx, devices, option, capture, direction):
+    # The original names are persisted spatial keys, not runtime signal roles.
+    ids = [devices.tx_device_id, *(r.device_id for r in devices.rx)]
+    roles = [r.role for r in devices.rx]
+    require(
+        len(set(ids)) == len(ids)
+        and len(set(roles)) == len(roles)
+        and "tx" not in roles,
+        422,
+        "DEVICE_CONFLICT",
+        "BS 与各 UE 必须使用不同板卡和唯一角色",
+    )
+    if direction != "DL":
+        require(
+            find(cx, "device", devices.tx_device_id)["firmware_id"] != 2,
+            422,
+            "DEVICE_CONFLICT",
+            "上行 BS 需要接收 CSI，请选 C5。S31 仅能发射",
+        )
+    if direction == "BOTH":
+        require(
+            all(
+                find(cx, "device", r.device_id)["firmware_id"] != 2 for r in devices.rx
+            ),
+            422,
+            "DEVICE_CONFLICT",
+            "双向测量需要 BS 和 UE 都能收发，请使用 C5",
+        )
+    plan = {**physical(option), **devices.model_dump(), "direction": direction}
+    limits = []
+    for leg in legs(plan):
+        actual = runtime_radio(plan, leg)
+        config = normalize(
+            cx, Devices(**{k: actual[k] for k in Devices.model_fields}), option, capture
+        )
+        limits.append(config["planned_limit"])
+    return {**plan, "planned_limit": min(limits)}

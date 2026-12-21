@@ -86,25 +86,25 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await expect(canvas).toBeVisible();
   await expect(page.locator(".viewport .hint")).toHaveCount(0);
   await page.getByLabel("坐标22").fill("");
-  await click("预览接收点列");
-  await page.getByText("R001", { exact: true }).click();
+  await click("预览UE 终端点列");
+  await page.getByText("U001", { exact: true }).click();
   await page.getByLabel("预览点Z").fill("1.5");
   await expect(page.locator(".siteList .on")).toContainText("1.50");
-  await click("保存 12 个接收点");
+  await click("保存 12 个 UE 终端点");
   await expect(page.getByText("已保存 12")).toBeVisible();
-  await click("发射点");
+  await click("BS 基站点");
   await click("单点");
   await click("俯视");
   await canvas.click();
   await expect(page.getByLabel("单点X")).not.toHaveValue("0");
-  await click("预览发射点列");
-  await click("保存 1 个发射点");
+  await click("预览BS 基站点列");
+  await click("保存 1 个 BS 基站点");
   await expect(page.getByText("已保存 1", { exact: true })).toBeVisible();
   await page.reload();
   await expect(page.getByText("已保存 12", { exact: true })).toBeVisible();
   await expect(canvas).toBeVisible();
   await expect(
-    page.locator(".siteList").getByRole("button").filter({ hasText: "R001" }),
+    page.locator(".siteList").getByRole("button").filter({ hasText: "U001" }),
   ).toContainText("1.50");
   await page.screenshot({ path: info.outputPath("room.png") });
   await click("采集计划");
@@ -146,15 +146,15 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
     page.getByLabel("计划版本").locator("option:checked"),
   ).toContainText(/V2.*执行中版本/);
   const first = page.locator(".planning .lined").first();
-  await expect(first).toContainText("R012");
+  await expect(first).toContainText("U012");
   await page.screenshot({ path: info.outputPath("plan.png") });
   await page.getByLabel("计划版本").selectOption({ index: 1 });
-  await expect(first).toContainText("R002");
+  await expect(first).toContainText("U002");
   await expect(
     page.getByRole("button", { name: "跳过", exact: true }),
   ).toHaveCount(0);
   await page.getByLabel("计划版本").selectOption({ index: 0 });
-  await expect(first).toContainText("R012");
+  await expect(first).toContainText("U012");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect
     .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
@@ -167,8 +167,11 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
     page.getByRole("button", { name: "连接任务设备" }),
   ).toBeEnabled();
   await click("连接任务设备");
-  const confirm = page.getByRole("checkbox", { name: /人员已离场/ });
-  await confirm.check();
+  const confirm = page.getByRole("button", { name: "现场环境已就绪" });
+  await click("现场设置");
+  await page.getByLabel("通过后切站").uncheck();
+  await click("现场设置");
+  await confirm.click();
   await click("开始录制");
   await expect(page.getByText("整组通过")).toBeVisible({ timeout: 20000 });
   await page.reload();
@@ -202,7 +205,7 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   page.once("dialog", (d) => d.accept());
   await click("整组拒收");
   await page.setViewportSize({ width: 1440, height: 900 });
-  await confirm.check();
+  await confirm.click();
   await click("原站复采");
   await expect(page.getByText("待复核", { exact: true })).toBeVisible({
     timeout: 18000,
@@ -232,7 +235,7 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   });
   await click("停止会话");
   await expect(page.getByText("设备已停发")).toBeVisible();
-  await page.getByText("下一站", { exact: true }).click();
+  await page.getByRole("button", { name: "下一站", exact: true }).click();
   await expect(page.getByText("第 2 站")).toBeVisible();
   await click("返回");
   await click("数据集");

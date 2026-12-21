@@ -1,4 +1,4 @@
-"""Explicit assignment of approved package revisions to physical target points and Tx columns."""
+"""Explicit assignment of approved package revisions to physical UE positions and BS columns."""
 
 import json
 from collections import Counter
@@ -9,6 +9,7 @@ from pydantic import Field
 from . import calibration
 from .http import Body, Label, find, require
 from .processing import Recipe, axis
+from .radio import legs, runtime_radio
 from .store import digest, encode, rows
 
 
@@ -47,9 +48,13 @@ def unique(seq):
 def radio_key(cfg):
     return {
         k: v
-        for k, v in cfg.items()
-        if k not in {"rx", "tx_device_id", "tx_path", "planned_limit"}
+        for k, v in {"direction": "DL", **cfg}.items()
+        if k not in {"rx", "tx_device_id", "tx_path", "planned_limit", "leg"}
     }
+
+
+def scene_axes(axes):
+    return [{"sample": "ue", "tx": "bs"}.get(a, a) for a in axes]
 
 
 def scope(cx, spec):
@@ -85,41 +90,61 @@ def scope(cx, spec):
             "BAD_ROLE",
             "所选任务缺少指定角色",
         )
-        if spec.recipe.processing.template:
-            calibration.checked(*calibration.task_config(cx, task), label=task["name"])
-        radio = radio_key(cfg)
-        group_id = digest(encode(radio))[:20]
-        group = groups.setdefault(group_id, {"config": radio, "tx": {}, "targets": {}})
-        tx = find(cx, "tx_site", task["tx_site_id"])
-        group["tx"][tx["tx_site_id"]] = tx
-        for row in rows(
-            cx,
-            """SELECT p.station_id,p.ordinal,p.required,s.skip_reason,l.* FROM plan_station p
-            JOIN visible_station s USING(station_id) JOIN station_rx r USING(plan_version_id,station_id)
-            JOIN visible_location l USING(location_id) WHERE p.plan_version_id=? AND r.role=? ORDER BY p.ordinal""",
-            plan,
-            spec.target_role,
-        ):
-            loc = row["location_id"]
-            if locs and loc not in locs:
+        bs = find(cx, "tx_site", task["tx_site_id"])
+        for leg in legs(cfg):
+            uplink = leg.startswith("UL:")
+            role = leg[3:] if uplink else spec.target_role
+            if role not in spec.roles:
                 continue
-            found.add(loc)
-            stations[row["station_id"]] = {
-                "group_id": group_id,
-                "tx_site_id": tx["tx_site_id"],
-                "tx": tx["code"],
-                "plan_version_id": plan,
-                "task_id": task["task_id"],
-                "job_id": job["job_id"],
-                "location_id": loc,
-                "code": row["code"],
-                "required": bool(row["required"]),
-                "ordinal": row["ordinal"],
-                "skip_reason": row["skip_reason"],
-            }
-            group["targets"][loc] = {
-                k: row[k] for k in ("location_id", "code", "x", "y", "z", "reference")
-            }
+            radio_cfg = runtime_radio(cfg, leg)
+            if spec.recipe.processing.template:
+                calibration.checked(
+                    *calibration.task_config(cx, task, leg), label=task["name"]
+                )
+            radio = radio_key(radio_cfg)
+            group_id = digest(encode(radio))[:20]
+            for row in rows(
+                cx,
+                """SELECT p.station_id,p.ordinal,p.required,s.skip_reason,l.* FROM plan_station p
+                JOIN visible_station s USING(station_id) JOIN station_rx r USING(plan_version_id,station_id)
+                JOIN visible_location l USING(location_id) WHERE p.plan_version_id=? AND r.role=? ORDER BY p.ordinal""",
+                plan,
+                role,
+            ):
+                loc = row["location_id"]
+                if locs and loc not in locs:
+                    continue
+                found.add(loc)
+                group = groups.setdefault(
+                    group_id, {"config": radio, "tx": {}, "targets": {}}
+                )
+                group["tx"][bs["tx_site_id"]] = bs
+                # One DL recording can contain both UEs. UL recordings are
+                # independent sources even if made at the same station.
+                sid = row["station_id"]
+                key = slot(sid, leg)
+                stations[key] = {
+                    "station_id": sid,
+                    "slot_key": key,
+                    "leg": leg,
+                    "direction": radio["direction"],
+                    "roles": [role] if uplink else spec.roles,
+                    "group_id": group_id,
+                    "tx_site_id": bs["tx_site_id"],
+                    "tx": bs["code"],
+                    "plan_version_id": plan,
+                    "task_id": task["task_id"],
+                    "job_id": job["job_id"],
+                    "location_id": loc,
+                    "code": row["code"],
+                    "required": bool(row["required"]),
+                    "ordinal": row["ordinal"],
+                    "skip_reason": row["skip_reason"],
+                }
+                group["targets"][loc] = {
+                    k: row[k]
+                    for k in ("location_id", "code", "x", "y", "z", "reference")
+                }
     require(
         stations and locs <= found,
         422,
@@ -134,10 +159,15 @@ def scope(cx, spec):
     }
 
 
+def slot(station_id, leg):
+    return station_id if leg == "DL" else f"{station_id}/{leg}"
+
+
 def candidates(cx, base):
     records = rows(
         cx,
         """SELECT p.package_id,p.status,p.triggered_at,p.version,r.station_id,r.target_count,
+        r.leg,
         p.note package_note, (SELECT json_group_object(role,note) FROM visible_item i WHERE i.package_id=p.package_id) item_notes,
         v.review_id,a.sha256 AS manifest_sha256,
         (SELECT max(annotation_id) FROM annotation WHERE package_id=p.package_id) annotation_id
@@ -152,10 +182,10 @@ def candidates(cx, base):
         r["package_id"]: {
             **r,
             "item_notes": json.loads(r["item_notes"]),
-            **base["stations"][r["station_id"]],
+            **base["stations"][key],
         }
         for r in records
-        if r["station_id"] in base["stations"]
+        if (key := slot(r["station_id"], r["leg"])) in base["stations"]
     }
 
 
@@ -179,16 +209,17 @@ def pick(base, choices, req):
     else:
         require(not req.picks, 422, "BAD_SELECTION", "批量和手动选择不能混合")
         for r in accepted if req.mode == "latest" else reversed(accepted):
-            if req.mode == "latest" and r["station_id"] in seen:
+            slot_key = r.get("slot_key", r["station_id"])
+            if req.mode == "latest" and slot_key in seen:
                 continue
-            seen.add(r["station_id"])
+            seen.add(slot_key)
             key = r["group_id"], r["location_id"], r["tx_site_id"]
             ordinal[key] += 1
             require(
                 ordinal[key] == 1 or len(base["groups"][key[0]]["tx"]) == 1,
                 409,
                 "AMBIGUOUS_ROUND",
-                "多 Tx 复测须手动指定各次录制的轮次",
+                "多 BS 复测须手动指定各次录制的轮次",
             )
             selected[r["package_id"]] = (r["review_id"], ordinal[key])
     return selected
@@ -230,10 +261,10 @@ def build(base, choices, selected):
             key not in occupied,
             409,
             "AMBIGUOUS_ROUND",
-            "同位置同轮次的同一 Tx 只能选一组",
+            "同位置同轮次的同一 BS 只能选一组",
         )
         occupied.add(key)
-        covered.add(c["station_id"])
+        covered.add(c.get("slot_key", c["station_id"]))
         count = (recipe["last"] or c["target_count"]) - recipe["first"] + 1
         require(
             0 < count <= c["target_count"] - recipe["first"] + 1,
@@ -263,17 +294,19 @@ def build(base, choices, selected):
                     if (gid, loc, n, tx) not in occupied:
                         missing.append([gid, loc, n, tx])
         tones = len(axis(g["config"])[0])
-        shape = [len(g["cells"]) * len(roles)] if flat else [len(pos), len(txpos)]
-        axes = ["link"] if flat else ["sample", "tx"]
+        uplink = g["config"].get("direction") == "UL"
+        lanes = 1 if uplink else len(roles)
+        shape = [len(g["cells"]) * lanes] if flat else [len(pos), len(txpos)]
+        axes = ["link"] if flat else ["sample", "bs" if uplink else "tx"]
         if seq:
             axes.append("snapshot")
             shape.append(g["steps"])
-        if not flat and len(roles) > 1:
+        if not flat and lanes > 1:
             axes.append("role")
             shape.append(len(roles))
         g.update(shape=[*shape, tones], axes=[*axes, "subcarrier"])
         estimate += sum(
-            (c["target_count"] + g["steps"]) * len(roles) * tones * 8 + 24000
+            (c["target_count"] + g["steps"]) * lanes * tones * 8 + 24000
             for c in g["cells"]
         )
     required = {sid for sid, r in base["stations"].items() if r["required"]}

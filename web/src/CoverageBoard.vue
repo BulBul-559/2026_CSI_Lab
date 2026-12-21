@@ -13,7 +13,8 @@ import {
 import { api, action, busy, type XYZ } from "./api";
 import { useSummaryFeed, type PendingReview } from "./useSummaryFeed";
 import ReviewReminder from "./ReviewReminder.vue";
-import { radio, type Preview } from "./joint";
+import { radio, legLabel, type Preview } from "./joint";
+import { directionName, type Direction } from "./planning";
 const StationMap = defineAsyncComponent(() => import("./StationMap.vue"));
 const props = defineProps<{ jobId: string }>();
 const root = "jobs/" + props.jobId,
@@ -23,6 +24,7 @@ type Task = {
   name: string;
   tx_site_id: string;
   tx_code: string;
+  direction?: Direction;
   phy: string;
   channel: number;
   plan_version_id: string;
@@ -270,7 +272,7 @@ function plan() {
       result.visits.flatMap((v) => v.lines.map((l) => l.station_id)),
     );
     if (
-      result.groups !== payload.station_ids.length ||
+      actual.size !== payload.station_ids.length ||
       !payload.station_ids.every((id) => actual.has(id))
     ) {
       preview.value = undefined;
@@ -364,7 +366,7 @@ function name(c: Cell) {
         </div>
         <div class="flow">
           <label class="row" v-if="!task"
-            >发射点<select v-model="tx" @change="change()">
+            >BS 基站点<select v-model="tx" @change="change()">
               <option value="">全部</option>
               <option v-for="[id, code] in sites" :value="id" :key="id">
                 {{ code }}
@@ -418,7 +420,10 @@ function name(c: Cell) {
                     :disabled="!!task"
                   >
                     {{ t.tx_code }} · CH {{ t.channel
-                    }}<small>{{ t.phy }} · {{ t.name }}</small>
+                    }}<small
+                      >{{ directionName(t.direction) }} · {{ t.phy }} ·
+                      {{ t.name }}</small
+                    >
                   </button>
                 </th>
                 <th v-if="task">历史与最新实录</th>
@@ -427,9 +432,9 @@ function name(c: Cell) {
             <tbody>
               <tr v-for="r in d.rows" :key="r.row_key">
                 <th scope="row">
-                  <strong>Tx {{ sites.get(r.tx_site_id) }}</strong
+                  <strong>BS {{ sites.get(r.tx_site_id) }}</strong
                   ><small v-for="(p, role) in r.points" :key="role"
-                    >{{ role }} · {{ p.code }}</small
+                    >UE {{ role }} · {{ p.code }}</small
                   >
                 </th>
                 <td v-for="t in columns" :key="t.task_id">
@@ -548,7 +553,7 @@ function name(c: Cell) {
         </div>
         <div class="flow">
           <b v-for="(p, r) in point.points" :key="r"
-            >{{ r }} · {{ p.code }}　{{ p.xyz_m.join(" / ") }} m</b
+            >UE {{ r }} · {{ p.code }}　{{ p.xyz_m.join(" / ") }} m</b
           >
         </div>
         <small
@@ -600,8 +605,10 @@ function name(c: Cell) {
           <b>{{ preview.visits.length }} 次到访 · {{ preview.groups }} 组</b>
           <small
             v-for="l in preview.visits[0]?.lines.slice(0, 6)"
-            :key="l.station_id"
-            >{{ radio(preview.plans[l.task_id]) }} #{{ l.station_no }}</small
+            :key="l.station_id + l.leg"
+            >{{ legLabel(l.leg) }} · {{ radio(preview.plans[l.task_id]) }} #{{
+              l.station_no
+            }}</small
           >
           <span class="grow" /><button
             class="primary"

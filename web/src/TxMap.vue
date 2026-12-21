@@ -34,7 +34,7 @@ function toggle(p: Site) {
       @focus="toggle"
     />
     <div>
-      <span>发射点 · {{ selected.length }} / {{ tx.length }}</span>
+      <span>BS 基站点 · {{ selected.length }} / {{ tx.length }}</span>
       <small>在图上点选橙色菱形可取消选择，点选灰色菱形可加入。</small>
     </div>
   </div>

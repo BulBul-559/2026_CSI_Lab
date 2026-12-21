@@ -8,12 +8,15 @@ import {
   watch,
 } from "vue";
 import {
+  Box,
+  Compass,
+  Scan,
   ChevronDown,
   MapPin,
   ChevronLeft,
   ChevronRight,
 } from "lucide-vue-next";
-import { api, type Site } from "./api";
+import { api, type Site, type XYZ } from "./api";
 import {
   parseActual,
   statuses,
@@ -29,9 +32,18 @@ import {
   type MapStation,
 } from "./mapModel";
 import Viewport from "./Viewport.vue";
+import { sceneRole } from "./joint";
+import { movement, type Origin, type Target } from "./movement";
 
 const props = defineProps<{
-  planId: string;
+  planId?: string;
+  // A joint queue follows its visit order and state, not a constituent Task.
+  route?: PlanMap;
+  guide?: boolean;
+  compact?: boolean;
+  hiddenGuide?: boolean;
+  previous?: Origin;
+  targets?: Target[];
   stationId?: string;
   runningId?: string;
   actual?: Record<string, string>;
@@ -41,12 +53,15 @@ const props = defineProps<{
   queue?: MapStation[];
 }>();
 const emit = defineEmits<{
+  preview: [peeking: boolean];
   select: [station: MapStation];
   progress: [progress: Progress, coverage: PlanMap["coverage"]];
   layout: [stations: MapStation[]];
   transmitter: [code: string];
 }>();
-const plan = shallowRef<PlanMap>();
+const loaded = shallowRef<PlanMap>();
+const plan = computed(() => props.route ?? loaded.value);
+const viewport = ref<InstanceType<typeof Viewport>>();
 const displayed = ref(true),
   warning = ref(""),
   showPath = ref(false);
@@ -54,7 +69,7 @@ let alive = true,
   serial = 0,
   timer: number | undefined;
 async function update() {
-  if (!alive) return;
+  if (!alive || !props.planId) return;
   clearTimeout(timer);
   const i = ++serial;
   try {
@@ -81,7 +96,7 @@ async function update() {
         // Unrelated Hub events advance the cursor, not this plan's geometry.
         previous.cursor = patch.cursor;
       } else {
-        plan.value = previous ? { ...previous, ...patch } : patch;
+        loaded.value = previous ? { ...previous, ...patch } : patch;
         emit("progress", patch.progress, patch.coverage);
       }
     }
@@ -102,12 +117,12 @@ onBeforeUnmount(() => {
 
 const peek = ref<MapStation>();
 watch(
-  () => props.stationId,
+  [() => props.stationId, () => props.hiddenGuide, () => props.compact],
   () => {
     peek.value = undefined;
+    if (props.compact) displayed.value = true;
   },
 );
-const transmitter = computed(() => (plan.value ? [plan.value.tx] : []));
 const sequence = computed(() => props.queue ?? plan.value?.stations ?? []);
 const current = computed(() =>
   (props.planning ? sequence.value : plan.value?.stations)?.find(
@@ -121,6 +136,14 @@ const selected = computed(
     current.value ||
     sequence.value[0],
 );
+const transmitter = computed(() => {
+  const tx = selected.value?.tx ?? plan.value?.tx;
+  return tx ? [tx] : [];
+});
+const previewing = computed(
+  () => !!peek.value && peek.value.station_id === selected.value?.station_id,
+);
+watch(previewing, (visible) => emit("preview", visible));
 const before = computed(() =>
   sequence.value
     .filter((s) => s.ordinal < (selected.value?.ordinal || 0))
@@ -198,24 +221,59 @@ const labels = computed(() => {
   const s = selected.value;
   if (!plan.value || !s) return [];
   const measured = s === current.value ? props.actual : undefined;
-  const tx = plan.value.tx;
+  const tx = s.tx ?? plan.value.tx;
   const highlight =
     state(s) === "running" ? statuses.running.color : focusColor;
   return [
-    toSite(tx, "Tx · " + tx.code, txColor),
-    ...s.rx.map((p) => toSite(p, p.role + " · " + p.code, highlight)),
+    toSite(tx, "BS · " + tx.code, txColor),
+    ...s.rx.map((p) =>
+      toSite(p, sceneRole(p.role) + " · " + p.code, highlight),
+    ),
     ...[{ ...tx, role: "tx" }, ...s.rx].flatMap((p) => {
       const actual = parseActual(p, measured?.[p.role]);
       return actual === p
         ? []
         : [
             {
-              ...toSite(actual, p.role + " · 实测", "var(--map-measured)"),
+              ...toSite(
+                actual,
+                sceneRole(p.role) + " · 实测",
+                "var(--map-measured)",
+              ),
               dot: true,
             },
           ];
     }),
   ];
+});
+// Planned neighbours are hints. Never use them as a confirmed origin for
+// metric directions after skipping a point, switching operators or reloading.
+const neighbours = computed(() => {
+  const s = selected.value;
+  if (!props.guide || !s || !plan.value) return [];
+  const currentPoints = [s.tx ?? plan.value.tx, ...s.rx];
+  const previous =
+    !previewing.value && props.previous && props.targets
+      ? movement(props.targets, props.previous).flatMap((m) =>
+          m.before ? [m.before] : [],
+        )
+      : [];
+  const pins: { xyz_m: XYZ; code: string; kind: "previous" | "next" }[] = [];
+  for (const kind of ["previous", "next"] as const) {
+    const other = kind === "previous" ? before.value : after.value;
+    const points =
+      kind === "previous" && previous.length
+        ? previous
+        : other
+          ? [other.tx ?? plan.value.tx, ...other.rx]
+          : [];
+    for (const p of points) {
+      if (currentPoints.some((x) => x.xyz_m.every((n, i) => n === p.xyz_m[i])))
+        continue;
+      pins.push({ xyz_m: p.xyz_m, code: p.code, kind });
+    }
+  }
+  return pins;
 });
 const path = computed(() => {
   if (!showPath.value || !plan.value) return [];
@@ -229,8 +287,8 @@ const path = computed(() => {
 });
 </script>
 <template>
-  <div class="stationMap">
-    <div class="mapHeading">
+  <div class="stationMap" :class="{ guided: guide }">
+    <div v-if="!compact" class="mapHeading">
       <button
         type="button"
         :aria-expanded="displayed"
@@ -253,6 +311,10 @@ const path = computed(() => {
     <small v-if="warning" role="alert">{{ warning }}</small>
     <template v-if="plan && selected">
       <Viewport
+        ref="viewport"
+        external-controls
+        :overhead="guide"
+        :neighbours="neighbours"
         v-show="displayed"
         :scene="plan.scene"
         :tx="transmitter"
@@ -262,7 +324,18 @@ const path = computed(() => {
         :paths="path"
         @focus="focus"
       />
-      <div v-show="displayed" class="stationKey">
+      <div v-if="guide && displayed" class="stationKey nearby">
+        <span v-if="neighbours.some((p) => p.kind === 'previous')"
+          ><i class="originPin" />上一站</span
+        >
+        <span><i :style="{ background: focusColor }" />本站 UE</span>
+        <span><i class="basePin" />BS</span>
+        <span v-if="neighbours.some((p) => p.kind === 'next')"
+          ><i class="nextPin" />下一站</span
+        >
+        <span class="grow" /><span>X 北 · Y 东</span>
+      </div>
+      <div v-else-if="displayed" class="stationKey">
         <span
           v-for="(v, k) in statuses"
           :key="k"
@@ -288,11 +361,9 @@ const path = computed(() => {
         >
           <ChevronLeft />
         </button>
-        <b>{{
-          queue
-            ? "第 " + selected.ordinal + " 站 · 队列 " + sequence.length + " 站"
-            : selected.ordinal + " / " + plan.stations.length
-        }}</b>
+        <b :title="queue ? '筛选后共 ' + sequence.length + ' 站' : undefined">
+          {{ selected.ordinal }} / {{ plan.stations.length }}
+        </b>
         <button
           type="button"
           class="icon"
@@ -302,24 +373,48 @@ const path = computed(() => {
         >
           <ChevronRight />
         </button>
-        <span>Tx {{ plan.tx.code }}</span>
-        <span v-for="p in selected.rx" :key="p.role"
-          >{{ p.role }} {{ p.code }}</span
-        >
-        <span class="grow" />
-        <template
-          v-if="!planning && peek && selected.station_id === peek.station_id"
-        >
-          <button type="button" class="link" @click="peek = undefined">
-            回到当前站
-          </button>
-          <a
-            class="launch"
-            v-if="plan.active && !runningId && state(selected) !== 'skipped'"
-            :href="'#station/' + selected.station_id"
-            >前往第 {{ selected.ordinal }} 站</a
+        <div class="camera" role="group" aria-label="地图视角">
+          <button
+            type="button"
+            aria-label="三维"
+            :aria-pressed="!viewport?.top"
+            :class="{ on: !viewport?.top }"
+            @click="viewport?.fit(false)"
           >
-        </template>
+            <Box /><span>三维</span>
+          </button>
+          <button
+            type="button"
+            aria-label="俯视"
+            :aria-pressed="!!viewport?.top"
+            :class="{ on: viewport?.top }"
+            @click="viewport?.fit(true)"
+          >
+            <Compass /><span>俯视</span>
+          </button>
+          <button
+            type="button"
+            title="适应视图"
+            aria-label="复原"
+            @click="viewport?.fitCurrent()"
+          >
+            <Scan />
+          </button>
+        </div>
+      </div>
+      <div v-if="!planning && previewing" class="mapNav preview">
+        <b>预览第 {{ selected.ordinal }} 站</b>
+        <button type="button" class="link" @click="peek = undefined">
+          回到当前站
+        </button>
+        <a
+          class="launch"
+          v-if="
+            !route && plan.active && !runningId && state(selected) !== 'skipped'
+          "
+          :href="'#station/' + selected.station_id"
+          >前往第 {{ selected.ordinal }} 站</a
+        >
       </div>
     </template>
     <small v-else-if="!plan && !warning">读取点位与进度…</small>
@@ -384,11 +479,82 @@ const path = computed(() => {
 .mapNav button {
   padding: 5px;
 }
+.mapNav {
+  container-type: inline-size;
+  gap: 6px;
+  padding-block: 6px;
+}
+.mapNav > b {
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.camera {
+  display: flex;
+  background: var(--soft);
+  border-radius: 9px;
+  margin-left: auto;
+}
+.camera .on {
+  background: var(--panel);
+  color: var(--action);
+  box-shadow: inset 0 0 0 1px var(--selection-edge);
+}
+.preview {
+  border-top: 1px solid var(--line);
+  color: var(--warm);
+}
+.preview .link {
+  margin-left: auto;
+}
+.nearby {
+  gap: 5px 10px;
+}
+.nearby .originPin {
+  border: 2px solid var(--map-alt);
+}
+.nearby .nextPin {
+  background: var(--map-pick);
+  border-radius: 2px;
+}
+.nearby .basePin {
+  background: var(--map-tx);
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+@container (max-width: 395px) {
+  .camera button {
+    gap: 3px;
+    padding: 5px;
+  }
+  .camera button svg {
+    width: 16px;
+  }
+  .camera button span {
+    font-size: 12px;
+  }
+}
+@container (max-width: 333px) {
+  .camera button:has(span) svg {
+    display: none;
+  }
+}
+@container (max-width: 290px) {
+  .mapNav > b {
+    font-size: 11px;
+    max-width: 48px;
+  }
+  .camera button,
+  .mapNav > button {
+    min-width: 36px !important;
+    width: 36px;
+    padding-inline: 2px;
+  }
+}
 @media (max-width: 550px) {
   .mapHeading,
   .stationKey,
   .mapNav {
-    gap: 5px 9px;
+    gap: 4px 6px;
     padding-inline: 10px;
   }
   .mapHeading {
@@ -396,6 +562,17 @@ const path = computed(() => {
   }
   .stationMap .viewport {
     height: 245px;
+  }
+  .mapNav button {
+    min-height: 40px;
+    min-width: 40px;
+  }
+  .guided .mapHeading,
+  .guided .stationKey {
+    padding-block: 3px;
+  }
+  .guided .viewport {
+    height: clamp(165px, 26svh, 245px);
   }
 }
 </style>

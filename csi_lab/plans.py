@@ -3,7 +3,7 @@
 import csv
 import io
 import json
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import Field
@@ -12,7 +12,7 @@ from . import maps
 from .geometry import XYZ
 from .http import Body, Change, Label, Problem, command, find, match, read, require
 from .layouts import layout_for, layout_hash
-from .radio import Capture, Devices, Option, normalize
+from .radio import Capture, Devices, Option, deployment, legs
 from .scenes import active
 from .store import digest, encode, now, one, rows, uid
 
@@ -21,6 +21,7 @@ router.include_router(maps.router)
 
 
 class Job(Body):
+    direction: Literal["DL", "UL", "BOTH"] = "DL"
     name: Label
     tx_site_ids: list[Label] = Field(min_length=1)
     radio_options: list[Option] = Field(min_length=1)
@@ -115,7 +116,7 @@ def validate_job(cx, scene_id, owner, data):
         and len(set(data.tx_site_ids)) == len(data.tx_site_ids),
         422,
         "BAD_TX",
-        "Tx 位置重复或不在当前布局",
+        "BS 位置重复或不在当前布局",
     )
     codes = {c for c, *_ in combinations(data)}
     require(
@@ -269,7 +270,7 @@ def expansion(cx, job, data):
         job["scope"]["tx_site_ids"],
         409,
         "JOB_NOT_CONFIGURED",
-        "请先配置 Job 的发射位置和设备",
+        "请先配置 Job 的 BS 位置和设备",
     )
     spec = Job.model_validate(job["scope"])
     ids = location_ids(cx, job)
@@ -299,7 +300,7 @@ def expansion(cx, job, data):
             "error": None,
         }
         try:
-            config = normalize(cx, devices, opt, data.capture)
+            config = deployment(cx, devices, opt, data.capture, spec.direction)
             roles = encode(config["rx"])
             if roles not in checked:
                 validate_visits(ids, data.stations, config["rx"])
@@ -318,6 +319,7 @@ def expansion(cx, job, data):
     valid = [r for r in matrix if r["selected"] and not r["error"] and not r["created"]]
     n = len(data.stations)
     total = n * len(valid)
+    groups = n * sum(len(legs(r["radio"])) for r in valid)
     preview_hash = digest(
         encode(
             [
@@ -334,13 +336,17 @@ def expansion(cx, job, data):
         "matrix": matrix,
         "tasks": len(valid),
         "stations": total,
-        "packages": total,
-        "items": n * sum(len(r["radio"]["rx"]) for r in valid),
-        "events": total * data.capture.target_count,
+        "packages": groups,
+        "items": n
+        * sum(
+            len(r["radio"]["rx"]) * (2 if spec.direction == "BOTH" else 1)
+            for r in valid
+        ),
+        "events": groups * data.capture.target_count,
         "tx_us": n
         * data.capture.target_count
-        * sum(r["radio"]["period_us"] for r in valid),
-        "settle_ms": total * data.capture.settle_ms,
+        * sum(r["radio"]["period_us"] * len(legs(r["radio"])) for r in valid),
+        "settle_ms": groups * data.capture.settle_ms,
         "unestimated": ["movement", "upload"],
         "missing_required": sorted(required - selected - existing),
         "preview_hash": preview_hash,
@@ -562,13 +568,13 @@ def task_settings(request: Request, task_id: str, data: TaskSettings):
         )
         job = detail_job(cx, task["job_id"])
         spec = Job.model_validate(job["scope"])
-        radio = normalize(cx, data.devices, data.signal, data.capture)
+        radio = deployment(cx, data.devices, data.signal, data.capture, spec.direction)
         old = {r["role"]: r["movement"] for r in task["radio"]["rx"]}
         require(
             old == {r.role: r.movement for r in data.devices.rx},
             409,
             "BAD_ROLES",
-            "接收角色或移动方式变化时请重新规划站次",
+            "UE 角色或移动方式变化时请重新规划站次",
         )
 
         # Reuse an existing matrix entry or append it. Never mutate a shared entry in place.

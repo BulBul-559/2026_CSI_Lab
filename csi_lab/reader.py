@@ -14,7 +14,7 @@ from . import calibration
 from . import processing as dsp
 from .hdf import CONTRACT, SCHEMA
 from .http import Body, Label, Problem, require
-from .matrix import radio_key
+from .matrix import radio_key, scene_axes
 
 SIM = ("sionna_measurement_sim_hdf5", "2.3.0")
 SIM_AXES = ["snapshot", "tx", "rx", "rx_ant", "tx_ant", "subcarrier"]
@@ -149,6 +149,7 @@ def check_template_link(g, package, pid, k, freq):
     radio = json.loads(doc(g, "radio"))
     captured = radio_key(cfg)
     check(isinstance(radio, dict), "radio")
+    radio.setdefault("direction", "DL")
     for key in sorted(captured.keys() | radio.keys()):
         check(
             key in captured and key in radio and radio[key] == captured[key],
@@ -235,6 +236,7 @@ def describe(path, external=False):
             )
             hz = freq[:].astype(float)
             check(np.isfinite(hz).all() and (np.diff(hz) > 0).all(), "frequencies_hz")
+            up = False
             if sim:
                 axes = SIM_AXES
                 truth = at(g, "channel/truth/cfr")
@@ -259,16 +261,35 @@ def describe(path, external=False):
                 roles = at(g, "topology/roles")
                 check(roles.shape in ((1,), (2,)), "roles")
                 roles = roles.asstr()[:].tolist()
-                nt = at(g, "topology/tx_positions_m").shape[0]
-                nr = at(g, "topology/rx_positions_m").shape[0]
+                radio = json.loads(doc(g, "radio"))
+                direction = radio.get("direction", "DL")
+                check(direction in ("UL", "DL"), "direction")
+                up = direction == "UL"
+                if "direction" in g or "direction" in ds.attrs or up:
+                    check(
+                        json.loads(ds.attrs["scene_index_order"]) == scene_axes(axes),
+                        "scene_index_order",
+                    )
+                    check(
+                        doc(g, "direction") == direction == ds.attrs.get("direction"),
+                        "direction",
+                    )
+                    check(
+                        ds.attrs.get("tx_role") == ("UE" if up else "BS")
+                        and ds.attrs.get("rx_role") == ("BS" if up else "UE"),
+                        "tx_role / rx_role",
+                    )
+                bs_name, ue_name = ("rx", "tx") if up else ("tx", "rx")
+                nt = at(g, f"topology/{bs_name}_positions_m").shape[0]
+                nr = at(g, f"topology/{ue_name}_positions_m").shape[0]
                 check(nt <= 10000 and nr <= 100000, "topology")
                 r = at(g, "topology/round_no")
                 check(r.shape == (nr,), "round_no")
                 rounds = r[:].tolist()
-                want = ["link"] if flat else ["sample", "tx"]
+                want = ["link"] if flat else ["sample", "bs" if up else "tx"]
                 if "snapshot" in axes:
                     want += ["snapshot"]
-                if not flat and len(roles) > 1:
+                if not flat and not up and len(roles) > 1:
                     want += ["role"]
                 check(
                     axes == want + ["subcarrier"] and len(shape) == len(axes),
@@ -278,7 +299,7 @@ def describe(path, external=False):
                 check("role" not in axes or shape[-2] == len(roles), "role")
                 check(
                     at(g, "capture/sources").shape
-                    == ((shape[0],) if flat else (nr, nt, len(roles))),
+                    == ((shape[0],) if flat else (nr, nt, 1 if up else len(roles))),
                     "capture/sources",
                 )
                 check(
@@ -289,7 +310,6 @@ def describe(path, external=False):
                 sub = at(g, "frequency/subcarrier_indices")
                 check(sub.shape == freq.shape, "subcarrier_indices")
                 k = sub[:]
-                radio = json.loads(doc(g, "radio"))
             check(np.isfinite(k).all(), "subcarrier")
             groups[gid] = {
                 "axes": axes,
@@ -297,11 +317,18 @@ def describe(path, external=False):
                 "roles": roles,
                 "rounds": rounds,
                 "radio": radio,
-                "tx": topo(g, "tx", nt),
-                "rx": topo(g, "rx", nr),
+                "tx": topo(g, "tx", nr if up else nt),
+                "rx": topo(g, "rx", nt if up else nr),
                 "frequencies_hz": hz.tolist(),
                 "subcarrier_indices": k.tolist(),
             }
+            if not sim:
+                groups[gid].update(
+                    direction=direction,
+                    scene_axes=scene_axes(axes),
+                    tx_role="UE" if up else "BS",
+                    rx_role="BS" if up else "UE",
+                )
         result = {
             "contract_name": pair[0],
             "schema_version": pair[1],
@@ -399,17 +426,26 @@ def read_slice(path, meta, q):
         else:
             g = at(f, "groups/" + q.group_id)
             flat = "link" in pos
+            up = m.get("direction") == "UL"
             loc = (
                 (pos["link"],)
                 if flat
-                else (pos["sample"], pos["tx"], pos.get("role", 0))
+                else (pos["sample"], pos["bs" if up else "tx"], pos.get("role", 0))
             )
             source = at(g, "capture/sources").asstr()[loc]
             if not flat:
-                coordinates = {"tx": m["tx"][loc[1]], "target": m["rx"][loc[0]]}
-            require(source, 409, "MISSING", "此位置和发射点没有入选记录")
+                coordinates = {"target": m["tx" if up else "rx"][loc[0]]}
+            require(source, 409, "MISSING", "此 UE 位置与基站没有入选记录")
             info = json.loads(source)
-            coordinates.update(tx=info["arrival"]["tx"], rx=info["item"]["placement"])
+            check(
+                info.get("direction", "DL")
+                == m["direction"]
+                == info["arrival"].get("direction", "DL"),
+                "direction",
+            )
+            bs = info["arrival"]["tx"]
+            ue = info["item"]["placement"]
+            coordinates.update(tx=ue if up else bs, rx=bs if up else ue)
             pid = info["package_id"]
             package = child(child(f, "packages"), pid)
             current = "items" in package
@@ -486,6 +522,7 @@ def read_slice(path, meta, q):
         result = {
             "source_kind": meta["source_kind"],
             "signal": q.signal,
+            "direction": m.get("direction"),
             "axes": ["event" if raw else "snapshot", "subcarrier"]
             if raw or "snapshot" in pos
             else ["subcarrier"],

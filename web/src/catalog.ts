@@ -33,6 +33,8 @@ export type CatalogRow = {
   task_id: string;
   task_name: string;
   tx_code: string;
+  direction?: "DL" | "UL";
+  leg?: string;
   tx_site_id: string;
   radio: Task["radio"];
   capture: Task["capture"];
@@ -62,8 +64,8 @@ export type Impact = {
 export const affected: Record<string, string> = {
   projects: "个项目",
   jobs: "个 Job",
-  tx_points: "个发射点",
-  rx_points: "个接收点",
+  tx_points: "个 BS 基站点",
+  rx_points: "个 UE 终端点",
   tasks: "个 Task",
   stations: "站",
   plan_versions: "个计划版本",
@@ -117,6 +119,8 @@ export type Publication = {
 };
 
 export type RecordItem = CatalogRow & {
+  ue_label: string;
+  bs_label: string;
   revision: number;
   review_id: string | null;
   review_revision: number | null;

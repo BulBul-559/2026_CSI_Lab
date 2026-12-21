@@ -13,6 +13,7 @@ export type Link = {
   purpose: string;
 };
 export type Setup = { tx_device_id: string; tx_path: string; rx: Link[] };
+export type Direction = "DL" | "UL" | "BOTH";
 export type Radio = {
   channel: number;
   mode_id: number;
@@ -33,6 +34,7 @@ export type Job = {
   name: string;
   version: number;
   scope: {
+    direction?: Direction;
     tx_site_ids: string[];
     radio_options: Radio[];
     device_sets: Setup[];
@@ -46,7 +48,7 @@ export type Task = {
   version: number;
   active_plan_version_id: string | null;
   tx_site_id: string;
-  radio: Mode & Setup;
+  radio: Mode & Setup & { direction?: Direction };
   capture: { target_count: number; settle_ms: number };
   combination: string;
 };
@@ -85,6 +87,7 @@ export type Estimate = {
   matrix: Choice[];
   tasks: number;
   stations: number;
+  packages: number;
   items: number;
   events: number;
   tx_us: number;
@@ -92,3 +95,42 @@ export type Estimate = {
   preview_hash: string;
   missing_required: string[];
 };
+
+// The plan retains the original point keys. Only the execution legs are
+// transmitters and receivers. Older jobs have no direction and run downlink.
+export const directionNames = {
+  DL: "下行 DL",
+  UL: "上行 UL",
+  BOTH: "双向 DL + UL",
+};
+export function directionName(direction: Direction = "DL") {
+  return directionNames[direction];
+}
+
+export function legs(set: Setup, direction: Direction = "DL") {
+  const result = [];
+  if (direction !== "UL")
+    result.push({
+      label: "BS → " + set.rx.map((r) => "UE " + r.role).join(" + "),
+      tx_device_id: set.tx_device_id,
+      rx: set.rx,
+    });
+  if (direction !== "DL")
+    for (const r of set.rx) {
+      result.push({
+        label: "UE " + r.role + " → BS",
+        tx_device_id: r.device_id,
+        rx: [{ device_id: set.tx_device_id }],
+      });
+    }
+  return result;
+}
+
+export function compatible(
+  devices: Device[],
+  role: "BS" | "UE",
+  direction: Direction = "DL",
+) {
+  const transmitsOnly = role === "BS" ? direction === "DL" : direction === "UL";
+  return devices.filter((d) => transmitsOnly || d.model === "C5");
+}

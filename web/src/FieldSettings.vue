@@ -5,6 +5,7 @@ import { useFieldPrompts, promptTypes } from "./useFieldPrompts";
 import type { Run } from "./useFieldConsole";
 const shown = ref(false);
 const simple = defineModel<boolean>("simple", { required: true }),
+  map = defineModel<boolean>("map", { required: true }),
   advance = defineModel<boolean>("advance", { required: true }),
   onlyNew = defineModel<boolean>("onlyNew", { required: true });
 const props = defineProps<{
@@ -67,6 +68,13 @@ defineExpose({ signal, sealed });
       </button>
     </div>
     <section class="paper stack" v-if="shown" aria-label="现场提醒设置">
+      <div class="flow">
+        <b>移动指引</b>
+        <div class="displays" role="group" aria-label="地图显示方式">
+          <button :aria-pressed="map" @click="map = true">地图与文字</button>
+          <button :aria-pressed="!map" @click="map = false">仅文字</button>
+        </div>
+      </div>
       <div class="flow">
         <b>队列</b>
         <label><input type="checkbox" v-model="onlyNew" />仅显示未采集</label>

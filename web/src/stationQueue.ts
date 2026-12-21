@@ -20,7 +20,7 @@ export function useQueueOptions(id: () => string | undefined) {
         prefs = JSON.parse(localStorage.getItem(k) || "{}");
       } catch {}
       onlyNew.value = prefs?.onlyNew === true;
-      advance.value = prefs?.advance === true;
+      advance.value = prefs?.advance !== false;
     },
     { immediate: true },
   );

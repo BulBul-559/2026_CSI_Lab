@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
-test("统一建档、锁定、追加 Tx、管理任务与整组回收预检", async ({
+test("统一建档、锁定、追加 BS、管理任务与整组回收预检", async ({
   page,
 }, info) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
@@ -149,8 +149,8 @@ test("统一建档、锁定、追加 Tx、管理任务与整组回收预检", as
   await expect(record).toContainText("三点对照");
   await page.setViewportSize({ width: 375, height: 812 });
   await click("回收", record);
-  await expect(warning).toContainText("7 个接收点");
-  await expect(warning).toContainText("3 个发射点");
+  await expect(warning).toContainText("7 个 UE 终端点");
+  await expect(warning).toContainText("3 个 BS 基站点");
   await expect(button("取消", warning)).toBeFocused();
   await click("取消", warning);
   await page.screenshot({ path: info.outputPath("phone-manage.png") });

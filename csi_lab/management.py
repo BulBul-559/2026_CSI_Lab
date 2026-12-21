@@ -26,7 +26,7 @@ FIELDS = (
     "p.project_id, p.name project_name",
     "j.job_id,j.name job_name,j.scene_version_id,v.revision_no scene_revision",
     "t.task_id,t.name task_name,t.channel,t.mode_id,x.code tx_code,t.tx_site_id",
-    "r.station_id,r.target_count,r.plan_version_id,ps.ordinal, (SELECT revision_no FROM plan_version pv WHERE pv.plan_version_id=r.plan_version_id) plan_revision,g.package_id,g.status,g.matched,g.triggered_at",
+    "r.station_id,r.leg,substr(r.leg,1,2) direction,r.target_count,r.plan_version_id,ps.ordinal, (SELECT revision_no FROM plan_version pv WHERE pv.plan_version_id=r.plan_version_id) plan_revision,g.package_id,g.status,g.matched,g.triggered_at",
     "l.code location_code,d.label device_label",
 )
 ITEM_ANNOTATIONS = """(SELECT group_concat(a.display_name||' · '||a.note,' | ' ORDER BY a.annotation_id)

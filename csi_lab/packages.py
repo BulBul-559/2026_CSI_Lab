@@ -44,6 +44,8 @@ def package_info(cx, key):
             )
         }
     )
+    result["leg"] = run["leg"]
+    result["direction"] = run["leg"][:2]
     result["items"] = [
         item_info(cx, i[0])
         for i in cx.execute(
@@ -72,7 +74,7 @@ def packages(
     with read(request) as (cx, _):
         result = rows(
             cx,
-            """SELECT p.*,r.target_count,r.station_id,r.plan_version_id,r.operator_id FROM visible_package p JOIN visible_run r USING(run_id)
+            """SELECT p.*,r.leg,substr(r.leg,1,2) direction,r.target_count,r.station_id,r.plan_version_id,r.operator_id FROM visible_package p JOIN visible_run r USING(run_id)
             WHERE (? IS NULL OR station_id=?) AND (? IS NULL OR status=?) AND (? IS NULL OR package_id<?)
             AND (? IS NULL OR plan_version_id=?) AND (? IS NULL OR operator_id=?)
             AND (? IS NULL OR EXISTS(SELECT 1 FROM visible_item i WHERE i.package_id=p.package_id AND i.device_id=?))

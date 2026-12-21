@@ -11,6 +11,7 @@ export type MapStation = {
   station_id: string;
   ordinal: number;
   required: boolean;
+  tx?: Site;
   rx: (Site & { role: string })[];
 };
 export const statuses = {

@@ -10,7 +10,15 @@ import {
   SlidersHorizontal,
 } from "lucide-vue-next";
 import { api, action, busy, error, allPages } from "./api";
-import type { Task, Plan, Stop, Device } from "./planning";
+import { openFieldQueue } from "./joint";
+import {
+  legs,
+  directionName,
+  type Task,
+  type Plan,
+  type Stop,
+  type Device,
+} from "./planning";
 import StationMap from "./StationMap.vue";
 import {
   statuses,
@@ -20,14 +28,23 @@ import {
 } from "./mapModel";
 const props = defineProps<{
   task: Task;
+  jobId: string;
   devices: Device[];
   refresh: () => Promise<void>;
 }>();
 const root = "tasks/" + props.task.task_id + "/";
 const { data: inventory } = useInventory();
-const connections = computed(() => inspect(props.task.radio, inventory.value));
+const queued = computed(() => (props.task.radio.direction || "DL") !== "DL");
+const stages = computed(() =>
+  legs(props.task.radio, props.task.radio.direction),
+);
+const connections = computed(() =>
+  stages.value.map((leg) => inspect(leg, inventory.value)),
+);
 function connection(id: string) {
-  const link = connections.value.links.get(id);
+  const link = connections.value
+    .flatMap((v) => [v.links.get(id)])
+    .find(Boolean);
   if (link)
     return (
       link.node_name +
@@ -65,7 +82,20 @@ const progressPercent = computed(() =>
 );
 function startField() {
   const first = remaining.value[0];
-  if (active.value && first) location.hash = "station/" + first.station_id;
+  if (!active.value || !first) return;
+  if (queued.value) startQueue();
+  else location.hash = "station/" + first.station_id;
+}
+function startQueue(station?: Stop) {
+  action(() =>
+    openFieldQueue(
+      props.jobId,
+      props.task.task_id,
+      station?.station_id,
+      advance.value,
+      !station || status.value[station.ordinal] !== "accepted",
+    ),
+  );
 }
 const reason = ref(""),
   target = ref<Stop>(),
@@ -261,14 +291,14 @@ function revise() {
     </div>
     <div class="setup">
       <div>
-        <h3><Radio />收发配置</h3>
+        <h3><Radio />收发配置 · {{ directionName(task.radio.direction) }}</h3>
         <div class="equipment">
-          <b>Tx</b
+          <b>BS</b
           ><strong>{{ label(task.radio.tx_device_id) }} · {{ txCode }}</strong
           ><span>{{ connection(task.radio.tx_device_id) }}</span>
         </div>
         <div class="equipment" v-for="r in task.radio.rx" :key="r.role">
-          <b>Rx {{ r.role }}</b
+          <b>UE {{ r.role }}</b
           ><strong>{{ label(r.device_id) }}</strong
           ><span
             >{{ r.movement === "fixed" ? "固定" : "移动" }} ·
@@ -294,14 +324,21 @@ function revise() {
           >
         </div>
         <div class="param">
-          <span>目标</span
+          <span>每组</span
           ><strong
             >{{ task.capture.target_count }}
-            {{ task.radio.rx.length > 1 ? "对" : "包" }} · 静置
+            {{ task.radio.rx.length > 1 && !queued ? "对" : "包" }} · 静置
             {{ task.capture.settle_ms / 1000 }} s</strong
           >
         </div>
       </div>
+    </div>
+    <div class="flow" v-if="queued">
+      <b>每站 {{ stages.length }} 组</b>
+      <span v-for="(leg, i) in stages" :key="leg.label" class="stamp"
+        >{{ i + 1 }} · {{ leg.label }}</span
+      >
+      <small>按序回传，逐组复核。开始现场采集时只安排缺失和待复采组。</small>
     </div>
     <p v-if="plan.reason !== 'initial'">{{ plan.reason }}</p>
     <div class="execution" v-if="active && count">
@@ -403,16 +440,33 @@ function revise() {
         >{{ statuses[status[v.ordinal] || "unvisited"].title }}</small
       >
       <div v-for="p in v.rx" :key="p.role">
-        <b>{{ p.role }} · {{ p.code }}</b
+        <b>UE {{ p.role }} · {{ p.code }}</b
         ><br /><small>{{ p.xyz_m.join(" / ") }} m</small>
       </div>
       <p>{{ v.instruction }} {{ v.skip_reason }}</p>
       <span class="grow" />
+      <button
+        v-if="
+          active &&
+          !v.skip_reason &&
+          queued &&
+          !['pending', 'running'].includes(status[v.ordinal] || '')
+        "
+        :disabled="busy"
+        class="link"
+        @click="startQueue(v)"
+      >
+        {{ status[v.ordinal] === "accepted" ? "复采本站" : "进入采集" }}
+      </button>
       <a
-        v-if="active && !v.skip_reason"
+        v-if="
+          active &&
+          !v.skip_reason &&
+          (!queued || (status[v.ordinal] && status[v.ordinal] !== 'unvisited'))
+        "
         class="launch"
         :href="'#station/' + v.station_id"
-        >进入采集</a
+        >{{ queued ? "查看记录" : "进入采集" }}</a
       >
       <button
         v-if="active"

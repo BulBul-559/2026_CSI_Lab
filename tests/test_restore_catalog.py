@@ -76,7 +76,7 @@ def test_restore_retained_capture_and_frozen_publication(tmp_path):
     assert manifest in report["files"] and f"exports/{rid}.h5" in report["files"]
     restored = tmp_path / "copy"
     proof = run(backup, restored)
-    assert proof["from"] == 16 and proof["reopened"]
+    assert proof["from"] == 17 and proof["reopened"]
     keys = proof["primary_keys"]
     assert keys["recycle"] == keys["data_protection"] == keys["selection"] == 1
     assert keys["hidden"] >= 4

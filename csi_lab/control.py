@@ -12,7 +12,7 @@ from . import joint_lock, wiring
 from .http import Body, Change, Label, command, find, match, read, require
 from .inventory import LEASE, bind_paths, owners, stable_links
 from .plans import detail_task, editable
-from .radio import Capture, Devices, Option, normalize
+from .radio import Capture, Devices, Option, legs, normalize, runtime_radio
 from .recording import active_run, require_controller, run_info
 from .store import digest, emit, encode, now, one, rows, uid
 from .trial import TARGET
@@ -22,6 +22,7 @@ WEB_LEASE = 16000
 
 
 class Open(Body):
+    leg: Label | None = None
     wiring_id: Label | None = None
     confirmed_path: Label | None = None
     task_id: Label | None = None
@@ -74,7 +75,15 @@ def preset(cx, data, epoch, *, default_target=1):
             "请先核对已发布计划与版本",
         )
         target = task["capture"]["target_count"]
-        planned = task["radio"]
+        plan = task["radio"]
+        groups = legs(plan)
+        require(
+            data.leg or len(groups) == 1,
+            422,
+            "LEG_REQUIRED",
+            "请从采集队列选择本站收发组",
+        )
+        planned = runtime_radio(plan, data.leg or groups[0])
         requested = data.connection_paths or {}
     else:
         require(

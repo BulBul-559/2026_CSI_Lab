@@ -11,7 +11,7 @@ from .geometry import XYZ
 from .http import Body, Change, Label, command, find, match, read, require
 from .inventory import compatible
 from .plans import detail_task, editable, station_info
-from .radio import Capture
+from .radio import Capture, runtime_radio
 from .store import emit, encode, now, one, rows, uid
 
 router = APIRouter()
@@ -129,6 +129,10 @@ def checked_station(cx, key, plan_id, session_id, generation, attempt_id=None):
     task = detail_task(cx, station["task_id"])
     editable(cx, find(cx, "job", task["job_id"])["scene_version_id"])
     session = find(cx, "session", session_id)
+    actual = json.loads(session["config"])
+    planned = runtime_radio(task["radio"], actual.get("leg", "DL"))
+    if "leg" not in actual and task["radio"].get("direction", "DL") == "DL":
+        actual.update(direction=actual.get("direction", "DL"), leg="DL")
     if session["lease_until"]:
         from .control import unavailable
 
@@ -137,7 +141,7 @@ def checked_station(cx, key, plan_id, session_id, generation, attempt_id=None):
         session["state"] == "ready"
         and session["generation"] == generation
         and task["task_id"] == session["task_id"]
-        and compatible(task["radio"], json.loads(session["config"])),
+        and compatible(planned, actual),
         409,
         "SESSION_CHANGED",
         "请核对当前会话、设备与任务",
@@ -211,6 +215,22 @@ def check(cx, key, data, attempt_id=None, *, client_id=None):
             for r in arrival.rx
         ],
     }
+    config = json.loads(session["config"])
+    by_role = {r["role"]: r for r in task["radio"]["rx"]}
+    participants = {r["role"] for r in config["rx"]}
+    positions["rx"] = [p for p in positions["rx"] if p["role"] in participants]
+    bs = {**positions["tx"], "device_id": task["tx_device_id"], "scene_role": "BS"}
+    ues = [
+        {**p, "device_id": by_role[p["role"]]["device_id"], "scene_role": "UE"}
+        for p in positions["rx"]
+    ]
+    up = config.get("direction", "DL") == "UL"
+    positions.update(
+        direction=config.get("direction", "DL"),
+        leg=config.get("leg", "DL"),
+        physical_tx=ues[0] if up else bs,
+        physical_rx=[bs] if up else ues,
+    )
     return {
         "version": station["version"],
         "arrival": positions,
@@ -230,7 +250,7 @@ def create_run(cx, who, key, data, result):
     stamp = now()
     cx.execute(
         """INSERT INTO run(run_id,session_id,plan_version_id,station_id,operator_id,client_id,state,arrival,
-        settle_ms,target_count,previous_package_id,reason,created_at,updated_at) VALUES (?,?,?,?,?,?,'settling',?,?,?,?,?,?,?)""",
+        settle_ms,target_count,previous_package_id,reason,created_at,updated_at,leg) VALUES (?,?,?,?,?,?,'settling',?,?,?,?,?,?,?,?)""",
         (
             run,
             data.session_id,
@@ -249,6 +269,7 @@ def create_run(cx, who, key, data, result):
             data.reason,
             stamp,
             stamp,
+            result["arrival"]["leg"],
         ),
     )
     cx.execute(
@@ -293,7 +314,7 @@ def release(cx, key, generation):
     """Caller has verified all prepared replies. Outbound listen commands share this transaction."""
     run = find(cx, "run", key)
     attempt = one(cx, "SELECT attempt_id FROM queue_attempt WHERE run_id=?", key)
-    station, task, _ = checked_station(
+    station, _task, _ = checked_station(
         cx,
         run["station_id"],
         run["plan_version_id"],
@@ -309,8 +330,12 @@ def release(cx, key, generation):
         "INSERT INTO package(package_id,run_id,previous_package_id,status,triggered_at) VALUES(?,?,?,'collecting',?)",
         (pid, key, run["previous_package_id"], stamp),
     )
-    devices = {r["role"]: r["device_id"] for r in task["radio"]["rx"]}
-    for p in json.loads(run["arrival"])["rx"]:
+    config = json.loads(find(cx, "session", run["session_id"])["config"])
+    devices = {r["role"]: r["device_id"] for r in config["rx"]}
+    arrival = json.loads(run["arrival"])
+    for p in arrival["rx"]:
+        if arrival.get("direction") == "UL":
+            p = {**p, "receiver": arrival["physical_rx"][0]}
         cx.execute(
             "INSERT INTO item(item_id,package_id,device_id,role,location_id,placement) VALUES(?,?,?,?,?,?)",
             (uid(), pid, devices[p["role"]], p["role"], p["location_id"], encode(p)),

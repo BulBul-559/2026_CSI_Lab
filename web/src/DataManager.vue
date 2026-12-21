@@ -340,7 +340,12 @@ function info(r: CatalogRow) {
       if (!r.radio) return [r.job_name, r.tx_code, "无射频配置"].join(" · ");
       return [
         r.job_name,
-        r.tx_code,
+        "BS " + r.tx_code,
+        r.radio.direction === "BOTH"
+          ? "双向"
+          : r.radio.direction === "UL"
+            ? "上行"
+            : "下行",
         "CH " + r.radio.channel,
         r.radio.phy,
         r.radio.period_us / 1000 + " ms",
@@ -350,6 +355,7 @@ function info(r: CatalogRow) {
       return [
         r.job_name,
         r.task_name || r.tx_code,
+        r.direction === "UL" ? "上行 · UE " + r.leg?.slice(3) : "下行",
         "计划 V" + r.plan_revision,
         "第 " + r.ordinal + " 站",
         new Date(r.triggered_at).toLocaleString("zh-CN", { hour12: false }),

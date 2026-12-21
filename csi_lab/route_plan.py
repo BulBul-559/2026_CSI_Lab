@@ -11,6 +11,7 @@ from pydantic import Field
 from .geometry import XYZ
 from .http import Body, Label, find, require
 from .plans import detail_task, editable, station_rows
+from .radio import legs, runtime_radio
 from .store import digest, encode, rows
 
 
@@ -35,7 +36,7 @@ def station_status(cx, job_id):
         for s in rows(
             cx,
             """SELECT r.station_id,
-        max(p.status='accepted') AS accepted,max(p.status='pending_review') AS pending,
+        json_group_array(DISTINCT r.leg) FILTER(WHERE p.status='accepted') AS accepted,max(p.status='pending_review') AS pending,
         max(r.state IN ('settling','arming','recording','draining','finalizing')) AS busy,
         max(p.package_id) AS latest
         FROM visible_task t JOIN visible_station s USING(task_id) JOIN visible_run r USING(station_id)
@@ -230,6 +231,12 @@ def preview(cx, job_id, scope):
                     continue
                 selected.remove(sid)
             st = status.get(sid, {})
+            needed = [
+                leg
+                for leg in legs(t["radio"])
+                if not scope.gaps_only
+                or leg not in json.loads(st.get("accepted", "[]"))
+            ]
             skip = next(
                 (
                     name
@@ -238,7 +245,7 @@ def preview(cx, job_id, scope):
                         ("active", st.get("busy")),
                         ("pending", st.get("pending")),
                         ("optional", scope.gaps_only and not s["required"]),
-                        ("accepted", scope.gaps_only and st.get("accepted")),
+                        ("accepted", not needed),
                     ]
                     if yes
                 ),
@@ -256,6 +263,7 @@ def preview(cx, job_id, scope):
             visit["lines"].append(
                 {
                     "task_id": task_id,
+                    "legs": needed,
                     "plan_version_id": s["plan_version_id"],
                     "station_id": sid,
                     "station_no": s["ordinal"],
@@ -279,9 +287,13 @@ def preview(cx, job_id, scope):
             if before.get(p["device_id"]) != p["xyz_m"]
         ]
         before = coords(v)
+        expanded = []
         for line in v["lines"]:
             t = tasks[line["task_id"]]
-            changes.append((t["radio"], t["capture"]))
+            for leg in line.pop("legs"):
+                expanded.append({**line, "leg": leg})
+                changes.append((runtime_radio(t["radio"], leg), t["capture"]))
+        v["lines"] = expanded
     data = {
         "job_id": job_id,
         "plans": tasks,

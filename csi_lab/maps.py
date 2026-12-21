@@ -1,8 +1,11 @@
 """Read-only map for an immutable plan, with independently refreshed progress."""
 
+import json
+
 from fastapi import APIRouter, Query, Request
 
 from .http import find, read
+from .radio import legs
 from .scenes import unpack_scene
 from .store import one
 
@@ -43,18 +46,23 @@ def _layout(cx, plan_id, task):
 
 
 def _progress(cx, plan_id):
+    task = find(cx, "task", find(cx, "plan_version", plan_id)["task_id"])
+    expected = len(legs(json.loads(task["radio"])))
     # A repeat may temporarily change the marker, never its passed credit.
     state = {}
     required = completed = 0
     for visit in cx.execute(
         """SELECT p.ordinal,p.required,s.skip_reason,s.first_triggered_at,
                   max(r.state IN ('settling','arming','recording','draining','finalizing')) AS running,
-                  max(g.status='accepted') AS done,
+                  count(DISTINCT r.leg) FILTER (WHERE g.status='accepted')=? AS done,
                   max(g.status='pending_review') AS pending
            FROM plan_station p JOIN visible_station s USING(station_id)
            LEFT JOIN visible_run r USING(station_id) LEFT JOIN visible_package g USING(run_id)
            WHERE p.plan_version_id=? GROUP BY p.ordinal""",
-        (plan_id,),
+        (
+            expected,
+            plan_id,
+        ),
     ):
         if visit["required"]:
             required += 1

@@ -25,6 +25,9 @@ function setting(name: string, fallback = false) {
   });
   return flag;
 }
+export function mapGuide() {
+  return setting("mapGuide", true);
+}
 export function fieldMode() {
   return setting("simple", false);
 }

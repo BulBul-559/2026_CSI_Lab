@@ -105,7 +105,7 @@ function enterPlan() {
     const view = await room.value?.snapshot();
     if (!view) throw Error("点位列表仍在加载，请稍后再试。");
     if (!view.tx || !view.rx)
-      throw Error("请先保存至少一个发射点和一个接收点。");
+      throw Error("请先保存至少一个 BS 基站点和一个 UE 终端点。");
     if (view.drafts)
       throw Error("还有未保存的预览点，请先保存或移除后再锁定。");
     lock.value = view;
@@ -406,7 +406,7 @@ function addPerson() {
           </g>
         </svg>
         <h2>从空间位置到信道样本</h2>
-        <p>在同一个场景里规划发射位置和接收点列。</p>
+        <p>在同一个场景里规划 BS 基站位置和 UE 终端点列。</p>
       </div>
       <form @submit.prevent="enter" class="login stack">
         <div class="stamp"><Cable /> 连接工作台</div>
@@ -677,9 +677,12 @@ function addPerson() {
   <div v-if="lock" class="overlay">
     <section class="dialog stack" role="dialog" aria-label="确认点位规划">
       <h2 class="row"><LockKeyhole />锁定「{{ currentJob?.name }}」的点位？</h2>
-      <div class="stamp">{{ lock.tx }} 个发射点 · {{ lock.rx }} 个接收点</div>
+      <div class="stamp">
+        {{ lock.tx }} 个 BS 基站点 · {{ lock.rx }} 个 UE 终端点
+      </div>
       <p>
-        进入采集计划后，所有点位和顺序都只能浏览，即使删除全部任务也不能解锁。之后仍可为已有发射点追加任务。
+        进入采集计划后，所有点位和顺序都只能浏览，即使删除全部任务也不能解锁。之后仍可为已有
+        BS 基站点追加任务。
       </p>
       <p v-if="!currentJob?.independent_layout">
         此旧版布局由同一场景的多个 Job 共用，锁定对它们同时生效。

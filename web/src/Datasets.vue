@@ -73,6 +73,11 @@ const rounds = ref<Record<string, number>>({}),
 const partial = computed(
   () => !!(validated.value?.missing_cells || validated.value?.missing_stations),
 );
+const unit = computed(() =>
+  matrix.value?.groups.some((g: any) => g.config.direction === "UL")
+    ? "组"
+    : "站",
+);
 const labels: Record<string, string> = {
   ready: "已发布",
   cancelled: "已取消",
@@ -85,6 +90,12 @@ const plans = computed(() =>
     spec.value.plan_version_ids.includes(t.active_plan_version_id!),
   ),
 );
+function direction(value?: string) {
+  return value === "UL" ? "上行 UL" : value === "BOTH" ? "双向" : "下行 DL";
+}
+function slot(value: { direction: string; roles: string[] }) {
+  return direction(value.direction) + " · UE " + value.roles.join(" + ");
+}
 const roles = computed(
   () =>
     plans.value[0]?.radio.rx
@@ -338,7 +349,7 @@ function stage(i: number) {
               /></label>
               <label
                 >组织方式<select v-model="spec.layout">
-                  <option value="by_rx_tx">按点位聚合分时 Tx</option>
+                  <option value="by_rx_tx">UE 点位 × BS</option>
                   <option value="independent">独立链路</option>
                 </select></label
               >
@@ -352,27 +363,31 @@ function stage(i: number) {
                   v-model="spec.plan_version_ids"
                   :value="t.active_plan_version_id"
                   @change="fixRoles"
-                />{{ t.job }} · {{ tx[t.tx_site_id] }}
+                />{{ t.job }} · BS {{ tx[t.tx_site_id] }} ·
+                {{ direction(t.radio.direction) }}
                 <b>{{ t.radio.phy }} · CH {{ t.radio.channel }}</b>
                 <small
-                  >{{ t.radio.rx.map((r) => r.role).join(" + ") }} ·
+                  >UE {{ t.radio.rx.map((r) => r.role).join(" + ") }} ·
                   {{ t.capture.target_count }}
-                  {{ t.radio.rx.length > 1 ? "对" : "包" }} ·
-                  {{ t.task_id.slice(-6) }}</small
+                  {{
+                    t.radio.rx.length === 1 || t.radio.direction === "UL"
+                      ? "包 / 组"
+                      : t.radio.direction === "BOTH"
+                        ? "对（下行）或包（每个上行组）"
+                        : "对"
+                  }}
+                  · {{ t.task_id.slice(-6) }}</small
                 ></label
               >
             </div>
             <div v-if="plans.length" class="fields">
               <label
-                >目标位置取自<select
-                  v-model="spec.target_role"
-                  @change="target"
-                >
+                >目标 UE<select v-model="spec.target_role" @change="target">
                   <option v-for="r in roles">{{ r }}</option>
                 </select></label
               >
               <div>
-                <b>导出链路</b>
+                <b>导出 UE 链路</b>
                 <div class="row">
                   <label class="tick" v-for="r in roles"
                     ><input
@@ -387,7 +402,7 @@ function stage(i: number) {
             </div>
             <details>
               <summary>
-                限定目标点 · {{ spec.location_ids.length || "全部" }}
+                限定 UE 点位 · {{ spec.location_ids.length || "全部" }}
               </summary>
               <select aria-label="目标点" multiple v-model="spec.location_ids">
                 <option v-for="s in sites" :value="s.location_id">
@@ -395,7 +410,7 @@ function stage(i: number) {
                 </option></select
               ><button @click="spec.location_ids = []">使用计划所有点</button>
             </details>
-            <h3>共同事件窗口</h3>
+            <h3>录制窗口</h3>
             <div class="fields">
               <label
                 >帧策略<select v-model="recipe.strategy">
@@ -432,6 +447,7 @@ function stage(i: number) {
             <CalibrationCard
               v-if="plans.length"
               :tasks="plans.map((t) => t.task_id)"
+              :roles="spec.roles"
               :enabled="recipe.processing.template"
               @compatible="templateOK = $event"
             />
@@ -439,8 +455,8 @@ function stage(i: number) {
               请取消补偿或拆分为支持的配置后再保存。
             </p>
             <p>
-              分时 Tx
-              不具备相位相干性。去斜率会移除线性传播时延，模板可能包含参考环境多径。{{
+              上下行自动分组。下行按目标 UE 的位置聚合同包记录，上行按每个 UE
+              的实际发射点分别入选。分时测量不具备相位相干性。去斜率会移除线性传播时延，模板可能包含参考环境多径。{{
                 recipe.strategy === "mean" && !recipe.processing.align
                   ? "未对齐时复数均值可能相消。"
                   : ""
@@ -463,7 +479,7 @@ function stage(i: number) {
           <template v-if="phase === 1">
             <div class="row">
               <select aria-label="选样规则" v-model="mode">
-                <option value="latest">每站最新通过</option>
+                <option value="latest">每站各组最新通过</option>
                 <option value="all">全部通过记录</option>
                 <option value="manual">手动指定轮次</option>
               </select>
@@ -486,7 +502,7 @@ function stage(i: number) {
               </button>
             </div>
             <p>
-              批量规则作用于整个草稿。筛选仅影响列表。不同 Tx
+              批量规则作用于整个草稿。筛选仅影响列表。不同 BS
               的复测请手动指定同一位置的对应轮次。
             </p>
             <div v-if="candidates">
@@ -502,7 +518,9 @@ function stage(i: number) {
                       ? delete rounds[c.package_id]
                       : (rounds[c.package_id] = 1)
                   "
-                /><strong>{{ c.code }} · {{ tx[c.tx_site_id] }}</strong
+                /><strong
+                  >{{ slot(c) }} · {{ c.code }} · BS
+                  {{ tx[c.tx_site_id] }}</strong
                 ><small
                   >{{ new Date(c.triggered_at).toLocaleString() }} ·
                   {{ c.package_id.slice(-7) }}</small
@@ -558,9 +576,9 @@ function stage(i: number) {
           </template>
           <template v-else-if="matrix">
             <div class="row">
-              <b>必采站 {{ matrix.covered }} / {{ matrix.required }}</b
+              <b>必采{{ unit }} {{ matrix.covered }} / {{ matrix.required }}</b
               ><span
-                >缺 {{ matrix.missing_stations }} 站 ·
+                >缺 {{ matrix.missing_stations }} {{ unit }} ·
                 {{ matrix.missing_cells }} 个空单元</span
               ><span class="grow" /><small
                 >估计
@@ -569,15 +587,17 @@ function stage(i: number) {
             </div>
             <progress :max="matrix.required || 1" :value="matrix.covered" />
             <div class="line row" v-for="g in matrix.groups">
-              <b>CH {{ g.config.channel }} · {{ g.config.phy }}</b
-              ><small>{{ g.axes.join(" × ") }}</small
+              <b
+                >{{ direction(g.config.direction) }} · CH
+                {{ g.config.channel }} · {{ g.config.phy }}</b
+              ><small>{{ g.scene_axes.join(" × ") }}</small
               ><span class="grow" /><strong>{{ g.shape.join(" × ") }}</strong>
             </div>
             <details>
               <summary>核对来源和缺口</summary>
               <div class="line row" v-for="c in matrix.items">
-                {{ c.code }} · {{ tx[c.tx_site_id] }} · 第 {{ c.round_no }} 轮
-                <small>{{ c.package_id }}</small><button
+                {{ slot(c) }} · {{ c.code }} · BS {{ tx[c.tx_site_id] }} · 第
+                {{ c.round_no }} 轮 <small>{{ c.package_id }}</small><button
                   @click="action(() => display(c))"
                 >
                   对照频响
@@ -594,11 +614,18 @@ function stage(i: number) {
                   /></div
               ></template>
               <p v-for="c in matrix.station_gaps">
-                {{ c.code }} · {{ tx[c.tx_site_id] }} · 第
+                {{ slot(c) }} · {{ c.code }} · BS {{ tx[c.tx_site_id] }} · 第
                 {{ c.ordinal }} 站未覆盖
               </p>
               <p v-for="c in matrix.cell_gaps">
-                缺单元 · {{ sites.find((s) => s.location_id === c[1])?.code }} ·
+                缺单元 ·
+                {{
+                  direction(
+                    matrix.groups.find((g: any) => g.group_id === c[0])?.config
+                      .direction,
+                  )
+                }}
+                · {{ sites.find((s) => s.location_id === c[1])?.code }} ·
                 {{ tx[c[3]] }} · 第 {{ c[2] }} 轮
               </p>
               <button

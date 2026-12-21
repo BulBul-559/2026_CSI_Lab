@@ -19,7 +19,13 @@ import {
   type Scene,
   type Site,
 } from "./api";
-import type { Device, Job, Task, Capabilities } from "./planning";
+import {
+  directionName,
+  type Device,
+  type Job,
+  type Task,
+  type Capabilities,
+} from "./planning";
 import TaskSettings from "./TaskSettings.vue";
 import JobEditor from "./JobEditor.vue";
 import MatrixEditor from "./MatrixEditor.vue";
@@ -162,7 +168,7 @@ onMounted(() => init().catch((e) => (error.value = e.message)));
     <p v-if="!ready || !capabilities">读取计划…</p>
     <section v-else-if="!tx.length || !sites.length" class="empty">
       <Layers3 />
-      <h2>请先在点位规划中保存发射点和接收点</h2>
+      <h2>请先在点位规划中保存 BS 基站点和 UE 终端点</h2>
     </section>
     <JobEditor
       v-else-if="!job || !configured || editing"
@@ -204,10 +210,11 @@ onMounted(() => init().catch((e) => (error.value = e.message)));
           :disabled="busy"
         >
           <span
-            ><strong v-if="t.name">{{ t.name }}<br /></strong
-            >{{ tx.find((p) => p.tx_site_id === t.tx_site_id)?.code }} · CH
+            ><strong v-if="t.name">{{ t.name }}<br /></strong>BS
+            {{ tx.find((p) => p.tx_site_id === t.tx_site_id)?.code }} · CH
             {{ t.radio.channel }} · {{ t.radio.phy }}<br /><small
-              >组合 {{ Number(t.combination.split(".")[2]) + 1 }} ·
+              >{{ directionName(t.radio.direction) }} · 组合
+              {{ Number(t.combination.split(".")[2]) + 1 }} ·
               {{ t.active_plan_version_id ? "已发布" : "草稿" }}</small
             ></span
           ><span class="grow" /><ChevronRight />
@@ -215,8 +222,8 @@ onMounted(() => init().catch((e) => (error.value = e.message)));
       </aside>
       <div v-if="!task" class="stack">
         <section v-if="extraTx.length" class="paper stack">
-          <h2>追加发射点</h2>
-          <p>勾选尚未纳入采集计划的发射点。已有任务和采集记录保持不变。</p>
+          <h2>追加 BS 基站点</h2>
+          <p>勾选尚未纳入采集计划的 BS 基站点。已有任务和采集记录保持不变。</p>
           <div class="flow">
             <label class="inline" v-for="p in extraTx" :key="p.tx_site_id"
               ><input
@@ -272,6 +279,7 @@ onMounted(() => init().catch((e) => (error.value = e.message)));
         <StationTable
           :key="task.task_id + task.version"
           :task="task"
+          :job-id="job.job_id"
           :devices="devices"
           :refresh="refresh"
         />

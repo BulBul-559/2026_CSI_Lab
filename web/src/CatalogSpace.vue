@@ -186,7 +186,7 @@ const points = computed(() =>
   }),
 );
 const labels = computed(() => [
-  ...(tx.value ? [toSite(tx.value, "Tx · " + tx.value.code, txColor)] : []),
+  ...(tx.value ? [toSite(tx.value, "BS · " + tx.value.code, txColor)] : []),
   ...(active.value
     ? [toSite(active.value, active.value.code, "var(--map-pick)")]
     : []),
@@ -211,7 +211,8 @@ function row(h: History): RecordItem {
         }}</b
       >
       <span
-        >Tx {{ item.tx_code }} · Rx {{ item.role }} · CH {{ item.channel }} ·
+        >{{ item.direction === "UL" ? "上行" : "下行" }} · BS
+        {{ item.tx_code }} · UE {{ item.role }} · CH {{ item.channel }} ·
         {{ item.phy }} · {{ item.ltf }} · Z {{ item.z }} m</span
       >
       <span class="grow" /><select aria-label="空间指标" v-model="chosen">
@@ -259,9 +260,9 @@ function row(h: History): RecordItem {
           · {{ data.scope.location_code }} · Item {{ data.scope.id.slice(-6) }}
         </button>
         <label
-          >接收点
+          >UE 点
           <select
-            aria-label="接收点"
+            aria-label="UE 点"
             :value="location"
             @change="choose(($event.target as HTMLSelectElement).value)"
           >

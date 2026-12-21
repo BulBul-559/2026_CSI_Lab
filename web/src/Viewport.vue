@@ -19,11 +19,14 @@ const props = withDefaults(
     pickNames?: string[];
     marked?: Site[];
     labels?: MapLabel[];
+    neighbours?: { xyz_m: XYZ; code: string; kind: "previous" | "next" }[];
     paths?: { points: XYZ[]; color: string }[];
     selected?: Site;
     height?: number;
     surface?: boolean;
     mode?: string;
+    externalControls?: boolean;
+    overhead?: boolean;
   }>(),
   {
     sites: () => [],
@@ -37,6 +40,9 @@ const props = withDefaults(
     mode: "inspect",
   },
 );
+const guides = shallowRef<
+  { x: number; y: number; code: string; kind: string }[]
+>([]);
 const pins = shallowRef<
   (MapLabel & { x: number; y: number; dy: number; dx: number; width: number })[]
 >([]);
@@ -45,7 +51,7 @@ const host = ref<HTMLDivElement>(),
   toolbar = ref<HTMLDivElement>(),
   hint = ref(""),
   ready = ref(false),
-  top = ref(false);
+  top = ref(props.overhead);
 const world = new T.Scene(),
   camera = new T.OrthographicCamera(-8, 8, 6, -6, 0.01, 10000);
 const group = new T.Group(),
@@ -110,10 +116,21 @@ function render() {
   }
   const drawn: typeof pins.value = [];
   const { clientWidth: w, clientHeight: h } = renderer.domElement;
+  guides.value = (props.neighbours ?? []).flatMap(({ xyz_m, code, kind }) => {
+    const p = vector(xyz_m).project(camera);
+    return Math.abs(p.x) <= 1 && Math.abs(p.y) <= 1
+      ? [{ x: ((1 + p.x) * w) / 2, y: ((1 - p.y) * h) / 2, code, kind }]
+      : [];
+  });
   const bar = toolbar.value;
   const barRight = bar ? bar.offsetLeft + bar.offsetWidth + 4 : 0;
   const barBottom = bar ? bar.offsetTop + bar.offsetHeight + 13 : 0;
-  const labelBottom = h - (props.mode === "inspect" ? 40 : 12);
+  const labelBottom =
+    h - (props.externalControls ? 12 : props.mode === "inspect" ? 40 : 12);
+  const offsets = Array.from(
+    { length: Math.ceil(h / 24) },
+    (_, i) => (i % 2 === 0 ? -1 : 1) * (21 + 24 * Math.floor(i / 2)),
+  );
   for (const label of labels) {
     const p = vector(label.xyz_m).project(camera);
     if (Math.abs(p.x) > 1 || Math.abs(p.y) > 1) continue;
@@ -126,7 +143,7 @@ function render() {
     const avoidBar = anchor - width / 2 < barRight;
     let dy =
       Math.min(labelBottom, Math.max(avoidBar ? barBottom : 12, y - 21)) - y;
-    for (const offset of [-21, 21, -45, 45, -69, 69, 93]) {
+    for (const offset of offsets) {
       if (y + offset < 12 || y + offset > labelBottom) continue;
       if (avoidBar && y + offset < barBottom) continue;
       if (
@@ -153,7 +170,8 @@ function resize() {
   const height = el.clientHeight;
   const unit = Math.max(
     extent.x / Math.max(width - 92, width * 0.6),
-    extent.y / Math.max(height - 118, height * 0.52),
+    extent.y /
+      Math.max(height - (props.externalControls ? 70 : 118), height * 0.52),
   );
   camera.top = (height * unit) / 2;
   camera.bottom = -camera.top;
@@ -169,6 +187,10 @@ function fit(overhead = false) {
   for (const item of [...props.sites, ...props.tx, ...props.draft])
     bounds.expandByPoint(vector(item.xyz_m));
   for (const p of props.picks) bounds.expandByPoint(vector(p));
+  if (props.externalControls) {
+    for (const p of [...props.labels, ...(props.neighbours ?? [])])
+      bounds.expandByPoint(vector(p.xyz_m));
+  }
   if (!bounds.isEmpty()) {
     bounds.getCenter(centre);
     const size = bounds.getSize(new T.Vector3());
@@ -318,7 +340,7 @@ watch(() => props.marked, highlight);
 watch(() => [props.picks, props.pickNames, props.draft, props.selected], plot, {
   deep: true,
 });
-watch(() => props.labels, render);
+watch(() => [props.labels, props.neighbours], render);
 async function model() {
   const { registration, model_asset_id } = props.scene;
   if (!model_asset_id || !registration) return;
@@ -443,10 +465,10 @@ onMounted(async () => {
     world.add(grid);
     observer = new ResizeObserver(resize);
     observer.observe(host.value!);
-    fit();
+    fit(top.value);
     await model();
     if (!disposed) {
-      fit();
+      fit(top.value);
       ready.value = true;
     }
   } catch (e) {
@@ -461,7 +483,7 @@ onBeforeUnmount(() => {
   drop(world);
   renderer?.dispose();
 });
-defineExpose({ fit, fitCurrent: () => fit(top.value) });
+defineExpose({ top, fit, fitCurrent: () => fit(top.value) });
 </script>
 <template>
   <div
@@ -472,6 +494,34 @@ defineExpose({ fit, fitCurrent: () => fit(top.value) });
     @pointerup="clicked"
   >
     <svg class="pinLinks" aria-hidden="true" v-if="pins.length">
+      <g
+        v-for="(p, i) in guides"
+        :key="p.kind + i"
+        :class="p.kind"
+        :transform="'translate(' + p.x + ' ' + p.y + ')'"
+      >
+        <title>
+          {{ p.kind === "previous" ? "上一站" : "下一站" }} · {{ p.code }}
+        </title>
+        <circle
+          v-if="p.kind === 'previous'"
+          r="5.5"
+          fill="var(--panel)"
+          stroke="var(--map-alt)"
+          stroke-width="3"
+        />
+        <rect
+          v-else
+          x="-5"
+          y="-5"
+          width="10"
+          height="10"
+          rx="2"
+          fill="var(--map-pick)"
+          stroke="var(--panel)"
+          stroke-width="1.5"
+        />
+      </g>
       <g v-for="(p, i) in pins" :key="i">
         <line
           :x1="p.x"
@@ -504,7 +554,13 @@ defineExpose({ fit, fitCurrent: () => fit(top.value) });
     >
       {{ p.text }}
     </div>
-    <div class="floating tools" ref="toolbar" @pointerdown.stop @pointerup.stop>
+    <div
+      v-if="!externalControls"
+      class="floating tools"
+      ref="toolbar"
+      @pointerdown.stop
+      @pointerup.stop
+    >
       <button type="button" :class="{ on: !top }" @click="fit(false)">
         <Box />三维</button
       ><button type="button" :class="{ on: top }" @click="fit(true)">
@@ -515,9 +571,13 @@ defineExpose({ fit, fitCurrent: () => fit(top.value) });
     </div>
     <div v-if="hint" class="hint">{{ hint }}</div>
     <div v-if="mode !== 'inspect'" class="floating legend">
-      <span><i />Rx</span><span><i />Tx</span><span><i />待保存</span>
+      <span><i />UE</span><span><i />BS</span><span><i />待保存</span>
     </div>
-    <div class="xyz" :class="{ inspectAxis: mode === 'inspect' }">
+    <div
+      v-if="!externalControls"
+      class="xyz"
+      :class="{ inspectAxis: mode === 'inspect' }"
+    >
       <Move3D />X 北 · Y 东 · Z 上 <span>m</span>
     </div>
   </div>

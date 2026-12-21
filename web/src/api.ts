@@ -127,7 +127,7 @@ export function backFromField(fallback = "") {
       const { to, from } = JSON.parse(origin);
       if (
         to === location.hash &&
-        /^#(overview|coverage\/[\da-f-]{36})$/.test(from)
+        /^(?:#(?:overview|(?:coverage|station)\/[\da-f-]{36}))?$/.test(from)
       ) {
         location.hash = from;
         return;

@@ -24,6 +24,7 @@ class Filters(Body):
     package_id: str = ""
     plan_version_id: str = ""
     scene_version_id: str = ""
+    direction: Literal["", "DL", "UL"] = ""
     role: str = ""
     status: str = ""
     channel: int | None = None
@@ -125,6 +126,9 @@ WITH snapshots AS MATERIALIZED (
         i.version,g.version AS package_version,i.location_id,l.x,l.y,l.z,r.session_id,r.run_id,
         coalesce(d.alias,d.label) AS alias,d.physical_id,d.firmware_id,txd.label tx_label,txd.alias tx_alias,
         txd.device_id tx_device_id,txd.physical_id tx_physical_id,s.skip_reason,
+        t.tx_device_id bs_device_id,ue.device_id ue_device_id,bs.label bs_label,ue.label ue_label,
+        CASE WHEN r.leg='DL' THEN x.code ELSE l.code END signal_tx_code,
+        CASE WHEN r.leg='DL' THEN l.code ELSE x.code END signal_rx_code,
         json_extract(sd.mapping,'$.boot_id') AS boot_id,
         json_extract(t.radio,'$.phy') phy,t.center_hz,json_extract(t.radio,'$.ltf') ltf,
         rv.revision_no review_revision,rv.review_id,qq.algorithm,qq.quality_id,
@@ -136,7 +140,10 @@ WITH snapshots AS MATERIALIZED (
         {ITEM_ANNOTATIONS} AS annotations,
         coalesce(pub.template,'unknown') AS template,coalesce(pub.publications,'[]') AS publications
  FROM {" ".join(JOINS)}
- JOIN plan_version pv ON pv.plan_version_id=r.plan_version_id JOIN device txd ON txd.device_id=t.tx_device_id
+ JOIN plan_version pv ON pv.plan_version_id=r.plan_version_id JOIN device bs ON bs.device_id=t.tx_device_id
+ JOIN task_rx role_slot ON role_slot.task_id=t.task_id AND role_slot.role=i.role
+ JOIN device ue ON ue.device_id=role_slot.device_id
+ JOIN device txd ON txd.device_id=CASE WHEN r.leg='DL' THEN bs.device_id ELSE ue.device_id END
  LEFT JOIN session_device sd ON sd.session_id=r.session_id AND sd.device_id=i.device_id
  LEFT JOIN review rv ON rv.review_id=(SELECT review_id FROM review WHERE package_id=g.package_id ORDER BY revision_no DESC LIMIT 1)
  LEFT JOIN review_quality rq ON rq.review_id=rv.review_id AND rq.item_id=i.item_id
@@ -146,8 +153,8 @@ WITH snapshots AS MATERIALIZED (
  WHERE {{search}}
 ) """
 FIELDS_SEARCH = {
-    "tx": "tx_code tx_label tx_alias tx_device_id tx_physical_id",
-    "rx": "location_code role device_label alias",
+    "tx": "tx_code bs_label bs_device_id",
+    "rx": "location_code role ue_label ue_device_id",
     "batch": "run_id session_id boot_id",
     "device": "alias physical_id device_id firmware_id device_label tx_label tx_alias tx_device_id tx_physical_id",
 }
@@ -251,8 +258,9 @@ def space(request: Request, data: Space):
             + """SELECT id,package_id,station_id,ordinal,session_id,run_id,status,triggered_at,rssi,snr,corr,
            reference,first_packet,packet_count,algorithm,review_id,review_revision,template,publications"""
             + tail
-            + " AND plan_version_id=? AND role=? AND z=? ORDER BY triggered_at DESC,id DESC",
+            + " AND direction=? AND plan_version_id=? AND role=? AND z=? ORDER BY triggered_at DESC,id DESC",
             *args,
+            pin["direction"],
             plan,
             role,
             height,

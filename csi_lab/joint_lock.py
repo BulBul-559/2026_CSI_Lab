@@ -57,11 +57,11 @@ def allow(cx, session, station, plan, pending, attempt_id):
                 """SELECT 1 FROM visible_package p JOIN visible_run r USING(run_id)
                 LEFT JOIN queue_attempt a USING(run_id)
                 LEFT JOIN queue_line l USING(line_id)
-                WHERE p.status='pending_review' AND (l.visit_id IS NOT ? OR r.station_id=?
+                WHERE p.status='pending_review' AND (l.visit_id IS NOT ? OR l.line_id=?
                 OR r.state!='completed' OR p.manifest_asset_id IS NULL OR p.index_asset_id IS NULL
                 OR a.ended_at IS NULL OR a.failure IS NOT NULL OR l.state!='review')""",
                 assoc["visit_id"],
-                station,
+                assoc["line_id"],
             )
             if not other:
                 return

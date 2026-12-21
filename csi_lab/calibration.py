@@ -14,6 +14,7 @@ from multi_view import load_template
 
 from . import processing
 from .http import Body, find, read, require
+from .radio import legs, runtime_radio
 from .store import rows
 
 router = APIRouter()
@@ -95,13 +96,14 @@ def checked(cfg=None, tx=None, k=None, label=""):
     return factor
 
 
-def task_config(cx, task):
-    cfg = json.loads(task["radio"])
+def task_config(cx, task, leg):
+    cfg = runtime_radio(json.loads(task["radio"]), leg)
     return cfg, find(cx, "device", cfg["tx_device_id"])["firmware_id"]
 
 
 class Inspect(Body):
     task_ids: list[str] = Field(default_factory=list, max_length=1000)
+    roles: list[str] = Field(default_factory=list, max_length=2)
     session_id: str | None = None
     package_id: str | None = None
 
@@ -134,10 +136,15 @@ def inspect(request: Request, body: Inspect):
         if body.task_ids:
             for key in dict.fromkeys(body.task_ids):
                 task = find(cx, "task", key)
-                add(
-                    task["name"] or find(cx, "tx_site", task["tx_site_id"])["code"],
-                    *task_config(cx, task),
-                )
+                name = task["name"] or find(cx, "tx_site", task["tx_site_id"])["code"]
+                for leg in legs(json.loads(task["radio"])):
+                    if (
+                        body.roles
+                        and leg.startswith("UL:")
+                        and leg[3:] not in body.roles
+                    ):
+                        continue
+                    add(f"{name} · {leg}", *task_config(cx, task, leg))
         else:
             sid = body.session_id
             if body.package_id:

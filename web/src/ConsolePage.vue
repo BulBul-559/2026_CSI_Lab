@@ -2,7 +2,10 @@
 import { computed, ref, shallowRef, toRef, watch } from "vue";
 import FieldSettings from "./FieldSettings.vue";
 import MoveGuide from "./MoveGuide.vue";
-import { fieldMode } from "./useFieldPrompts";
+import FieldReady from "./FieldReady.vue";
+import { directionName } from "./planning";
+import { sceneRole, legLabel, openFieldQueue } from "./joint";
+import { fieldMode, mapGuide } from "./useFieldPrompts";
 import type { Origin } from "./movement";
 import {
   ArrowLeft,
@@ -81,6 +84,27 @@ const {
   cancel,
   decide,
 } = useFieldConsole(toRef(props, "stationId"));
+const needsQueue = computed(
+  () => (station.value?.task.radio.direction ?? "DL") !== "DL",
+);
+const map = mapGuide(),
+  preview = ref(false);
+watch(preview, () => {
+  arrival.value = false;
+});
+function openQueue() {
+  const current = station.value;
+  if (!current || !needsQueue.value) return;
+  action(() =>
+    openFieldQueue(
+      current.task.job_id,
+      current.task.task_id,
+      current.station_id,
+      advance.value,
+      progress.value[current.ordinal] !== "accepted",
+    ),
+  );
+}
 const simple = fieldMode(),
   settings = ref<InstanceType<typeof FieldSettings>>();
 const previous = ref<Origin>(),
@@ -211,6 +235,7 @@ function choose(id: string) {
 watch(
   () => props.stationId,
   () => {
+    preview.value = false;
     if (props.stationId !== nextId.value) previous.value = undefined;
     recorded.value = undefined;
     nextId.value = "";
@@ -460,6 +485,7 @@ function back() {
       <FieldSettings
         ref="settings"
         v-model:simple="simple"
+        v-model:map="map"
         v-model:advance="advance"
         v-model:only-new="onlyNew"
         :scope="station.station_id"
@@ -469,11 +495,11 @@ function back() {
         :fault="isFault ? stateMessage : undefined"
       />
       <div class="fieldBody" :class="{ simple }" :aria-busy="changing">
-        <section class="stage" v-show="!simple || !!here">
-          <div class="switcher">
+        <section class="stage" v-show="!simple || !!here || !pending">
+          <div v-if="!simple" class="switcher">
             <div role="group" aria-label="现场视图" class="views">
               <button :aria-pressed="tab === 'map'" @click="tabTo('map')">
-                <MapPin />地图
+                <MapPin />{{ map ? "地图" : "位置" }}
               </button>
               <button :aria-pressed="tab === 'csi'" @click="tabTo('csi')">
                 <Activity />CSI 波形
@@ -511,7 +537,7 @@ function back() {
                   })
                 }}
                 ·
-                {{ labels[g.status] }}
+                {{ legLabel(g.leg) }} · {{ labels[g.status] }}
               </option>
             </select>
           </div>
@@ -525,7 +551,14 @@ function back() {
             @cancel="cancel"
           />
           <StationMap
-            v-show="tab === 'map'"
+            v-show="map && (simple ? !here && !pending : tab === 'map')"
+            guide
+            :compact="simple"
+            :hidden-guide="!map || (!simple && tab !== 'map')"
+            :previous="previous"
+            :targets="targets"
+            :selection-locked="blocked"
+            @preview="preview = $event"
             :key="station.plan_version_id"
             :plan-id="station.plan_version_id"
             :station-id="station.station_id"
@@ -536,7 +569,17 @@ function back() {
             @layout="visits = $event"
             @progress="updateProgress"
           />
-          <template v-if="tab === 'csi'">
+          <MoveGuide
+            v-if="
+              !here &&
+              !pending &&
+              (simple || (tab === 'map' && (!map || previous))) &&
+              !preview
+            "
+            :points="targets"
+            :previous="previous"
+          />
+          <template v-if="tab === 'csi' && !simple">
             <div v-if="!visible" class="panelBox placeholder">
               <Activity />
               <strong>{{
@@ -565,7 +608,7 @@ function back() {
             </button>
           </template>
           <div
-            v-if="showingWave"
+            v-if="!simple && showingWave"
             v-show="tab === 'csi'"
             class="signal"
             :class="{ expanded }"
@@ -587,7 +630,7 @@ function back() {
             />
           </div>
           <section
-            v-if="group && tab === 'report'"
+            v-if="!simple && group && tab === 'report'"
             class="panelBox report"
             :key="group.package_id"
           >
@@ -626,17 +669,17 @@ function back() {
         </section>
 
         <aside class="side" :inert="changing || !online">
-          <div v-if="simple && !here" class="panelBox">
+          <div v-if="simple && !here && group" class="panelBox">
             <b>{{ station.job_name }} · {{ station.task.name }}</b>
-            <MoveGuide v-if="!pending" :points="targets" :previous="previous" />
+
             <button
               class="outline"
               @click="
                 simple = false;
-                tabTo(group ? 'csi' : 'map');
+                tabTo('csi');
               "
             >
-              {{ group ? "查看波形与报告" : "打开站次地图" }}
+              查看波形与报告
             </button>
           </div>
           <CaptureReview
@@ -655,6 +698,10 @@ function back() {
             @decide="decide($event, accepted)"
           />
           <div class="panelBox stationPanel">
+            <small class="jobSummary"
+              >{{ station.job_name }} · {{ station.task.name }} ·
+              {{ directionName(station.task.radio.direction) }}</small
+            >
             <div class="config">
               <b
                 >CH {{ station.task.radio.channel }} ·
@@ -663,8 +710,8 @@ function back() {
               >
               <span
                 >目标 {{ station.task.capture.target_count }}
-                {{ station.rx.length > 1 ? "对" : "包" }} · 静置
-                {{ station.task.capture.settle_ms / 1000 }} 秒</span
+                {{ needsQueue ? "包/组" : station.rx.length > 1 ? "对" : "包" }}
+                · 静置 {{ station.task.capture.settle_ms / 1000 }} 秒</span
               >
             </div>
             <strong v-if="station.skip_reason"
@@ -674,8 +721,7 @@ function back() {
             <div v-if="!simple" class="coordinates">
               <div v-for="p in places" :key="p.role">
                 <strong :class="{ tx: p.role === 'tx' }"
-                  >{{ p.role === "tx" ? "Tx" : "Rx " + p.role }} ·
-                  {{ p.code }}</strong
+                  >{{ sceneRole(p.role) }} · {{ p.code }}</strong
                 >
                 <span
                   >{{
@@ -690,7 +736,7 @@ function back() {
             <details :key="station.station_id">
               <summary>实测位置与备注</summary>
               <label v-for="p in places" class="measure" :key="p.role"
-                >{{ p.role === "tx" ? "Tx" : p.role }}
+                >{{ sceneRole(p.role) }}
                 <input
                   :aria-label="p.role + ' 实测位置'"
                   placeholder="实测 X Y Z，留空用计划值"
@@ -738,30 +784,43 @@ function back() {
                 !reviewQueue
               "
             >
+              <div class="warn" v-if="needsQueue">
+                <p>
+                  上行与双向任务请通过联合队列逐组采集。这里可查看本站录制。
+                </p>
+                <button
+                  class="outline"
+                  :disabled="blocked || !!session || !!pending || preview"
+                  @click="openQueue"
+                >
+                  转到队列采集本站
+                </button>
+              </div>
               <TaskConnect
-                v-if="!session"
+                v-else-if="!session"
                 :task="station.task"
                 :cache-limit="cacheLimit"
                 @start="start"
               />
-              <template v-if="activeForTask && !pending">
-                <label class="check arrival"
-                  ><input
-                    type="checkbox"
-                    v-model="arrival"
-                    :disabled="busy"
-                  />收发设备已到位，人员已离场</label
-                >
+              <div
+                class="startAction"
+                v-if="!needsQueue && activeForTask && !pending"
+              >
+                <FieldReady
+                  class="arrival"
+                  v-model="arrival"
+                  :disabled="blocked || !ready || preview"
+                />
                 <button
                   class="primary launchCapture"
-                  :disabled="busy || !arrival || !ready"
+                  :disabled="busy || !arrival || !ready || preview"
                   @click="record"
                 >
                   <RotateCcw v-if="latest" /><CirclePlay v-else />{{
                     latest ? "原站复采" : "开始录制"
                   }}
                 </button>
-              </template>
+              </div>
               <button
                 v-if="
                   pending?.station_id === stationId &&
@@ -1043,14 +1102,42 @@ function back() {
   max-height: none;
   overflow: visible;
 }
-.simple .stage > :not(.recording) {
-  display: none;
+.jobSummary {
+  order: -4;
+}
+.simple .stage {
+  gap: 8px;
+}
+.fieldBody .stage :deep(.guide) {
+  padding: 8px 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.fieldBody.simple :deep(.stationMap .viewport) {
+  height: clamp(185px, 27svh, 355px);
+  border-top: 0;
+}
+.fieldBody.simple :deep(.stationMap .mapNav) {
+  padding-block: 3px;
+}
+.fieldBody.simple :deep(.stationMap .stationKey) {
+  font-size: 12px;
 }
 .simple :deep(button),
 .simple :deep(label),
 .simple :deep(summary) {
   min-width: 44px;
   min-height: 44px;
+}
+.startAction {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.simple .stationPanel .startAction {
+  grid-template-columns: 1.15fr 1fr;
 }
 .simple .stationPanel .launchCapture {
   position: sticky;
@@ -1172,17 +1259,6 @@ summary {
   flex-wrap: wrap;
   gap: 6px;
 }
-.arrival {
-  gap: 8px;
-  min-height: 32px;
-  font-size: 14px;
-  cursor: pointer;
-}
-.arrival input {
-  width: 18px;
-  height: 18px;
-  accent-color: var(--accent);
-}
 .launchCapture,
 .side :deep(.task-connect .primary) {
   width: 100%;
@@ -1272,6 +1348,7 @@ summary {
     padding-inline: 10px;
   }
   .fieldBody {
+    gap: 8px;
     grid-template-columns: minmax(0, 1fr);
   }
   .side {
@@ -1280,7 +1357,7 @@ summary {
     max-height: none;
   }
   .side .panelBox {
-    padding: 13px;
+    padding: 10px;
   }
   .side:has(.review) .stationPanel {
     order: -1;
@@ -1288,8 +1365,14 @@ summary {
   .side:has(.review .decision) .stationPanel {
     order: 1;
   }
-  .stationPanel {
-    gap: 9px;
+  .side .stationPanel {
+    gap: 7px;
+  }
+  .simple .stationPanel .startAction {
+    order: -5;
+  }
+  .simple .stationPanel .deviceNotice {
+    order: -6;
   }
   .stationPanel .config {
     order: -3;
@@ -1297,10 +1380,19 @@ summary {
   .stationPanel .coordinates {
     order: -1;
   }
-  .stationPanel .launchCapture,
-  .stationPanel .arrival,
+  .stationPanel .startAction {
+    grid-template-columns: 1.15fr 1fr;
+  }
+  .stationPanel .launchCapture {
+    padding-inline: 6px;
+    font-size: 14px;
+  }
+  .stationPanel .startAction,
   .stationPanel :deep(.task-connect) {
     order: -2;
+  }
+  .stationPanel :deep(.task-connect > .primary:enabled) {
+    order: -1;
   }
   .stationPanel .deviceNotice {
     order: -3;
@@ -1342,7 +1434,7 @@ summary {
     font-size: 12px;
   }
   .stage {
-    gap: 8px;
+    gap: 6px;
   }
   .field :deep(.stationMap .viewport) {
     height: clamp(186px, 27svh, 310px);

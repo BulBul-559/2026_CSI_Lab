@@ -154,9 +154,9 @@ async function readCsv(event: Event) {
           :disabled="busy"
           @click="target = 'rx'"
         >
-          <MapPin />接收点<i
+          <MapPin />UE 终端点<i
             v-if="sets.rx.draft.length"
-            title="有未保存的接收点"
+            title="有未保存的 UE 终端点"
             aria-hidden="true"
           />
         </button>
@@ -165,9 +165,9 @@ async function readCsv(event: Event) {
           :disabled="busy"
           @click="target = 'tx'"
         >
-          <RadioTower />发射点<i
+          <RadioTower />BS 基站点<i
             v-if="sets.tx.draft.length"
-            title="有未保存的发射点"
+            title="有未保存的 BS 基站点"
             aria-hidden="true"
           />
         </button>
@@ -305,8 +305,8 @@ async function readCsv(event: Event) {
         @focus="focus"
       />
       <footer class="row">
-        <b>{{ sets.rx.saved.length }}</b> 接收点
-        <b>{{ sets.tx.saved.length }}</b> 发射点
+        <b>{{ sets.rx.saved.length }}</b> UE 终端点
+        <b>{{ sets.tx.saved.length }}</b> BS 基站点
         <span class="grow" />
         <label
           v-if="model.tab === 'saved' && model.filtered.length > 1"

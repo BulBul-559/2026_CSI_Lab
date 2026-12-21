@@ -2,7 +2,13 @@
 import { ref, computed } from "vue";
 import { X } from "lucide-vue-next";
 import { api, busy, action, type Site } from "./api";
-import type { Device, Task, Capabilities } from "./planning";
+import {
+  compatible,
+  directionName,
+  type Device,
+  type Task,
+  type Capabilities,
+} from "./planning";
 const props = defineProps<{
   task: Task;
   devices: Device[];
@@ -71,20 +77,21 @@ function save() {
         </button>
       </div>
       <small
-        >保留站次和接收角色。已有录制历史的任务仅可修改名称，采集参数受保护。</small
+        >{{ directionName(r.direction) }} · 保留站次和 UE
+        角色。已有录制历史的任务仅可修改名称，采集参数受保护。</small
       >
       <div class="pair">
         <label
-          >发射点<select v-model="txId">
+          >BS 基站点<select v-model="txId">
             <option v-for="p in tx" :key="p.tx_site_id" :value="p.tx_site_id">
               {{ p.code }}
             </option>
           </select></label
         >
         <label
-          >发射设备<select v-model="sender">
+          >BS 基站设备<select v-model="sender">
             <option
-              v-for="d in devices"
+              v-for="d in compatible(devices, 'BS', r.direction)"
               :key="d.device_id"
               :value="d.device_id"
             >
@@ -95,9 +102,9 @@ function save() {
       </div>
       <div class="pair" v-for="p in rx" :key="p.role">
         <label
-          >{{ p.role }} 路设备<select v-model="p.device_id">
+          >UE {{ p.role }} 终端设备<select v-model="p.device_id">
             <option
-              v-for="d in devices.filter((d) => d.model === 'C5')"
+              v-for="d in compatible(devices, 'UE', r.direction)"
               :value="d.device_id"
               :key="d.device_id"
             >
@@ -141,7 +148,7 @@ function save() {
           </select></label
         >
         <label
-          >每站有效包数<input
+          >每站有效包数（每组）<input
             type="number"
             min="1"
             :max="capabilities.count_limit"

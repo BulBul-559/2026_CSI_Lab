@@ -32,6 +32,7 @@ class Boards:
     def configure(self, p, observation):
         self.close()
         cfg = p["config"]
+        self.receivers = {r["role"]: r["path"] for r in cfg["rx"]}
         self.packet = [
             Frame(
                 i,
@@ -66,22 +67,27 @@ class Boards:
 
     def read(self):
         batch, self.rows = self.rows, []
-        return {"A": batch} if batch else {}
+        return (
+            {role: batch for role, path in self.receivers.items() if path == "usb"}
+            if batch
+            else {}
+        )
 
     def drain(self, c, append, alive):
         append(self.read())
         if c["type"] == "trial_drain":
             append({"B": self.packet[:20]})
             return {"A": {"crc_errors": 0}, "B": {"cache_count": 20}}
-        append({"B": self.packet})
-        return {"B": {"cache_count": len(self.packet)}}
+        cached = [role for role, path in self.receivers.items() if path == "cache"]
+        append({role: self.packet for role in cached})
+        return {role: {"cache_count": len(self.packet)} for role in cached}
 
     def close(self):
         self.rows = []
 
 
 @contextmanager
-def simulate(store):
+def simulate(store, *, wired=False):
     token = secrets.token_urlsafe()
     node = uid()
     with store.transaction(True) as cx:
@@ -103,8 +109,10 @@ def simulate(store):
                 "firmware_id": i,
                 "port": f"SIM{i}",
                 "hardware_id": f"board-{i}",
-                "path": "cache" if i == 1 else "usb",
-                "cache_capacity": cache_slots(CACHE_TARGET) if i == 1 else None,
+                "path": "cache" if i == 1 and not wired else "usb",
+                "cache_capacity": cache_slots(CACHE_TARGET)
+                if i == 1 and not wired
+                else None,
             }
             for i in range(3)
         ]

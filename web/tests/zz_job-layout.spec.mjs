@@ -65,26 +65,26 @@ test("新建与复制 Job 共用项目模型且收发点位独立", async ({ pag
   const original = await job.inputValue();
   await click("单点");
   await page.getByLabel("单点X").fill("1");
-  await click("预览接收点列");
-  await click("保存 1 个接收点");
+  await click("预览UE 终端点列");
+  await click("保存 1 个 UE 终端点");
   await expect(page.getByText("已保存 1", { exact: true })).toBeVisible();
-  await expect(rows.first()).toContainText("R001");
-  await click("发射点");
+  await expect(rows.first()).toContainText("U001");
+  await click("BS 基站点");
   await click("单点");
   await page.getByLabel("单点X").fill("2");
-  await click("预览发射点列");
-  await click("保存 1 个发射点");
+  await click("预览BS 基站点列");
+  await click("保存 1 个 BS 基站点");
   await expect(page.getByText("已保存 1", { exact: true })).toBeVisible();
 
   const blank = await addJob("空白布局", false);
   await expect(rows).toHaveCount(0);
-  await click("发射点");
+  await click("BS 基站点");
   await expect(rows).toHaveCount(0);
   await job.selectOption(original);
-  await click("接收点");
-  await expect(rows.first()).toContainText("R001");
+  await click("UE 终端点");
+  await expect(rows.first()).toContainText("U001");
   const clone = await addJob("复制布局", true);
-  await expect(rows.first()).toContainText("R001");
+  await expect(rows.first()).toContainText("U001");
   expect(new Set([original, blank, clone]).size).toBe(3);
   for (const [key, field] of [
     ["locations", "location_id"],
@@ -106,7 +106,7 @@ test("新建与复制 Job 共用项目模型且收发点位独立", async ({ pag
   await page.getByLabel("修改点X").fill("3");
   await click("保存修改");
   await expect(rows.first()).toContainText("C001");
-  await click("发射点");
+  await click("BS 基站点");
   await rows.first().locator("button").click();
   await page.getByTitle("删除已保存点").click();
   await click("确认删除");
@@ -118,10 +118,10 @@ test("新建与复制 Job 共用项目模型且收发点位独立", async ({ pag
   await expect(canvas).toBeVisible();
   await page.screenshot({ path: info.outputPath("clone.png") });
   await job.selectOption(original);
-  await expect(rows.first()).toContainText("R001");
+  await expect(rows.first()).toContainText("U001");
   await expect(rows.first()).toContainText("1.00 /");
-  await click("发射点");
-  await expect(rows.first()).toContainText("T001");
+  await click("BS 基站点");
+  await expect(rows.first()).toContainText("B001");
   await expect(rows.first()).toContainText("2.00 /");
   const scenes = await get("projects/" + scene.project_id + "/scenes");
   expect(scenes.items.map((s) => s.scene_version_id)).toEqual([

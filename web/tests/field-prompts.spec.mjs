@@ -71,10 +71,10 @@ for (const { joint, offline } of [
           "声音已启用",
         );
         await button(page, "核验本站设备").click();
-        await page.getByLabel("已核对全部收发位置").check();
+        await page.getByRole("button", { name: "现场环境已就绪" }).click();
       } else {
         await button(page, "连接任务设备").click();
-        await page.getByRole("checkbox", { name: /人员已离场/ }).check();
+        await page.getByRole("button", { name: "现场环境已就绪" }).click();
       }
 
       let release;
@@ -153,11 +153,11 @@ for (const joint of [false, true]) {
       await enableTransferOnly(page);
       if (joint) {
         await button(page, "核验本站设备").click();
-        await page.getByLabel("已核对全部收发位置").check();
+        await page.getByRole("button", { name: "现场环境已就绪" }).click();
         await button(page, "确认并开始本站").click();
       } else {
         await button(page, "连接任务设备").click();
-        await page.getByRole("checkbox", { name: /人员已离场/ }).check();
+        await page.getByRole("button", { name: "现场环境已就绪" }).click();
         await button(page, "开始录制").click();
       }
       await page.getByText("取消本次", { exact: true }).click();

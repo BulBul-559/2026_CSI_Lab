@@ -1,23 +1,15 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { Navigation } from "lucide-vue-next";
+import { sceneRole } from "./joint";
 import { movement, type Target, type Origin } from "./movement";
 const props = defineProps<{ points: Target[]; previous?: Origin }>();
 const lines = computed(() => movement(props.points, props.previous));
-function angle(dx: number, dy: number) {
-  return (Math.atan2(-dx, dy) * 180) / Math.PI;
-}
-function roleName(role: string) {
-  return role === "tx" ? "Tx" : "Rx " + role;
-}
 </script>
 <template>
   <section class="guide" aria-label="移动指引">
     <div class="flow">
       <h3 class="row">
-        <Navigation />{{
-          lines.some((m) => m.before) ? "从上次确认位置出发" : "按计划摆位"
-        }}
+        {{ lines.some((m) => m.before) ? "从上次确认位置出发" : "按计划摆位" }}
       </h3>
       <span class="grow" /><small>X 北 · Y 东 · Z 上　单位 m</small>
     </div>
@@ -28,31 +20,11 @@ function roleName(role: string) {
         class="target"
         :class="{ moving: m.moving }"
       >
-        <svg v-if="m.steps.length" viewBox="0 0 106 106" aria-hidden="true">
-          <path
-            d="M53 15V91M15 53H91"
-            stroke="currentColor"
-            opacity=".28"
-            stroke-dasharray="3 3"
-          />
-          <text x="53" y="11">北</text>
-          <text x="100" y="57">东</text>
-          <g
-            :transform="'rotate(' + angle(m.dx, m.dy) + ' 53 53)'"
-            stroke="currentColor"
-            stroke-width="2.5"
-          >
-            <circle cx="22" cy="53" r="5" fill="none" />
-            <path d="M27 53H78M57 47L64 53L57 59" fill="none" />
-            <circle cx="84" cy="53" r="5" fill="currentColor" />
-          </g>
-          <text x="53" y="104">{{ m.p.code }}</text>
-        </svg>
         <div>
-          <strong>{{ roleName(m.p.role) }} · {{ m.p.code }}</strong>
+          <strong>{{ sceneRole(m.p.role) }} · {{ m.p.code }}</strong>
           <small v-if="m.p.label">{{ m.p.label }}</small>
           <b v-if="m.before && m.before.role !== m.p.role">
-            {{ roleName(m.before.role) }} → {{ roleName(m.p.role) }}
+            {{ sceneRole(m.before.role) }} → {{ sceneRole(m.p.role) }}
           </b>
           <b v-if="m.before">{{ m.text }}</b>
           <small v-if="m.before && m.moving"
@@ -60,7 +32,7 @@ function roleName(role: string) {
             {{ m.before.code }} · {{ m.before.xyz_m.join(" / ") }}</small
           >
           <span>目标 {{ m.p.xyz_m.join(" / ") }}</span>
-          <small v-if="m.before">{{ m.note }}</small>
+          <small v-if="m.before && m.moving">{{ m.note }}</small>
           <small v-if="m.fromDirection">上站朝向 {{ m.fromDirection }}</small>
           <small v-if="m.targetDirection"
             >目标朝向 {{ m.targetDirection }}</small
@@ -70,7 +42,7 @@ function roleName(role: string) {
       </div>
     </div>
     <small v-if="lines.some((m) => m.steps.length)"
-      >空心为起点，实心为目标。方向仅供参考，请避开障碍。</small
+      >方向仅供参考，请避开障碍。</small
     >
     <small v-if="lines.some((m) => !m.before)"
       >请核对高度和朝向后再确认到位。</small
@@ -78,81 +50,54 @@ function roleName(role: string) {
   </section>
 </template>
 <style scoped>
-.guide,
-.target > div {
+.guide {
   display: grid;
   gap: 6px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.guide h3 {
+  font-size: 13px;
+  margin: 0;
+}
 .targets {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
-  gap: 9px;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 6px;
 }
 .target {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: var(--soft);
-  border-radius: 10px;
-  padding: 12px;
-  font-size: 14px;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
+  background: var(--soft);
+  padding: 6px 10px;
+  border-radius: 7px;
 }
-.target b {
-  font-size: 16px;
+.target > div {
+  display: flex;
+  align-items: baseline;
+  gap: 1px 10px;
+  flex-wrap: wrap;
 }
-.moving {
-  box-shadow: 0 0 0 1px var(--action) inset;
+.target b,
+.target strong {
+  color: var(--secondary);
+  font-weight: 600;
 }
-.moving b,
-.moving svg {
+.target.moving {
+  border-left: 3px solid var(--action);
+  background: var(--shade);
+}
+.target.moving b,
+.target.moving strong {
   color: var(--action);
 }
-.target svg {
-  width: clamp(70px, 11vw, 96px);
-  height: auto;
-  flex-shrink: 0;
+.target.moving b {
+  font-size: 14px;
 }
-.guide h3 {
-  font-size: 15px;
+.guide .flow {
+  gap: 4px;
 }
-.guide h3 svg {
-  height: 18px;
-  width: 18px;
-}
-.target:not(.moving) > div {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: 14px;
-  row-gap: 1px;
-  align-items: center;
-}
-.target:not(.moving) b {
-  font-size: 13px;
-  color: var(--secondary);
-}
-.target:not(.moving) small {
-  flex-basis: 100%;
-}
-@media (max-width: 640px) {
-  .target {
-    padding: 9px 11px;
-  }
-  .target .row {
-    gap: 6px;
-  }
-  .targets {
-    gap: 6px;
-  }
-  .target:not(.moving) span {
-    font-size: 13px;
-  }
-}
-text {
-  text-anchor: middle;
-  fill: currentColor;
-  font: 600 11px sans-serif;
+.guide small {
+  line-height: 1.4;
 }
 </style>

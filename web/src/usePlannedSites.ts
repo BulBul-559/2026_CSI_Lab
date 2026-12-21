@@ -20,11 +20,11 @@ function fields(p: Site) {
 }
 
 // One instance per role. The inputs, preview, selection and list cursor all
-// survive switching Rx/Tx; no point is shared across jobs.
+// survive switching UE/BS; no point is shared across jobs.
 export function usePlannedSites(root: string, role: Role) {
   const url = root + (role === "tx" ? "tx-sites" : "locations");
-  const name = role === "tx" ? "发射" : "接收";
-  const prefix = role === "tx" ? "T" : "R";
+  const name = role === "tx" ? "BS 基站" : "UE 终端";
+  const prefix = role === "tx" ? "B" : "U";
   const picker = reactive({
     mode: "grid",
     height: 1.2,

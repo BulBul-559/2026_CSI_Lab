@@ -2,7 +2,15 @@
 import { computed, ref, watch } from "vue";
 import { api, action, busy, type Site, type Scene } from "./api";
 import MatrixMap from "./MatrixMap.vue";
-import type { Job, Task, Capabilities, Estimate, Device } from "./planning";
+import {
+  directionName,
+  legs,
+  type Job,
+  type Task,
+  type Capabilities,
+  type Estimate,
+  type Device,
+} from "./planning";
 const props = defineProps<{
   scene: Scene;
   job: Job;
@@ -112,7 +120,7 @@ function preview() {
     });
     const length = Math.max(...routes.map((r) => r.ids.length));
     if (routes.some((r) => r.movement === "moving" && r.ids.length !== length))
-      throw Error("两路移动接收机须逐行对应，点位数应相同");
+      throw Error("两台移动 UE 须逐行对应，点位数应相同");
     const stations = Array.from({ length }, (_, i) => ({
       rx: routes.map((r) => ({
         role: r.role,
@@ -151,7 +159,7 @@ function create() {
   <form class="stack" @submit.prevent="preview">
     <fieldset :disabled="busy" class="paper stack">
       <div class="flow">
-        <h2>站次布置</h2>
+        <h2>站次布置 · {{ directionName(scope.direction) }}</h2>
         <span class="grow" /><button
           type="button"
           class="outline"
@@ -163,9 +171,9 @@ function create() {
       <label
         >设备组合<select v-model.number="group">
           <option v-for="(set, i) in scope.device_sets" :value="i" :key="i">
-            {{ i + 1 }} ·
+            {{ i + 1 }} · BS
             {{ devices.find((d) => d.device_id === set.tx_device_id)?.label }}
-            →
+            · UE
             {{
               set.rx
                 .map(
@@ -180,7 +188,7 @@ function create() {
       >
       <div class="pair">
         <label v-for="r in receivers" :key="r.role"
-          >{{ r.role }} · {{ r.purpose === "reference" ? "参考" : "目标" }} ·
+          >UE {{ r.role }} · {{ r.purpose === "reference" ? "参考" : "目标" }} ·
           {{ r.movement === "fixed" ? "固定位置" : "移动点列" }}
           <select
             v-if="r.movement === 'fixed'"
@@ -195,7 +203,8 @@ function create() {
         </label>
       </div>
       <small
-        >移动点列每行一个点名，允许复访。双路移动时按行配对，默认依次交替分给两路，请核实实际布置。</small
+        >移动点列每行一个点名，允许复访。多台 UE
+        移动时每行对应同一站，默认将点位交替分给各 UE，请核实实际布置。</small
       >
       <MatrixMap
         :scene="scene"
@@ -206,7 +215,7 @@ function create() {
       />
       <div class="pair">
         <label
-          >每站有效包数<input
+          >每站有效包数（每组）<input
             type="number"
             v-model.number="count"
             min="1"
@@ -230,20 +239,32 @@ function create() {
         >
         <template v-else
           >{{
-            receivers.length > 1 ? "双路按成功配对数计算。" : ""
+            receivers.length > 1 && scope.direction !== "UL"
+              ? "下行按成功配对数计算。"
+              : ""
           }}多收的有效包保留在原始记录中。</template
         >
       </small>
     </fieldset>
     <fieldset :disabled="busy" class="paper stack">
       <h2>选择任务</h2>
+      <small>每个任务固定一个 BS。每站按以下顺序录制、回传，组间不配对。</small>
+      <div class="flow">
+        <span
+          v-for="(leg, i) in legs(scope.device_sets[group], scope.direction)"
+          :key="leg.label"
+          class="stamp"
+          >{{ i + 1 }} · {{ leg.label }} · {{ count
+          }}{{ leg.rx.length > 1 ? "对" : "包" }}</span
+        >
+      </div>
       <label v-for="r in rows" :key="r.key" class="flow lined"
         ><input
           type="checkbox"
           v-model="selected"
           :value="r.key"
           :disabled="r.created"
-        />{{ r.site }} · {{ r.signal }}<span class="grow" /><small
+        />BS {{ r.site }} · {{ r.signal }}<span class="grow" /><small
           v-if="r.created"
           >已生成</small
         ><span class="issue" v-else-if="r.error"
@@ -258,6 +279,7 @@ function create() {
         {{ result.items }} 条接收记录
       </h2>
       <p>
+        {{ result.packages }} 组录制（Package） ·
         {{ result.events.toLocaleString() }} 个有效发射事件 ·
         稳定等待和理想发包共
         {{ ((result.tx_us / 1000 + result.settle_ms) / 1000).toFixed(1) }}

@@ -254,7 +254,7 @@ const lockHint =
       @click="action(m.save)"
       :disabled="busy"
     >
-      <Save />保存 {{ m.draft.length }} 个{{ m.name }}点
+      <Save />保存 {{ m.draft.length }} 个 {{ m.name }}点
     </button>
     <div
       class="overlay"
@@ -300,7 +300,7 @@ const lockHint =
         </template>
         <p v-else-if="remove" class="deleteMessage">
           将删除{{ m.tab === "saved" ? "已保存的" : "预览中的" }}
-          {{ remove.length }} 个{{ m.name }}点（{{
+          {{ remove.length }} 个 {{ m.name }}点（{{
             remove
               .slice(0, 3)
               .map((p) => p.code)
@@ -334,7 +334,7 @@ const lockHint =
           >
           <div class="routePreview">
             <b
-              >所选 {{ route.length }} 个{{ m.name }}点 · 直线累计
+              >所选 {{ route.length }} 个 {{ m.name }}点 · 直线累计
               {{ pathLength(route).toFixed(2) }} m</b
             >
             <div v-if="validRange">
