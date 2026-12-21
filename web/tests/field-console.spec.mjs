@@ -7,6 +7,7 @@ async function publish(
   multi = false,
   settleMs = multi ? 0 : 2500,
   referenceOrientations = [],
+  { required = true } = {},
 ) {
   const send = async (path, data, version, method = "POST") => {
     const res = await page.request.fetch("/api/v1/" + path, {
@@ -101,6 +102,7 @@ async function publish(
   );
   const args = {
     stations: rx.items.slice(1).map((p, i) => ({
+      required,
       rx: [
         {
           role: "A",
@@ -132,8 +134,73 @@ async function publish(
     const { preview_hash } = await send(id + "/queues/preview", scope);
     return send(id + "/queues", { scope, preview_hash });
   }
-  return { stops, name: project.name, plan_version_id, send, queue, tasks };
+  return {
+    stops,
+    name: project.name,
+    jobId: layout.job_id,
+    plan_version_id,
+    send,
+    queue,
+    tasks,
+  };
 }
+
+test("选采待审跨端推送到总览和覆盖页并定位准确站次", async ({
+  page,
+  browser,
+  baseURL,
+}, info) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(60000);
+  const { stops, name, jobId } = await publish(page, 2, false, 0, [], {
+    required: false,
+  });
+  const station = "/#station/" + stops[1].station_id;
+  const observer = await browser.newPage({
+    baseURL,
+    viewport: { width: 320, height: 760 },
+  });
+  const actions = [];
+  observer.on("request", (r) => {
+    if (
+      r.method() === "POST" &&
+      /\/(stop|start|runs|cancel|reviews)$/.test(r.url())
+    )
+      actions.push(r.url());
+  });
+  const pending = observer.getByLabel("待复核记录");
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await observer.goto("/#overview");
+  const job = observer.locator(".job").filter({ hasText: name });
+  await expect(job).toContainText("无必采项");
+  await expect(pending).toHaveCount(0);
+  await page.goto(station);
+  await button("连接任务设备").click();
+  await page.getByRole("checkbox", { name: /人员已离场/ }).check();
+  await button("开始录制").click();
+  await expect(button("整组通过")).toBeVisible({ timeout: 20000 });
+  await expect(pending).toContainText("全系统待复核 1 组", { timeout: 9000 });
+  await expect(pending).toContainText(name);
+  await expect(pending).toContainText("第 2 站 · 选采");
+  await expect(job).toContainText("待审 1");
+  expect(
+    await observer.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+  await observer.screenshot({ path: info.outputPath("optional-review.png") });
+  await pending.getByRole("button", { name: "前往复核" }).click();
+  await expect(observer).toHaveURL(baseURL + station);
+  await observer.goto("/#coverage/" + jobId);
+  await expect(pending).toContainText("本 Job 待复核 1 组");
+  await expect(pending).toContainText("第 2 站 · 选采");
+  expect(
+    await observer.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+  await button("整组通过").click();
+  await expect(pending).toHaveCount(0, { timeout: 9000 });
+  await button("停止会话").click();
+  expect(actions).toEqual([]);
+  await observer.close();
+});
 
 test("轮询间离线和操作人交接均不能沿用前一次到位确认", async ({ page }) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");

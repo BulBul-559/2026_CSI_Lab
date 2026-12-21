@@ -11,7 +11,8 @@ import {
   X,
 } from "lucide-vue-next";
 import { api, action, busy, type XYZ } from "./api";
-import { useSummaryFeed } from "./useSummaryFeed";
+import { useSummaryFeed, type PendingReview } from "./useSummaryFeed";
+import ReviewReminder from "./ReviewReminder.vue";
 import { radio, type Preview } from "./joint";
 const StationMap = defineAsyncComponent(() => import("./StationMap.vue"));
 const props = defineProps<{ jobId: string }>();
@@ -53,6 +54,7 @@ type Sheet = {
   event_id: number;
   hub_epoch: string;
   tasks: Task[];
+  pending: PendingReview | null;
   rows: Row[];
   all: {
     required: number;
@@ -247,6 +249,15 @@ function nav(to: string) {
   );
   location.hash = to;
 }
+async function reviewPending(id: string) {
+  const pending = (await refresh())?.pending;
+  if (pending?.package_id === id)
+    nav(
+      pending.queue_id
+        ? "queue/" + pending.queue_id
+        : "station/" + pending.station_id,
+    );
+}
 function leave() {
   sessionStorage.removeItem(key);
   location.hash = "overview";
@@ -309,22 +320,36 @@ function name(c: Cell) {
       {{ failure }} <button class="outline" @click="reset">重置筛选</button>
     </div>
     <template v-if="d">
+      <ReviewReminder
+        v-if="d.pending"
+        :pending="d.pending"
+        :count="d.all.pending_packages"
+        :updating="updating"
+        scoped-to-job
+        @open="reviewPending"
+      />
       <section class="paper stack">
         <div class="meters">
           <div>
             <small>配置覆盖</small
-            ><b>{{ d.scope.complete_units }} / {{ d.scope.units }} 格</b
-            ><progress
+            ><b v-if="d.scope.units"
+              >{{ d.scope.complete_units }} / {{ d.scope.units }} 格</b
+            >
+            <b v-else>无必采项</b>
+            <progress
+              v-if="d.scope.units"
               :value="d.scope.complete_units"
               :max="d.scope.units || 1"
             />
           </div>
           <div>
             <small>完整布置</small
-            ><b
+            ><b v-if="d.scope.placements"
               >{{ d.scope.complete_placements }} /
               {{ d.scope.placements }} 行</b
+            ><b v-else>暂无布置</b
             ><progress
+              v-if="d.scope.placements"
               :value="d.scope.complete_placements"
               :max="d.scope.placements || 1"
             />

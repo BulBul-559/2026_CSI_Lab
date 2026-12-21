@@ -1,5 +1,18 @@
-import { ref, onMounted, onUnmounted } from "vue";
-import { api } from "./api";
+import { ref, onMounted, onUnmounted, watch } from "vue";
+import { api, who } from "./api";
+
+export type PendingReview = {
+  package_id: string;
+  station_id: string;
+  queue_id: string | null;
+  task_name: string;
+  job_name: string;
+  project_name: string;
+  job_id: string;
+  ordinal: number;
+  archived: number;
+  required: number;
+};
 
 type Snapshot = { event_id: number; hub_epoch: string };
 export function useSummaryFeed<T extends Snapshot>(
@@ -20,16 +33,31 @@ export function useSummaryFeed<T extends Snapshot>(
   function subscribe(s: Snapshot) {
     source?.close();
     if (!("EventSource" in window)) return;
-    source = new EventSource(
+    const stream = new EventSource(
       "/api/v1/events?hub_epoch=" +
         encodeURIComponent(s.hub_epoch) +
         "&after=" +
         s.event_id,
     );
-    const reload = () => schedule(400);
+    source = stream;
+    // One snapshot per burst. Keep the deadline from the first event so a
+    // steady flow of queue updates cannot postpone the refresh indefinitely.
+    let scheduled = false;
+    const reload = () => {
+      if (!scheduled && stream === source && !updating.value) {
+        scheduled = true;
+        schedule(400);
+      }
+    };
     for (const name of [
       "snapshot.required",
       "access.expired",
+      "hint.hidden",
+      "project.changed",
+      "job.created",
+      "job.configured",
+      "job.changed",
+      "task.changed",
       "package.reviewed",
       "package.collecting",
       "package.pending_review",
@@ -39,6 +67,10 @@ export function useSummaryFeed<T extends Snapshot>(
       "plan.published",
       "queue.changed",
       "queue.created",
+      "queue.reordered",
+      "queue.started",
+      "queue.reviewed",
+      "queue.pausing",
       "queue.discarded",
       "run.created",
       "run.completed",
@@ -49,17 +81,18 @@ export function useSummaryFeed<T extends Snapshot>(
       "catalog.recycle",
       "recycle.restored",
       "recycle.purged",
-      "dataset.published",
+      "release.ready",
     ]) {
-      source.addEventListener(name, reload);
+      stream.addEventListener(name, reload);
     }
-    source.onerror = () => {
-      source?.close();
-      schedule(1500);
+    stream.onerror = () => {
+      stream.close();
+      if (stream === source && !updating.value && !scheduled) schedule(1500);
     };
   }
   async function refresh() {
     const n = ++seq;
+    window.clearTimeout(timer);
     updating.value = true;
     try {
       const result = await api<T>(path());
@@ -71,6 +104,7 @@ export function useSummaryFeed<T extends Snapshot>(
       return result;
     } catch (e) {
       if (!stopped && n === seq) {
+        source?.close();
         failure.value = (e as Error).message;
         schedule(5000);
       }
@@ -81,6 +115,13 @@ export function useSummaryFeed<T extends Snapshot>(
   function focus() {
     if (!document.hidden) void refresh();
   }
+  watch(
+    () => who.value?.operator_id,
+    () => {
+      data.value = undefined;
+      void refresh();
+    },
+  );
   onMounted(() => {
     void refresh();
     document.addEventListener("visibilitychange", focus);

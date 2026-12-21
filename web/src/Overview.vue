@@ -12,7 +12,8 @@ import {
 import { action, api, busy } from "./api";
 import { states } from "./devices";
 import { titles } from "./joint";
-import { useSummaryFeed } from "./useSummaryFeed";
+import { useSummaryFeed, type PendingReview } from "./useSummaryFeed";
+import ReviewReminder from "./ReviewReminder.vue";
 
 type Link = {
   queue_id: string | null;
@@ -20,14 +21,24 @@ type Link = {
   job_id: string;
   task_name: string;
 };
-type Hint = Link & {
+type Hint = {
   id: string;
-  project_name: string;
-  job_name: string;
-  action: string;
   stamp: number;
-  progress: { completed: number; required: number };
-};
+} & (
+  | { recycled: true; action: "changed" }
+  | (Link & {
+      recycled?: false;
+      project_name: string;
+      job_name: string;
+      action: string;
+      progress: { completed: number; required: number };
+      estimate: {
+        groups: number;
+        duration_ms: number;
+        samples_per_plan: number;
+      } | null;
+    })
+);
 type Overview = {
   event_id: number;
   hub_epoch: string;
@@ -55,12 +66,21 @@ type Overview = {
     packets: number;
     duration_ms: number;
   };
-  storage: { bytes: number; free: number; releases: number };
+  storage: {
+    bytes: number;
+    free: number;
+    releases: number;
+    recycle_batches: number;
+    recycled_bytes: number;
+    shared_bytes: number;
+  };
   nodes: { name: string; online: boolean }[];
   boards: { name: string; state: keyof typeof states }[];
   reminder: Hint | null;
+  pending: PendingReview | null;
   active: (Link & { state: string; run_id: string }) | null;
   recent: {
+    run_id: string;
     station_id: string;
     job_name: string;
     ordinal: number;
@@ -96,22 +116,46 @@ const verdict: Record<string, string> = {
   interrupted: "已中断",
 };
 function bytes(n: number) {
+  if (n < 1024) return n + " B";
   return n >= 2 ** 30
     ? (n / 2 ** 30).toFixed(1) + " GB"
     : n >= 2 ** 20
       ? (n / 2 ** 20).toFixed(1) + " MB"
       : Math.ceil(n / 1024) + " KB";
 }
+function duration(ms: number) {
+  const seconds = Math.ceil(ms / 1000);
+  if (seconds < 60) return seconds + " 秒";
+  const minutes = Math.ceil(seconds / 60);
+  return minutes < 60
+    ? minutes + " 分钟"
+    : Math.floor(minutes / 60) +
+        " 小时" +
+        (minutes % 60 ? " " + (minutes % 60) + " 分钟" : "");
+}
 function open(row: Link) {
   go(row.queue_id ? "queue/" + row.queue_id : "station/" + row.station_id);
 }
 async function resume(hint: Hint) {
-  const latest = (await refresh())?.reminder;
+  const snapshot = await refresh();
+  if (snapshot?.active || snapshot?.pending) return;
+  const latest = snapshot?.reminder;
   if (!latest || latest.id !== hint.id) return;
-  if (latest.action === "changed") location.hash = "";
+  if (latest.recycled || latest.action === "changed") location.hash = "";
   else if (latest.action === "done")
     location.hash = "coverage/" + latest.job_id;
   else open(latest);
+}
+async function openCurrent(id: string, kind: "active" | "pending") {
+  const snapshot = await refresh();
+  if (kind === "active" && snapshot?.active?.run_id === id)
+    open(snapshot.active);
+  if (
+    kind === "pending" &&
+    !snapshot?.active &&
+    snapshot?.pending?.package_id === id
+  )
+    open(snapshot.pending);
 }
 function hide(hint: Hint) {
   action(async () => {
@@ -147,27 +191,48 @@ function go(hash: string) {
         <Activity /><strong
           >{{ d.active.task_name }} · {{ titles[d.active.state] }}</strong
         ><span class="grow" />
-        <button class="primary" @click="open(d.active)">
+        <button
+          class="primary"
+          :disabled="updating"
+          @click="openCurrent(d.active.run_id, 'active')"
+        >
           查看进度<ArrowRight />
         </button>
       </section>
+      <ReviewReminder
+        v-else-if="d.pending"
+        :pending="d.pending"
+        :count="d.summary.pending_packages"
+        :updating="updating"
+        @open="openCurrent($event, 'pending')"
+      />
       <section v-else-if="d.reminder" class="paper flow resume">
         <Clock3 />
         <div>
           <small
             >上次任务　{{ new Date(d.reminder.stamp).toLocaleString() }}</small
           >
-          <h2>
-            {{ d.reminder.project_name }} · {{ d.reminder.job_name }} ·
-            {{ d.reminder.task_name }}
-          </h2>
-          <span
-            >通过 {{ d.reminder.progress.completed }} /
-            {{ d.reminder.progress.required }} 组</span
-          >
-          <span v-if="d.reminder.action === 'changed'">
-            · 原计划已失效，请重新选择</span
-          >
+          <h2 v-if="d.reminder.recycled">上次任务已移入回收站，请重新选择</h2>
+          <template v-else>
+            <h2>
+              {{ d.reminder.project_name }} · {{ d.reminder.job_name }} ·
+              {{ d.reminder.task_name || "未命名任务" }}
+            </h2>
+            <span v-if="d.reminder.progress.required"
+              >通过 {{ d.reminder.progress.completed }} /
+              {{ d.reminder.progress.required }} 组</span
+            >
+            <span v-else>无必采项</span>
+            <small v-if="d.reminder.estimate">
+              剩余 {{ d.reminder.estimate.groups }} 组预计
+              {{ duration(d.reminder.estimate.duration_ms) }} · 按各计划最近
+              {{ d.reminder.estimate.samples_per_plan }}
+              组估算，含静置到封存，不含换站、连接和人工审核
+            </small>
+            <span v-if="d.reminder.action === 'changed'">
+              · 原计划已失效，请重新选择</span
+            >
+          </template>
         </div>
         <span class="grow" />
         <button
@@ -190,12 +255,15 @@ function go(hash: string) {
       <div class="metrics">
         <section class="paper">
           <h3><MapPinned />配置覆盖</h3>
-          <b>{{ d.summary.completed }} / {{ d.summary.required }}</b>
+          <b v-if="d.summary.required"
+            >{{ d.summary.completed }} / {{ d.summary.required }}</b
+          >
+          <b v-else>无必采项</b>
           <small v-if="d.summary.required"
             >可补采 {{ d.summary.gaps }} 格 · 待复采 {{ d.summary.retry }} 格 ·
             待审 {{ d.summary.pending_packages }} 组</small
           >
-          <small v-else>暂无必采项</small>
+          <small v-else>待审 {{ d.summary.pending_packages }} 组</small>
         </section>
         <section class="paper">
           <h3><Clock3 />今日封存</h3>
@@ -212,6 +280,13 @@ function go(hash: string) {
             >剩余 {{ bytes(d.storage.free) }} · 已发布
             {{ d.storage.releases }} 份 H5</small
           >
+          <small v-if="d.storage.recycle_batches">
+            已含回收站独占 {{ bytes(d.storage.recycled_bytes) }} ·
+            {{ d.storage.recycle_batches }} 批
+            <template v-if="d.storage.shared_bytes">
+              · 与在用记录共享 {{ bytes(d.storage.shared_bytes) }}</template
+            >
+          </small>
         </section>
       </div>
       <div class="body">
@@ -231,7 +306,11 @@ function go(hash: string) {
               <small
                 >缺口 {{ j.gaps }} · 待审 {{ j.pending_packages }}</small
               ></span
-            ><small v-else>无必采项</small>
+            ><small v-else
+              >无必采项<template v-if="j.pending_packages">
+                · 待审 {{ j.pending_packages }} 组</template
+              ></small
+            >
             <ArrowRight />
           </button>
           <div v-if="!d.jobs.length" class="empty">
@@ -266,7 +345,7 @@ function go(hash: string) {
         <button
           class="job"
           v-for="r in d.recent"
-          :key="r.station_id + r.updated_at"
+          :key="r.run_id"
           @click="go('station/' + r.station_id)"
         >
           <span

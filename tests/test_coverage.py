@@ -42,6 +42,25 @@ def test_matrix_counts_and_reminder(hub):
     assert station["ordinal"] == 1
 
 
+def test_recycled_task_reminder_never_redirects_to_an_older_task(hub):
+    from test_hub import headers
+    from test_management import impact, recycle
+    from test_plans import create_plans
+
+    from csi_lab.store import uid
+
+    create_plans(hub)
+    before = checked(hub.get("overview"))["reminder"]
+    route = "tasks/" + before["task_id"]
+    batch = checked(recycle(hub, route, impact(hub, route)))["recycle_id"]
+    hint = checked(hub.get("overview"))["reminder"]
+    assert hint["action"] == "changed" and hint["recycled"]
+    assert hint["progress"] is None and hint["id"] != before["id"]
+    assert "task_id" not in hint and "task_name" not in hint
+    checked(hub.post(f"recycle/{batch}/restore", json={}, headers=headers(uid(), 1)))
+    assert checked(hub.get("overview"))["reminder"] == before
+
+
 def test_matrix_pages_repeated_layouts(hub):
     # No raw signal is required to render ten thousand repeated placements.
     from csi_lab.store import uid
@@ -118,3 +137,115 @@ def test_success_survives_repeat_and_pending_is_visible(hub):
         d["reminder"]["action"] == "station"
         and d["reminder"]["station_id"] != b.station
     )
+
+
+def test_optional_review_is_a_global_blocker_but_not_a_required_cell(hub):
+    from test_hub import auth, client
+    from test_recording import Bench
+
+    b = Bench(hub)
+    job = checked(hub.get("stations/" + b.station))["task"]["job_id"]
+    with b.store.transaction(True) as cx:
+        cx.execute(
+            "UPDATE plan_station SET required=0 WHERE plan_version_id=?", (b.plan,)
+        )
+    phone = client(hub.app)
+    invite = checked(
+        hub.post("access/invitations", json={"name": "补采手机", "kind": "client"})
+    )
+    auth(phone, invite["code"], "pair")
+    b.start()
+    b.trigger()
+    for role in "AB":
+        b.push(role)
+        b.end(role)
+    b.drain()
+    snap = checked(phone.get("snapshot"))
+    assert len(snap["pending_review"]) == 1
+    dash = checked(phone.get("overview"))
+    sheet = checked(phone.get(f"jobs/{job}/coverage?state=pending_review"))
+    assert dash["summary"]["pending_packages"] == sheet["all"]["pending_packages"] == 1
+    assert dash["summary"]["pending_review"] == sheet["all"]["pending_review"] == 0
+    assert not sheet["rows"]
+    assert next(j for j in dash["jobs"] if j["job_id"] == job)["pending_packages"] == 1
+    pending = dash["pending"]
+    assert pending == sheet["pending"] and pending["package_id"] == b.pid
+    assert not pending["queue_id"] and not pending["required"]
+    assert pending["station_id"] == b.station and pending["ordinal"] == 1
+    # Archiving a project does not release the Hub's review lock.
+    with b.store.transaction(True) as cx:
+        cx.execute("UPDATE project SET archived=1")
+    hidden = checked(phone.get("overview"))
+    assert not hidden["jobs"] and hidden["summary"]["required"] == 0
+    assert hidden["pending"]["archived"] and hidden["summary"]["pending_packages"] == 1
+    checked(b.review("accepted"))
+    after = checked(phone.get("overview"))
+    assert after["summary"]["pending_packages"] == 0 and after["pending"] is None
+
+
+def test_storage_deduplicates_recycled_and_shared_assets(hub):
+    from test_hub import headers
+    from test_management import impact, recycle, stop
+    from test_publication import start
+
+    from csi_lab.store import uid
+
+    b, _, _, _ = start(hub)
+    stop(b)
+    route = "packages/" + b.pid
+    plan = impact(hub, route)
+    before = checked(hub.get("overview"))["storage"]
+    assert plan["shared_files"] > 0
+    batch = checked(recycle(hub, route, plan))["recycle_id"]
+    during = checked(hub.get("overview"))["storage"]
+    assert before["bytes"] == during["bytes"]
+    assert before["recycled_bytes"] == before["shared_bytes"] == 0
+    assert during["recycled_bytes"] == plan["exclusive_bytes"] > 0
+    assert during["shared_bytes"] > 0 and during["recycle_batches"] == 1
+    assert during["bytes"] >= during["recycled_bytes"] + during["shared_bytes"]
+    checked(hub.post(f"recycle/{batch}/restore", json={}, headers=headers(uid(), 1)))
+    after = checked(hub.get("overview"))["storage"]
+    assert after["bytes"] == before["bytes"]
+    assert (
+        after["recycled_bytes"]
+        == after["shared_bytes"]
+        == after["recycle_batches"]
+        == 0
+    )
+
+
+def test_estimate_requires_five_consistent_samples_per_remaining_plan(hub):
+    from test_management import stop
+    from test_publication import sample
+    from test_recording import Bench
+
+    b = Bench(hub)
+
+    def estimate():
+        return checked(hub.get("overview"))["reminder"]["estimate"]
+
+    for ms in (4100, 4500, 4800, 4700, 40000):
+        assert estimate() is None
+        sample(b, "accepted")
+        # Use deterministic Hub durations including settle, not test runtime.
+        with b.store.transaction(True) as cx:
+            cx.execute(
+                """UPDATE run SET created_at=(SELECT ended_at-? FROM package
+                WHERE package_id=?) WHERE run_id=?""",
+                (ms, b.pid, b.key),
+            )
+    stop(b)
+    expected = {
+        "groups": 11,
+        "plans": 1,
+        "samples_per_plan": 5,
+        "duration_ms": 11 * 4700,
+    }
+    assert estimate() == expected
+    job = checked(hub.get("stations/" + b.station))["task"]["job_id"]
+    root = f"jobs/{job}/queues"
+    save(hub, root, {"task_ids": [b.task], "gaps_only": True})
+    assert estimate() == expected
+    with b.store.transaction(True) as cx:
+        cx.execute("UPDATE run SET target_count=200 WHERE run_id=?", (b.key,))
+    assert estimate() is None
