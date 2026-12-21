@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
-from . import archive, control, live
+from . import archive, checks, control, live
 from .frames import MAX_BYTES
 from .http import Body, Change, Label, Problem, command, find, match, read, require
 from .inventory import directory, register_identities, remember, stable_links, status
@@ -28,6 +28,7 @@ class Pair(Body):
 
 
 class BoardInfo(Body):
+    idle: bool
     physical_id: str = Field(pattern="^[0-9a-f]{12}$")
     firmware: Label
     build_id: Label
@@ -266,6 +267,7 @@ def hello(request: Request, data: Hello):
             "节点内设备编号、端口和硬件标识必须唯一",
         )
         if not same or not live:
+            caps["registration_id"] = uid()
             cx.execute(
                 "UPDATE node SET node_instance_id=?,capabilities=?,last_seen_at=?,version=version+1 WHERE node_id=?",
                 (data.node_instance_id, encode(caps), now(), data.node_id),
@@ -348,6 +350,8 @@ def exchange(request: Request, data: Ping):
             "UPDATE node SET last_seen_at=?,capabilities=? WHERE node_id=?",
             (now(), encode(caps), data.node_id),
         )
+        if data.scan and not session:
+            checks.recover_released(cx, store.epoch)
         return {
             "hub_epoch": store.epoch,
             "lease_ms": LEASE,
@@ -393,6 +397,10 @@ def answer(request: Request, key: str, data: Answer):
         if data.ok:
             e = data.evidence
             expected = {
+                "trial_prepare": "prepared",
+                "trial_tx": "started",
+                "trial_drain": "drained",
+                "trial_stop": "stopped",
                 "configure": "configured",
                 "prepare": "prepared",
                 "drain": "drained",
@@ -415,7 +423,7 @@ def answer(request: Request, key: str, data: Answer):
                 "BAD_EVIDENCE",
                 "应答状态、配置或代次与请求不符",
             )
-            if cmd["type"] in ("prepare", "configure"):
+            if cmd["type"] in ("prepare", "configure", "trial_prepare"):
                 for r in p["assigned_roles"]:
                     b = p["devices"][r]
                     report = (
@@ -438,7 +446,7 @@ def answer(request: Request, key: str, data: Answer):
                         cap = report.get("cache_capacity")
                         require(
                             isinstance(cap, int)
-                            and cap >= p.get("target_count", 1)
+                            and cap >= p.get("required_slots", p.get("target_count", 1))
                             and report.get("count") == 0,
                             409,
                             "CACHE_UNAVAILABLE",

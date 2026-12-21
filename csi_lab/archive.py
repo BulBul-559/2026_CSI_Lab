@@ -393,6 +393,11 @@ def recover(store):
             (now(),),
         )
         cx.execute("UPDATE node_command SET state='void' WHERE state='queued'")
+        cx.execute(
+            """UPDATE device_check SET state='recovering',finished_at=?,invalid_reason='Hub 重启，请重新核对板卡空闲状态',version=version+1
+            WHERE state IN ('preparing','sending','draining','stopping')""",
+            (now(),),
+        )
         run = active_run(cx)
         if not run:
             return

@@ -29,9 +29,11 @@ def parse_info(raw, fid):
         bands,
         modes,
         paths,
+        idle,
     ) = fields.split()
     if (
         version != "1"
+        or idle not in ("0", "1")
         or int(board) != fid
         or not re.fullmatch("[0-9a-f]{12}", mac)
         or not all(re.fullmatch("[0-9a-f]{16}", s) for s in (boot, build))
@@ -56,6 +58,7 @@ def parse_info(raw, fid):
         "bands": [name for i, name in enumerate(("2.4", "5")) if int(bands) & (1 << i)],
         "modes": [i for i in range(18) if int(modes, 16) & (1 << i)],
         "paths": paths.split(","),
+        "idle": idle == "1",
     }
 
 

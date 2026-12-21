@@ -233,7 +233,7 @@ class Driver:
                 self.burst.pull(i, 65535)
                 self.burst.pull(i, 65534)
                 status = self.burst.status[str(i)]
-                target = p.get("target_count", 1)
+                target = p.get("required_slots", p.get("target_count", 1))
                 if status["count"]:
                     raise ValueError(f"{r} 路无线缓存在采集前未清空")
                 if status["capacity"] < target:
@@ -300,6 +300,36 @@ class Driver:
         self.keep = 0
         self.renew()
 
+    def trial_transmit(self, target):
+        # Wired and cached tests both stop locally even if the Hub stalls.
+        self.limit = (
+            time.monotonic()
+            + cache_duration_ms(target, self.c["period"], target + 8) / 1000
+        )
+        self.transmit(target)
+
+    def release_trial(self, p):
+        """Verify that every assigned board is home before relinquishing it."""
+        if not self.lab:
+            raise RuntimeError("未能确认板卡已停止")
+        self.halt()
+        if self.burst:
+            self.burst.close()
+            self.burst = None
+        for i in self.lab.ports:
+            self.cmd(i, "HOME")
+        for role in p["assigned_roles"]:
+            board = p["devices"][role]
+            fid = board["firmware_id"]
+            bridge = {"cache": self.tx, "air": self.bridge}.get(board["path"], fid)
+            info = query(self.lab, bridge, fid)
+            verify_identity(board, info)
+            if not info or not info["idle"]:
+                raise RuntimeError(f"{role} 未确认空闲，请核对设备供电")
+        self.lab.close()
+        self.lab = None
+        self.rx = {}
+
     def renew(self):
         if not self.sending:
             return
@@ -338,7 +368,7 @@ class Driver:
             self.cmd(self.tx, "STOP")
 
     def drain(self, cmd, append, alive):
-        if self.limit and cmd["type"] == "drain":
+        if self.limit and cmd["type"] in ("drain", "trial_drain"):
             while self.sending and alive():
                 append(self.read())
                 time.sleep(0.003)
@@ -354,7 +384,7 @@ class Driver:
             i = p["devices"][r]["firmware_id"]
             if r in self.rx:
                 summary[r] = {"crc_errors": self.lab.crc[i]}
-            elif self.burst and cmd["type"] == "drain":
+            elif self.burst and cmd["type"] in ("drain", "trial_drain"):
                 if not alive():
                     raise TimeoutError("回传中断")
                 self.burst.pull(i, 65535)

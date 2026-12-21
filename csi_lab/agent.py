@@ -21,6 +21,7 @@ from . import __version__
 from .board import Driver, scan_links
 from .board_info import enrich
 from .frames import Frame, pack
+from .trial import Trial
 
 
 class Rejected(RuntimeError):
@@ -229,6 +230,7 @@ class Agent:
         self.allowed = None
         self.revoked = set()
         self.drained_run = None
+        self.trial = None
         self.showing = None
         self.preview = None
 
@@ -282,6 +284,7 @@ class Agent:
 
     def close(self):
         self.preview = None
+        self.trial = None
         self.driver.close()
         self.upload = None
         self.active_run = None
@@ -293,7 +296,7 @@ class Agent:
         p = c["payload"]
         kind = c["type"]
         evidence = {"config_hash": p["config_hash"], "frame_epoch": p["frame_epoch"]}
-        if kind == "configure":
+        if kind in ("configure", "trial_prepare"):
             self.close()
             self.session = c["session_id"]
         if (
@@ -302,7 +305,37 @@ class Agent:
             or time.monotonic() >= deadline
         ):
             raise Rejected("会话或命令已过期")
-        if kind in ("configure", "prepare"):
+        if kind == "trial_prepare":
+            self.trial = Trial(p)
+            evidence["boards"] = self.driver.configure(p, observation=False)
+            evidence["state"] = "prepared"
+        elif kind.startswith("trial_"):
+            trial = self.trial
+            if not trial or trial.identity != (
+                p["generation"],
+                p["frame_epoch"],
+                p["config_hash"],
+            ):
+                raise Rejected("试发代次已变，需重新核对空闲状态")
+            if kind == "trial_tx":
+                self.driver.trial_transmit(p["target_count"])
+                evidence["state"] = "started"
+            elif kind == "trial_drain":
+
+                def active_trial():
+                    return self.alive() and time.monotonic() < deadline
+
+                summary = self.driver.drain(c, trial.append, active_trial)
+                if not active_trial():
+                    raise Rejected("试发回读超时")
+                evidence.update(state="drained", lanes=trial.report(summary))
+            elif kind == "trial_stop":
+                self.driver.release_trial(p)
+                self.close()
+                evidence["state"] = "stopped"
+            else:
+                raise Rejected("未知自检命令")
+        elif kind in ("configure", "prepare"):
             self.upload = None
             self.active_run = c["run_id"]
             evidence["boards"] = self.driver.configure(
@@ -407,6 +440,8 @@ class Agent:
                     except queue.Empty:
                         if self.session:
                             rows = self.driver.read()
+                            if self.trial:
+                                self.trial.append(rows)
                             if self.upload:
                                 self.upload.append(rows)
                             if self.preview:

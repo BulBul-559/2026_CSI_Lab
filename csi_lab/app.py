@@ -16,6 +16,7 @@ from . import (
     access,
     analysis,
     archive,
+    checks,
     control,
     datasets,
     management,
@@ -31,6 +32,7 @@ from . import (
     revisions,
     scenes,
     views,
+    wiring,
 )
 from .coordinator import Coordinator
 from .http import Problem, read, require
@@ -223,6 +225,8 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
         plots,
         nodes,
         control,
+        checks,
+        wiring,
         datasets,
         publisher,
         views,

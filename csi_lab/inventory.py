@@ -81,6 +81,7 @@ def directory(cx, epoch):
         )
         n["devices"] = caps.get("devices", [])
         n["route_revision"] = caps.get("route_revision", 0)
+        n["registration_id"] = caps.get("registration_id")
         for b in n["devices"]:
             if (
                 b.get("info")
@@ -259,6 +260,10 @@ def status(cx, epoch):
             else None
         ),
         "nodes": nodes,
+        "trial": one(
+            cx,
+            "SELECT device_check_id,state,invalid_reason FROM device_check WHERE state IN ('preparing','sending','draining','stopping','recovering') ORDER BY created_at DESC LIMIT 1",
+        ),
         "devices": devices,
         "at": stamp,
         "lease_ms": LEASE,
@@ -465,6 +470,7 @@ def resolve(cx, inventory, spec, preferred_nodes=()):
     return {
         **b,
         "route_revision": n["route_revision"],
+        "registration_id": n["registration_id"],
         "trial_protocol": n["trial_protocol"],
         "device_id": dev["device_id"],
         "node_id": n["node_id"],

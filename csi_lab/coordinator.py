@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 
-from . import control
+from . import checks, control
 from .archive import seal
 from .capacity import CACHE_TARGET, cache_duration_ms, cache_slots, drain_timeout_ms
 from .http import Problem
@@ -69,6 +69,9 @@ def cache_ready(commands, count, period_us):
 
 def step(cx, s, r, elapsed):
     sid = s["session_id"]
+    trial = one(cx, "SELECT * FROM device_check WHERE session_id=?", sid)
+    if trial:
+        return checks.step(cx, s, trial, close)
     key = r and r["run_id"]
     state = r and r["state"]
     if control.unavailable(cx, sid):

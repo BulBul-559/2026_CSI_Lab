@@ -17,7 +17,7 @@ hub = hub_fixture
 
 def info(fid, boot="0011223344556677"):
     return parse_info(
-        f"@CAP 1 {fid} 123456789ab{fid} 0.3.0 0011223344556677 {boot} 3456 1 8388608 1228 1 3 3f1ff usb,ethernet,air,cache |Dec 21 2026 10:20:00".encode(),
+        f"@CAP 1 {fid} 123456789ab{fid} 0.3.0 0011223344556677 {boot} 3456 1 8388608 1228 1 3 3f1ff usb,ethernet,air,cache 1 |Dec 21 2026 10:20:00".encode(),
         fid,
     )
 
@@ -89,3 +89,151 @@ def test_pin_identity_rename_and_conflict(hub):
         assert preflight().json()["error"]["code"] == "DEVICE_CONFLICT"
         advertise(n, a, {**tx, "info": dict(info(2), protocols=[2])})
         assert preflight().json()["error"]["code"] == "BAD_PROTOCOL"
+
+
+def post(hub, url, values):
+    return hub.post(url, json=values, headers=headers(uid()))
+
+
+def test_inspect_does_not_transmit_and_wiring_is_not_binding(hub):
+    with ExitStack() as stack:
+        n = Node(hub, stack, "PC-A", [0, 2])
+        body = spec(hub)
+        row = checked(post(hub, "checks", {**body, "kind": "inspect"}))
+        assert not row["can_trial"] and not n.poll()
+        assert row["items"][2]["state"] == "unknown"
+        w = checked(
+            post(
+                hub,
+                "wiring",
+                {"name": "有线双机", "rules": [{"role": "tx", "path": "ethernet"}]},
+            )
+        )
+        body["wiring_id"] = w["wiring_id"]
+        advertise(n, {**A, "info": info(0)}, {**TX, "info": info(2)})
+        pre = checked(post(hub, "sessions/preflight", body))
+        assert pre["devices"]["tx"]["path"] == "usb"
+        assert pre["differences"] == [
+            {"role": "tx", "field": "path", "expected": "ethernet", "actual": "usb"}
+        ]
+        assert post(hub, "sessions", body).json()["error"]["code"] == "CONFIRM_PATH"
+        trial = checked(post(hub, "checks", {**body, "kind": "inspect"}))
+        assert trial["can_trial"] and not n.poll()
+        assert (
+            post(
+                hub,
+                "checks",
+                {**body, "kind": "trial", "confirmed_path": trial["fingerprint"]},
+            ).status_code
+            == 409
+        )
+        advertise(n, {**A, "port": "COM4", "info": info(0)}, {**TX, "info": info(2)})
+        assert (
+            post(
+                hub, "sessions", {**body, "confirmed_path": pre["fingerprint"]}
+            ).json()["error"]["code"]
+            == "PATH_CHANGED"
+        )
+        assert (
+            checked(hub.get("checks/" + trial["device_check_id"]))["state"] == "expired"
+        )
+        new = checked(post(hub, "sessions/preflight", body))
+        assert (
+            post(
+                hub, "sessions", {**body, "confirmed_path": new["fingerprint"]}
+            ).status_code
+            == 202
+        )
+
+
+@pytest.mark.parametrize("fault", ["", "crc", "lost_release", "few"])
+def test_trial_without_package(hub, fault):
+    import time
+
+    from test_agent import Fake, wait_for
+
+    from csi_lab.agent import Agent
+    from csi_lab.frames import Frame
+
+    class Driver(Fake):
+        def configure(self, p, observation):
+            assert not observation
+            return super().configure(p, observation)
+
+        def trial_transmit(self, target):
+            assert target == 20
+            self.sent = True
+
+        def drain(self, c, append, alive):
+            assert self.sent and alive()
+            lanes = {}
+            for role in c["payload"]["assigned_items"]:
+                frames = [
+                    Frame(
+                        i, i, i * 10000, 0, None, 4, 11, 0, 0, -44, None, bytes(490)
+                    ).wire()
+                    for i in range(19 if role == "B" and fault == "few" else 22)
+                ]
+                append({role: frames})
+                lanes[role] = {"crc_errors": int(fault == "crc")}
+            return lanes
+
+        def release_trial(self, p):
+            if fault == "lost_release":
+                raise RuntimeError("没有空闲确认")
+
+    with ExitStack() as stack:
+        n = Node(hub, stack, "PC-A", [0, 1, 2])
+        boards = [
+            {**A, "info": info(0)},
+            {"firmware_id": 1, "hardware_id": "usb-1", "port": "COM9", "info": info(1)},
+            {**TX, "info": info(2)},
+        ]
+        advertise(n, *boards)
+        body = spec(hub)
+        body["devices"]["rx"].append(
+            {"role": "B", "device_id": devices(hub)[1]["device_id"]}
+        )
+        ro = checked(post(hub, "checks", {**body, "kind": "inspect"}))
+        args = {**body, "kind": "trial", "confirm_trial": ro["fingerprint"]}
+        check = checked(post(hub, "checks", args))
+        assert post(hub, "sessions", body).status_code == 409
+        assert post(hub, "checks", args).status_code == 409
+        agent = Agent(
+            lambda path, data, method: checked(n.c.request(method, path, json=data)),
+            n.peer["node_id"],
+            boards,
+            driver=Driver(),
+        )
+        agent.peer = n.peer
+        agent.allowed = check["session_id"]
+        agent.expires = time.monotonic() + 20
+        for kind, stage in [
+            ("trial_prepare", ""),
+            ("trial_tx", "transmit"),
+            ("trial_drain", ""),
+            ("trial_stop", ""),
+        ]:
+            cmd = n.get(kind, stage)
+            assert not cmd["run_id"]
+            agent.perform(cmd, agent.expires)
+            n.no = agent.last
+        url = "checks/" + check["device_check_id"]
+        result = wait_for(hub, url, {"passed", "failed", "recovering"})
+        assert result["state"] == (
+            "recovering" if fault == "lost_release" else "failed" if fault else "passed"
+        )
+        assert not agent.session and not agent.trial
+        if fault == "lost_release":
+            assert post(hub, "sessions", body).json()["error"]["code"] == "RECOVERING"
+            advertise(n, *boards)
+            assert checked(hub.get(url))["state"] == "failed"
+        if not fault:
+            assert result["matched"] == 22
+            advertise(
+                n, {**boards[0], "info": info(0, "1122334455667788")}, *boards[1:]
+            )
+            assert checked(hub.get(url))["state"] == "expired"
+        with hub.app.state.store.transaction() as cx:
+            for table in ("package", "run", "item"):
+                assert not cx.execute(f"SELECT 1 FROM {table}").fetchone()

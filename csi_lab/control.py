@@ -6,18 +6,22 @@ from typing import Literal
 
 from fastapi import APIRouter, Request
 
+from . import wiring
 from .http import Body, Change, Label, command, find, match, read, require
 from .inventory import LEASE, bind_paths, owners, stable_links
 from .plans import detail_task, editable
 from .radio import Capture, Devices, Option, normalize
 from .recording import active_run, run_info
 from .store import digest, emit, encode, now, one, rows, uid
+from .trial import TARGET
 
 router = APIRouter()
 WEB_LEASE = 16000
 
 
 class Open(Body):
+    wiring_id: Label | None = None
+    confirmed_path: Label | None = None
     task_id: Label | None = None
     task_version: int | None = None
     devices: Devices | None = None
@@ -47,7 +51,7 @@ def unavailable(cx, sid):
     )
 
 
-def preset(cx, data, epoch):
+def preset(cx, data, epoch, *, default_target=1):
     if data.task_id:
         require(
             not data.devices and not data.option,
@@ -73,7 +77,9 @@ def preset(cx, data, epoch):
             "BAD_INPUT",
             "请指定设备与无线参数",
         )
-        planned = normalize(cx, data.devices, data.option, Capture(target_count=1))
+        planned = normalize(
+            cx, data.devices, data.option, Capture(target_count=default_target)
+        )
         requested = {
             role: path
             for role, path in {
@@ -82,7 +88,7 @@ def preset(cx, data, epoch):
             }.items()
             if path != "auto"
         }
-        target = 1
+        target = default_target
     radio, mapping = bind_paths(cx, owners(cx, epoch), planned, requested, target)
     for role, b in mapping.items():
         info = b.get("info")
@@ -101,14 +107,19 @@ def preset(cx, data, epoch):
                     "CACHE_UNAVAILABLE",
                     f"{role} 缓存容量不足，请降低目标或使用 USB",
                 )
-    return {
-        "config": radio,
-        "devices": mapping,
-        "config_hash": digest(
-            encode([radio, stable_links(list(mapping.values())), target])
-        ),
-        "target_count": target,
-    }
+    return wiring.compare(
+        cx,
+        data,
+        epoch,
+        {
+            "config": radio,
+            "devices": mapping,
+            "config_hash": digest(
+                encode([radio, stable_links(list(mapping.values())), target])
+            ),
+            "target_count": target,
+        },
+    )
 
 
 def devices(cx, s):
@@ -140,7 +151,7 @@ def epoch(cx):
             return value
 
 
-def queue(cx, s, kind, run=None, stage="", ttl=15000):
+def queue(cx, s, kind, run=None, stage="", ttl=15000, required_slots=None):
     mapping = devices(cx, s)
     radio = json.loads(s["config"])
     view = run_info(cx, run["run_id"]) if run else None
@@ -170,6 +181,12 @@ def queue(cx, s, kind, run=None, stage="", ttl=15000):
             "frame_epoch": view["frame_epoch"] if view else s["frame_epoch"],
             "generation": s["generation"],
         }
+        if kind.startswith("trial_"):
+            payload.update(
+                target_count=TARGET,
+                required_slots=max(TARGET, required_slots or 0),
+                assigned_items={r: None for r in mine if r != "tx"},
+            )
         if check_count is not None:
             payload["target_count"] = check_count
         if view:
@@ -225,9 +242,13 @@ def inbox(cx, n, last):
     row["generation"] = payload["generation"]
     row["frame_epoch"] = payload["frame_epoch"]
     if (
-        row["state"] != "queued"
-        or not row["ttl_ms"]
-        or row["hub_epoch"] != json.loads(n["capabilities"])["hub_epoch"]
+        (
+            row["state"] != "queued"
+            or not row["ttl_ms"]
+            or row["hub_epoch"] != json.loads(n["capabilities"])["hub_epoch"]
+        )
+        or row["type"] == "trial_tx"
+        and unavailable(cx, row["session_id"])
     ):
         row["type"] = "void"
         payload = {}
@@ -261,6 +282,51 @@ def preflight(request: Request, data: Open):
         return preset(cx, data, request.app.state.store.epoch)
 
 
+def reserve(cx, who, hub, data, profile, *, trial=False):
+    require(
+        not current(cx) and not active_run(cx), 409, "SESSION_BUSY", "请先停止当前会话"
+    )
+    require(
+        not one(cx, "SELECT 1 FROM device_check WHERE state='recovering'"),
+        409,
+        "RECOVERING",
+        "上次试发尚未确认清场，请在设备管理查看恢复状态",
+    )
+    wiring.confirm(profile, data)
+    key = uid()
+    generation = one(cx, "SELECT coalesce(max(generation),0)+1 n FROM session")["n"]
+    cx.execute(
+        """INSERT INTO session(session_id,task_id,client_id,state,hub_epoch,generation,frame_epoch,config,config_hash,created_at,lease_until)
+     VALUES(?,?,?,'configuring',?,?,?,?,?,?,?)""",
+        (
+            key,
+            data.task_id,
+            who["client_id"],
+            hub,
+            generation,
+            epoch(cx),
+            encode(profile["config"]),
+            profile["config_hash"],
+            now(),
+            now() + (60000 if trial else WEB_LEASE),
+        ),
+    )
+    for role, d in profile["devices"].items():
+        cx.execute(
+            "INSERT INTO session_device VALUES(?,?,?,?,?,?,?)",
+            (
+                key,
+                d["device_id"],
+                role,
+                d["node_id"],
+                d["node_instance_id"],
+                d["path"],
+                encode(d),
+            ),
+        )
+    return key
+
+
 @router.post("/sessions")
 def start(request: Request, data: Open):
     def apply(cx, who):
@@ -272,37 +338,7 @@ def start(request: Request, data: Open):
         )
         hub = request.app.state.store.epoch
         profile = preset(cx, data, hub)
-        key = uid()
-        generation = one(cx, "SELECT coalesce(max(generation),0)+1 n FROM session")["n"]
-        cx.execute(
-            """INSERT INTO session(session_id,task_id,client_id,state,hub_epoch,generation,frame_epoch,config,config_hash,created_at,lease_until)
-         VALUES(?,?,?,'configuring',?,?,?,?,?,?,?)""",
-            (
-                key,
-                data.task_id,
-                who["client_id"],
-                hub,
-                generation,
-                epoch(cx),
-                encode(profile["config"]),
-                profile["config_hash"],
-                now(),
-                now() + WEB_LEASE,
-            ),
-        )
-        for role, d in profile["devices"].items():
-            cx.execute(
-                "INSERT INTO session_device VALUES(?,?,?,?,?,?,?)",
-                (
-                    key,
-                    d["device_id"],
-                    role,
-                    d["node_id"],
-                    d["node_instance_id"],
-                    d["path"],
-                    encode(d),
-                ),
-            )
+        key = reserve(cx, who, hub, data, profile)
         queue(cx, find(cx, "session", key), "configure")
         return Change("session.configuring", key, detail(cx, key), 202)
 
@@ -320,6 +356,12 @@ def info(request: Request, key: str):
 def update(request: Request, key: str, data: Lease):
     def apply(cx, who):
         s = find(cx, "session", key)
+        require(
+            not one(cx, "SELECT 1 FROM device_check WHERE session_id=?", key),
+            409,
+            "TRIAL_ACTIVE",
+            "试发由自检流程统一释放",
+        )
         require(
             s["generation"] == data.generation
             and s["state"] in ("ready", "configuring"),
