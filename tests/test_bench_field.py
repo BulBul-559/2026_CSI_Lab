@@ -75,3 +75,42 @@ def test_offline_audit(hub, monkeypatch):
         )
     with pytest.raises(ValueError, match="正式窗口"):
         run(*args, points=1)
+
+
+def test_single_phone_copy_is_separate_from_q01(hub, tmp_path):
+    store = hub.app.state.store
+    with simulate(store):
+        ready(hub)
+        root, scope = six(hub, points=1)
+        # The fifth combination is CH11 HE SU.
+        path = save(hub, root, {**scope, "task_ids": scope["task_ids"][4:5]})
+        q = checked(hub.get(path))
+        token = begin(hub, path, q)
+        state = wait_review(hub, path, token)
+        confirmed = selection(hub, state["visits"][0], token)
+        checked(post(hub, path + "/reviews", confirmed, state["version"]))
+    scene = checked(hub.get(root.removesuffix("/queues")))["scene_version_id"]
+    blob = publish(hub, scene, q["plans"], 1, groups=1)
+    copy = tmp_path / "phone.h5"
+    copy.write_bytes(blob)
+    sha = sha256(blob).hexdigest()
+    args = store.root, q["queue_id"]
+    before = run(store.root)
+    counts = run(*args, phone_copy=copy, sha256=sha)
+    assert counts["simulated_links"] == 3 and "F01" in counts["scope"]
+    assert counts["official_pairs"] == 100 and counts["items"] == 2
+    assert "release_id" not in counts
+    assert run(store.root) == before and copy.read_bytes() == blob
+    rid = before["releases"][0]["release_id"]
+    with pytest.raises(ValueError, match="次数"):
+        run(*args, rid)
+    with pytest.raises(ValueError, match="混用"):
+        run(*args, rid, phone_copy=copy, sha256=sha)
+    with pytest.raises(ValueError, match="摘要"):
+        run(*args, phone_copy=copy, sha256="0" * 64)
+    with h5py.File(copy, "r+") as f:
+        pkg = next(iter(f["packages"].values()))
+        lane = next(iter(pkg["items"].values()))
+        lane["cfr_raw"][0, 0] += 1j
+    with pytest.raises(ValueError, match="原始复数值"):
+        run(*args, phone_copy=copy, sha256=sha256(copy.read_bytes()).hexdigest())

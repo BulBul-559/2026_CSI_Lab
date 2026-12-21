@@ -1,4 +1,4 @@
-"""Read-only Q01 verification. Use an isolated, restored Hub directory."""
+"""Read-only Q01 release or single-point F01 copy verification against a restored Hub."""
 
 import argparse
 import hashlib
@@ -12,12 +12,13 @@ from types import SimpleNamespace
 import h5py
 import numpy as np
 
-from csi_lab import analysis, frames, hdf, processing
+from csi_lab import analysis, frames, hdf, reader
 from csi_lab.http import Problem
 from csi_lab.matrix import radio_key
-from csi_lab.store import one, rows
+from csi_lab.store import digest, encode, one, rows
 
 CONFIGS = {(ch, mode) for ch in (1, 6, 11) for mode in (1, 4)}
+PHONE = {(11, 4)}
 TARGET = 100
 
 
@@ -50,7 +51,8 @@ def identify(options, key, prefix):
     return ids[0]
 
 
-def itinerary(cx, qid, points):
+def itinerary(cx, qid, points, *, required=CONFIGS):
+    size = len(required)
     q = one(cx, "SELECT state,scope,job_id FROM queue WHERE queue_id=?", qid)
     check(q["state"] == "completed", "队列未完成")
     review = json.loads(q["scope"])["review"]
@@ -63,7 +65,7 @@ def itinerary(cx, qid, points):
     check(
         review in {"each", "visit"}
         and actions["queue.started"] == points
-        and actions["queue.reviewed"] == points * (6 if review == "each" else 1),
+        and actions["queue.reviewed"] == points * (size if review == "each" else 1),
         "到位或审核次数不符",
     )
     records = rows(
@@ -82,9 +84,9 @@ def itinerary(cx, qid, points):
         qid,
     )
     check(
-        len(records) == 6 * points
-        and len({r["station_id"] for r in records}) == 6 * points,
-        "本用例要求每站六组，每组恰好一次录制，复采需单独核查",
+        len(records) == size * points
+        and len({r["station_id"] for r in records}) == size * points,
+        f"本用例要求每站 {size} 组，每组恰好一次录制，复采需单独核查",
     )
     fixed, devices, tasks, positions, coords, expected = (
         set(),
@@ -95,7 +97,7 @@ def itinerary(cx, qid, points):
         {},
     )
     for i in range(points):
-        batch = records[i * 6 : i * 6 + 6]
+        batch = records[i * size : (i + 1) * size]
         check(
             {r["visit"] for r in batch} == {i + 1}
             and len({r["placement"] for r in batch})
@@ -108,7 +110,7 @@ def itinerary(cx, qid, points):
             set(setup) == {"tx", "A", "B"}
             and setup["A"]["movement"] == "fixed"
             and setup["B"]["movement"] == "moving",
-            "Q01 需要固定 Tx、固定 A、移动 B",
+            "需要固定 Tx、固定 A、移动 B",
         )
         devices.add(tuple(setup[r]["device_id"] for r in ("tx", "A", "B")))
         arrival = json.loads(batch[0]["arrival"]) if batch[0]["arrival"] else {}
@@ -151,15 +153,28 @@ def itinerary(cx, qid, points):
                 "sites": sites,
                 "setup": setup,
             }
-        check(configs == CONFIGS, f"到访 {i + 1} 缺少预定频率或制式")
+        check(configs == required, f"到访 {i + 1} 缺少预定频率或制式")
     check(
         len(fixed) == len(devices) == 1
-        and len(tasks) == 6
+        and len(tasks) == size
         and len(coords) == len(positions) == points
-        and len(expected) == 6 * points,
+        and len(expected) == size * points,
         "固定布置、收发机、任务版本或移动点数不符",
     )
     return expected, review
+
+
+def reference_axis(cfg):
+    # Independent of the publisher's processing.axis / decode. Only the two
+    # 20 MHz automatic-LTF formats in the acceptance plan are supported.
+    edge, first, spacing, fmt = {4: (122, 2, 78125, 4), 1: (28, 1, 312500, 2)}[
+        cfg["mode_id"]
+    ]
+    check(
+        cfg["length"] == 2 * (2 * edge + 1) and cfg["fmt"] == fmt, "CSI 格式或长度不符"
+    )
+    k = np.r_[np.arange(-edge, -first + 1), np.arange(first, edge + 1)]
+    return k, (2407 + 5 * cfg["channel"]) * 1_000_000 + k * spacing
 
 
 def lane_check(raw, data, table, src, lane, index, cfg, row, di, counts):
@@ -190,7 +205,11 @@ def lane_check(raw, data, table, src, lane, index, cfg, row, di, counts):
             np.array_equal(raw[name][:], [getattr(f, name) for f in valid]),
             f"{role} 原始 {name} 不符",
         )
-    values = processing.decode(valid, cfg)
+    k, _ = reference_axis(cfg)
+    # The wire layout is signed Q, I. Ignore optional two-byte tail padding.
+    columns = (k - k[0]) * 2
+    octets = np.stack([np.frombuffer(v.qi, "i1", count=cfg["length"]) for v in valid])
+    values = octets[:, columns + 1] + 1j * octets[:, columns]
     check(np.array_equal(raw["cfr_raw"][:], values), f"{role} 原始复数值不符")
     dest = (row, 0, slice(None), di)
     check(
@@ -280,6 +299,27 @@ def package_check(store, cx, f, g, cell, rec, counts):
         and index["matched"] == pkg["matched"],
         "从实收帧重建的配对事件不符",
     )
+    # Recompute the intersection separately from the Hub's matching algorithm.
+    # Sequence numbers wrap at 2^32 within a single short recording.
+    keys = []
+    for role in ("A", "B"):
+        excluded = {e["source_index"] for e in index["excluded"][role]}
+        keys.append(
+            {(v.seq, v.tx_us) for v in lanes[role] if v.source_index not in excluded}
+        )
+    common = keys[0] & keys[1]
+    seqs = [k[0] for k in common]
+    wraps = bool(seqs) and max(seqs) - min(seqs) >= 1 << 31
+    ordered = sorted(
+        common, key=lambda k: (k[0] + (1 << 31 if wraps else 0)) % (1 << 32)
+    )
+    window = [(e["seq"], e["tx_us"]) for e in index["events"] if e["window_no"]]
+    check(
+        len(common) == index["matched"]
+        and len(window) == TARGET
+        and window == ordered[:TARGET],
+        "双路公共发射序列与正式窗口不一致",
+    )
     counts.update(
         packages=1, official_pairs=TARGET, extra_pairs=index["matched"] - TARGET
     )
@@ -317,13 +357,20 @@ def package_check(store, cx, f, g, cell, rec, counts):
 
 
 def compare(store, cx, f, release, expected, points):
-    snap = json.loads(release["snapshot"])
+    snap = json.loads(f["manifest/descriptor"][()])
+    required = CONFIGS if release is not None else PHONE
     spec = snap["spec"]
     recipe = spec["recipe"]
     check(
-        f["meta/release_id"].asstr()[()] == release["release_id"]
-        and f["meta/contract_name"].asstr()[()] == hdf.CONTRACT
-        and json.loads(f["manifest/descriptor"][()]) == snap,
+        f["meta/contract_name"].asstr()[()] == hdf.CONTRACT
+        and f["meta/validation_hash"].asstr()[()] == digest(encode(snap))
+        and (
+            release is None
+            or (
+                f["meta/release_id"].asstr()[()] == release["release_id"]
+                and snap == json.loads(release["snapshot"])
+            )
+        ),
         "发布文件与冻结快照不符",
     )
     check(
@@ -338,7 +385,7 @@ def compare(store, cx, f, release, expected, points):
     )
     check(
         set(f["packages"]) == set(expected)
-        and len(f["groups"]) == 6
+        and len(f["groups"]) == len(required)
         and set(f["groups"]) == set(snap["groups"]),
         "发布范围与队列不符",
     )
@@ -349,7 +396,7 @@ def compare(store, cx, f, release, expected, points):
         g = f["groups"][gid]
         radio = group["config"]
         configs.add((radio["channel"], radio["mode_id"]))
-        k, hz = processing.axis(radio)
+        k, hz = reference_axis(radio)
         check(
             json.loads(g["radio"][()]) == radio
             and np.array_equal(g["frequency/subcarrier_indices"][:], k)
@@ -394,11 +441,42 @@ def compare(store, cx, f, release, expected, points):
                     f"到访 {r['visit']} 第 {r['ordinal']} 组 · {pid} · {exc}"
                 ) from exc
         check(len(locations) == points, "同一信号组有重复位置")
-    check(configs == CONFIGS and seen == set(expected), "信号组或 Package 覆盖不全")
+    check(configs == required and seen == set(expected), "信号组或 Package 覆盖不全")
     return counts
 
 
-def run(root, queue=None, release=None, *, points=17):
+def phone_check(store, cx, qid, path, sha256):
+    expected, review = itinerary(cx, qid, 1, required=PHONE)
+    (rec,) = expected.values()
+    check(
+        review == "each" and json.loads(rec["config"])["period_us"] == 10000,
+        "单点用例要求逐组审核、10 ms 间隔",
+    )
+    with path.open("rb") as src:
+        sha = hashlib.file_digest(src, "sha256").hexdigest()
+        check(sha == sha256.lower(), "验收副本摘要不符")
+    meta = reader.describe(path, external=True)
+    check(meta["source_kind"] == "measurement", "需要实采格式的验收副本")
+    with h5py.File(path, "r") as f:
+        counts = compare(store, cx, f, None, expected, 1)
+    return dict(
+        queue_id=qid,
+        review=review,
+        visits=1,
+        sha256=sha,
+        scope="F01 单点链路副本，未核验正式发布或现场移动"
+        + (" · 模拟板数据" if counts["simulated_links"] else ""),
+        **counts,
+    )
+
+
+def run(root, queue=None, release=None, *, points=17, phone_copy=None, sha256=None):
+    phone = phone_copy is not None or sha256 is not None
+    if phone:
+        check(
+            queue and phone_copy and sha256 and release is None,
+            "单点核对需要队列、副本和摘要，请勿混用发布编号",
+        )
     store = SimpleNamespace(root=Path(root).resolve())
     uri = (store.root / "lab.sqlite").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as cx:
@@ -409,6 +487,8 @@ def run(root, queue=None, release=None, *, points=17):
         if queue is release is None:
             return options
         qid = identify(options["queues"], "queue_id", queue or "")
+        if phone:
+            return phone_check(store, cx, qid, Path(phone_copy), sha256)
         rid = identify(options["releases"], "release_id", release or "")
         expected, review = itinerary(cx, qid, points)
         rel = one(
@@ -448,16 +528,30 @@ if __name__ == "__main__":
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--queue")
     parser.add_argument("--release")
+    parser.add_argument(
+        "--phone-copy", type=Path, help="仅核对 F01 单点 CH11 HE SU 验收副本"
+    )
+    parser.add_argument("--sha256", help="独立记录的单点副本 SHA-256")
     args = parser.parse_args()
-    if not (
-        (args.list and not args.queue and not args.release)
-        or (not args.list and args.queue and args.release)
-    ):
-        parser.error("请指定 --list，或同时指定 --queue 与 --release")
+    if args.list:
+        if any((args.queue, args.release, args.phone_copy, args.sha256)):
+            parser.error("--list 不能与核对参数混用")
+    elif not args.queue or not (args.release or args.phone_copy):
+        parser.error(
+            "请指定 --list，或 --queue 配合 --release 或 --phone-copy 和 --sha256"
+        )
     try:
         print(
             json.dumps(
-                run(args.root, args.queue, args.release), indent=2, ensure_ascii=False
+                run(
+                    args.root,
+                    args.queue,
+                    args.release,
+                    phone_copy=args.phone_copy,
+                    sha256=args.sha256,
+                ),
+                indent=2,
+                ensure_ascii=False,
             )
         )
     except Problem as exc:

@@ -43,7 +43,7 @@ def mark(rows, value):
         row[8] = b64encode(bytes([j, value % 256]) * (row[3] // 2)).decode()
 
 
-def publish(hub, scene, plans, count):
+def publish(hub, scene, plans, count, *, groups=6):
     spec = {
         "name": "Q01 标记帧",
         "scene_version_id": scene,
@@ -83,7 +83,7 @@ def publish(hub, scene, plans, count):
     data = hub.get(url + "/file").content
     assert sha256(data).hexdigest() == obj["sha256"]
     view = checked(hub.post("views", json={"release_id": release["release_id"]}))
-    assert len(view["groups"]) == 6
+    assert len(view["groups"]) == groups
     print("H5", len(data), obj["sha256"], flush=True)
     return data
 
