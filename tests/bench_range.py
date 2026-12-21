@@ -21,7 +21,7 @@ from test_hub import auth, client, headers
 from test_plans import publish
 from test_scene import scene
 
-from csi_lab import archive, objects, readout
+from csi_lab import __version__, archive, objects, readout
 from csi_lab.agent import Agent
 from csi_lab.app import create_app
 from csi_lab.board import discover
@@ -206,6 +206,7 @@ def run(hub, spec, opts, out):
             "path": b["path"],
             "fw": b["info"]["firmware"],
             "build": b["info"]["build_id"],
+            "protocols": b["info"]["protocols"],
             "slots": b["info"]["slots"],
         }
         for role, b in profile.get("devices", {}).items()
@@ -476,7 +477,13 @@ def main():
         parser.error("无线发射必须走 USB 接收桥")
     root = Path(__file__).resolve().parents[1] / "lab-backups" / "bench" / uid()
     root.mkdir(parents=True)
-    out = {"id": root.name, **vars(opts)}
+    out = {"id": root.name, "software": __version__, **vars(opts)}
+    # Keep an interrupted first attempt visible even if the process never
+    # reaches finally. Only replace this marker once the JSON is complete.
+    report = root / "report.json"
+    report.write_text(
+        json.dumps({**out, "error": "attempt unfinished"}), encoding="utf8"
+    )
     print(root.name, flush=True)
     try:
         with ExitStack() as stack:
@@ -500,9 +507,11 @@ def main():
         out["error"] = str(exc)[:480]
         raise
     finally:
-        (root / "report.json").write_text(
+        pending = root / "report.tmp"
+        pending.write_text(
             json.dumps(out, ensure_ascii=False, indent=2), encoding="utf8"
         )
+        pending.replace(report)
 
 
 if __name__ == "__main__":
