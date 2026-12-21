@@ -18,6 +18,7 @@ from . import (
     archive,
     control,
     datasets,
+    management,
     nodes,
     packages,
     plans,
@@ -26,6 +27,7 @@ from . import (
     publisher,
     radio,
     recording,
+    removal,
     revisions,
     scenes,
     views,
@@ -85,6 +87,7 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
         try:
             radio.seed(store)
             archive.recover(store)
+            removal.cleanup(store)
             manager = Coordinator(store)
             exports = publisher.Publisher(store)
             exports.start()
@@ -210,6 +213,7 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
         access,
         analysis,
         projects,
+        management,
         scenes,
         plans,
         radio,

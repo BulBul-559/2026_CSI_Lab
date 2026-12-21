@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 
 from multi_view import TEMPLATE, LabFrame
 from spatial import differential
-from viewer import render
+from viewer import ROWS, render
 
 from . import control, live, packages
 from .frames import Frame, unpack
@@ -48,7 +48,7 @@ def archived(store, cx, key, end):
             for e in events
             if e["source_index"][role] is not None
         ]
-        wanted = set(ids[-4096:] + ids[:1])
+        wanted = set(ids)
         frames = {}
         for block in packages.chunks(cx, lane["item_id"]):
             if any(
@@ -65,7 +65,7 @@ def archived(store, cx, key, end):
                     }
                 )
         data[role] = (
-            [frames[i] for i in ids[-4096:]],
+            [frames[i] for i in ids],
             frames[ids[0]] if ids else None,
             0,
             False,
@@ -146,11 +146,32 @@ def draw(s, data, q, replay):
         eligible and cfg["mode_id"] == 4 and cfg["ltf"] == "auto" and size == 490
     )
     factor = TEMPLATE if compatible and q.get("template") == ["1"] else None
-    meta, pixels = render(receivers, q, size // 2, factor)
+    # Only the new archive controls request a variable grid. Keep the legacy
+    # packet response at 200 rows for already-open pages and live monitors.
+    packet_limit = None
+    if replay and q.get("axis") == ["packet"] and "window" in q:
+        window = q["window"][0]
+        if window == "all":
+            packet_limit = max((r.count for r in receivers), default=0)
+        else:
+            require(
+                len(window) <= 5
+                and window.isascii()
+                and window.isdigit()
+                and int(window) > 0,
+                422,
+                "BAD_WINDOW",
+                "逐包窗口应为 all 或正整数",
+            )
+            packet_limit = int(window)
+    meta, pixels = render(receivers, q, size // 2, factor, packet_limit=packet_limit)
     if not meta:
         meta.update(paired=0, union=0)
     if eligible and len(receivers) == 2 and q.get("spatial") == ["1"]:
-        meta["spatial"] = differential(receivers)
+        # With independent lanes, only the shared suffix of the displayed
+        # windows can contribute to the phase difference.
+        pairs = meta.get("packetPairs", ROWS)
+        meta["spatial"] = differential(receivers, limit=pairs) if pairs else None
     meta.update(
         templateLoaded=TEMPLATE is not None,
         templateAllowed=compatible,

@@ -23,24 +23,29 @@ class Edit(Body):
     archived: bool | None = None
 
 
+def insert_project(cx, data):
+    key = uid()
+    cx.execute(
+        """INSERT INTO project(project_id,name,place,owner,description,note,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+        (
+            key,
+            data.name,
+            data.place,
+            data.owner,
+            data.description,
+            data.note,
+            now(),
+            now(),
+        ),
+    )
+    return key
+
+
 @router.post("/projects")
 def create(request: Request, data: Project):
     def apply(cx, _):
-        key = uid()
-        cx.execute(
-            """INSERT INTO project(project_id,name,place,owner,description,note,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-            (
-                key,
-                data.name,
-                data.place,
-                data.owner,
-                data.description,
-                data.note,
-                now(),
-                now(),
-            ),
-        )
+        key = insert_project(cx, data)
         return Change(
             "project.created", key, {**find(cx, "project", key), "id": key}, 201
         )

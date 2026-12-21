@@ -1,0 +1,91 @@
+"""Read-only map for an immutable plan, with independently refreshed progress."""
+
+from fastapi import APIRouter, Query, Request
+
+from .http import find, read
+from .scenes import unpack_scene
+from .store import one
+
+router = APIRouter()
+
+
+def _layout(cx, plan_id, task):
+    tx = find(cx, "tx_site", task["tx_site_id"])
+    site = {k: tx[k] for k in ("tx_site_id", "code", "reference")}
+    site["xyz_m"] = [tx[k] for k in "xyz"]
+    stations = {}
+    for row in cx.execute(
+        """SELECT p.ordinal,p.station_id,p.required,r.role,l.location_id,
+                  l.code,l.x,l.y,l.z,l.reference
+           FROM plan_station p JOIN station_rx r USING(plan_version_id,station_id)
+           JOIN location l USING(location_id)
+           WHERE p.plan_version_id=? ORDER BY p.ordinal,r.role""",
+        (plan_id,),
+    ):
+        entry = stations.setdefault(
+            row["station_id"],
+            {
+                "station_id": row["station_id"],
+                "ordinal": row["ordinal"],
+                "required": bool(row["required"]),
+                "rx": [],
+            },
+        )
+        point = {k: row[k] for k in ("location_id", "role", "code", "reference")}
+        point["xyz_m"] = [row[k] for k in "xyz"]
+        entry["rx"].append(point)
+    scene_id = find(cx, "job", task["job_id"])["scene_version_id"]
+    return {
+        "scene": unpack_scene(find(cx, "scene_version", scene_id)),
+        "tx": site,
+        "stations": list(stations.values()),
+    }
+
+
+def _progress(cx, plan_id):
+    # Same accepted/pending/skip precedence as coverage. A running repeat
+    # temporarily takes precedence on the map, even at an accepted station.
+    state = {}
+    for visit in cx.execute(
+        """SELECT p.ordinal, s.skip_reason,s.first_triggered_at,
+                  max(r.state IN ('settling','arming','recording','draining','finalizing')) AS running,
+                  max(g.status='accepted') AS done,
+                  max(g.status='pending_review') AS pending
+           FROM plan_station p JOIN station s USING(station_id)
+           LEFT JOIN run r USING(station_id) LEFT JOIN package g USING(run_id)
+           WHERE p.plan_version_id=? GROUP BY p.ordinal""",
+        (plan_id,),
+    ):
+        if visit["running"]:
+            status = "running"
+        elif visit["done"]:
+            status = "accepted"
+        elif visit["pending"]:
+            status = "pending"
+        elif visit["skip_reason"] is not None:
+            status = "skipped"
+        elif visit["first_triggered_at"] is not None:
+            status = "retry"
+        else:
+            continue
+        state[visit["ordinal"]] = status
+    return state
+
+
+@router.get("/plans/{plan_id}/map")
+def plan_map(request: Request, plan_id: str, after: int | None = Query(None, ge=0)):
+    """First read includes geometry. Poll only the event cursor and mutable state."""
+    with read(request) as (cx, _):
+        plan = find(cx, "plan_version", plan_id)
+        cursor = one(cx, "SELECT coalesce(max(event_id),0) AS cursor FROM event")[
+            "cursor"
+        ]
+        if after == cursor:
+            return {"cursor": cursor}
+        task = find(cx, "task", plan["task_id"])
+        return {
+            "cursor": cursor,
+            "active": task["active_plan_version_id"] == plan_id,
+            "progress": _progress(cx, plan_id),
+            **(_layout(cx, plan_id, task) if after is None else {}),
+        }

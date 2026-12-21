@@ -4,10 +4,10 @@ from viewer import cfr
 from radio import key
 
 
-def differential(rx):
+def differential(rx, limit=200):
     a,b=(list(r.rows.copy()) for r in rx)
     right={key(f):f for f in b}
-    left=[f for f in a if key(f) in right][-200:]
+    left=[f for f in a if key(f) in right][-limit:]
     if not left:
         return None
     z=cfr(left)*np.conj(cfr([right[key(f)] for f in left]))

@@ -76,6 +76,12 @@ class Library:
                         return
                 del self.views[key]
 
+    def invalidate(self, path):
+        """Hide removed publications from all their short-lived viewers."""
+        with self.lock:
+            for key in [k for k, (_, p, _) in self.views.items() if p == path]:
+                del self.views[key]
+
     def expire(self):
         with self.lock:
             expired = [

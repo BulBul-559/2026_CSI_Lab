@@ -142,13 +142,24 @@ class Store:
                     ) != {"sha256": checksum}:
                         raise RuntimeError("迁移摘要不一致")
                     continue
+                # The layout migration rebuilds both point tables, preserving every
+                # referenced ID. SQLite only allows FK enforcement changes outside BEGIN.
+                if index == 10:
+                    cx.execute("PRAGMA foreign_keys=OFF")
                 with cx:
                     cx.executescript("BEGIN IMMEDIATE;\n" + sql)
+                    if (
+                        index == 10
+                        and cx.execute("PRAGMA foreign_key_check").fetchone()
+                    ):
+                        raise RuntimeError("点位迁移引用校验失败，已回滚")
                     cx.execute(
                         "INSERT INTO schema_migration VALUES (?,?,?)",
                         (index, checksum, now()),
                     )
                     cx.execute(f"PRAGMA user_version={index}")
+                if index == 10:
+                    cx.execute("PRAGMA foreign_keys=ON")
             if not one(cx, "SELECT 1 FROM operator WHERE is_default"):
                 cx.execute(
                     "INSERT INTO operator(operator_id,display_name,is_default,created_at,updated_at) VALUES (?, '个人',1,?,?)",

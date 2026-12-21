@@ -169,7 +169,7 @@ def test_revise(hub):
 def test_validation(hub, issue, error):
     job, args = setup_job(hub, True)
     if issue == "limit":
-        args["capture"] = {"target_count": 150}
+        args["capture"] = {"target_count": 1025}
     elif issue == "fixed":
         args["stations"][1]["rx"][0]["location_id"] = args["stations"][1]["rx"][1][
             "location_id"

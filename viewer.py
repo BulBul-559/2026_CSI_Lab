@@ -77,8 +77,8 @@ def power_delay_profile(frames, factor=None):
     return dict(count=count,span=((last-first)&0xffffffff)/1000,db=db.round(3).tolist())
 
 
-def planes(frames, ref, anchor, align, detrend, iq, width=53, packet=False, cir=False, factor=None):
-    empty = np.full((ROWS, width), np.nan, np.float32)
+def planes(frames, ref, anchor, align, detrend, iq, width=53, packet=False, cir=False, factor=None, *, height=ROWS):
+    empty = np.full((height, width), np.nan, np.float32)
     if not frames:
         return empty, empty
     bins = (np.arange(len(frames)-1,-1,-1) if packet else
@@ -139,7 +139,7 @@ def planes(frames, ref, anchor, align, detrend, iq, width=53, packet=False, cir=
     return left, right
 
 
-def render(receivers, query, width=53, factor=None):
+def render(receivers, query, width=53, factor=None, *, packet_limit=None):
     align = query.get("align") != ["0"]
     detrend = query.get("slope") == ["1"]
     iq = query.get("mode") == ["iq"]
@@ -161,18 +161,28 @@ def render(receivers, query, width=53, factor=None):
     meta = dict(rows=ROWS, paired=len(common), union=len(set.union(*(set(v) for v in visible))),
                 seq=max(f.seq for f in latest), receivers=[])
     layers = []
-    if packet and paired and len(snapshots)>1:
-        history = [{key(f):f for f in s} for s in snapshots]
-        shared = [k for k in history[0] if all(k in h for h in history[1:])][-ROWS:]
+    if packet:
+        limit = ROWS if packet_limit is None else packet_limit
+        if paired and len(snapshots)>1:
+            history = [{key(f):f for f in s} for s in snapshots]
+            shared = [k for k in history[0] if all(k in h for h in history[1:])][-limit:]
+            packet_frames = [[lane[k] for k in shared] for lane in history]
+        else:
+            packet_frames = [list(s)[-limit:] for s in snapshots]
+        # Size an archive after pairing. A live view keeps its fixed rolling grid.
+        if packet_limit is not None:
+            meta["rows"] = max(1, max(map(len, packet_frames)))
+            keys = [{key(f) for f in lane} for lane in packet_frames]
+            meta["packetPairs"] = len(set.intersection(*keys))
     for index,(r, window, snapshot) in enumerate(zip(receivers, visible, snapshots)):
         last = snapshot[-1] if snapshot else None
         if packet:
-            frames = ([history[index][k] for k in shared] if paired and len(snapshots)>1
-                      else list(snapshot)[-ROWS:])
+            frames = packet_frames[index]
         else:
             frames = [f for k, f in window.items() if not paired or k in common]
         if not pdp:
-            layers.append(planes(frames, r.reference, anchor, align, detrend, iq,width,packet,cir,factor))
+            layers.append(planes(frames, r.reference, anchor, align, detrend, iq,width,packet,cir,factor,
+                                 height=meta["rows"]))
         # Use a single measured packet for all three readings, never a display-filled row.
         sample=frames[-1] if frames else None
         noise=getattr(sample,'noise_floor',None)

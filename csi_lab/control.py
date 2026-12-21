@@ -2,17 +2,18 @@
 
 import json
 import secrets
+from typing import Literal
 
 from fastapi import APIRouter, Request
 
 from .http import Body, Change, Label, command, find, match, read, require
+from .inventory import LEASE, bind_paths, owners
 from .plans import detail_task, editable
 from .radio import Capture, Devices, Option, normalize
 from .recording import active_run, run_info
 from .store import digest, emit, encode, now, one, rows, uid
 
 router = APIRouter()
-LEASE = 6000
 WEB_LEASE = 16000
 
 
@@ -21,6 +22,9 @@ class Open(Body):
     task_version: int | None = None
     devices: Devices | None = None
     option: Option | None = None
+    connection_paths: dict[str, Literal["usb", "cache", "ethernet", "air"]] | None = (
+        None
+    )
 
 
 class Lease(Body):
@@ -59,79 +63,27 @@ def preset(cx, data, epoch):
             "PLAN_CHANGED",
             "请先核对已发布计划与版本",
         )
-        radio = task["radio"]
         target = task["capture"]["target_count"]
+        planned = task["radio"]
+        requested = data.connection_paths or {}
     else:
-        require(data.devices and data.option, 422, "BAD_INPUT", "请指定设备与无线参数")
-        radio = normalize(cx, data.devices, data.option, Capture(target_count=1))
-        target = 1
-    candidates = rows(
-        cx,
-        "SELECT * FROM node WHERE revoked_at IS NULL AND last_seen_at>?",
-        now() - LEASE,
-    )
-    owners = {}
-    for n in candidates:
-        caps = json.loads(n["capabilities"] or "{}")
-        if caps.get("hub_epoch") == epoch:
-            for board in caps["devices"]:
-                owners.setdefault((board["firmware_id"], board["path"]), []).append(
-                    (n, board)
-                )
-    mapping = {}
-    specs = [
-        {"role": "tx", "device_id": radio["tx_device_id"], "path": radio["tx_path"]},
-        *radio["rx"],
-    ]
-    for r in specs:
-        role = r["role"]
-        dev = find(cx, "device", r["device_id"])
-        hits = owners.get((dev["firmware_id"], r["path"]), [])
         require(
-            len(hits) == 1,
-            409,
-            "DEVICE_CONFLICT",
-            "设备离线或有多个所属节点",
-            device=dev["label"],
-            path=r["path"],
+            data.devices and data.option and not data.connection_paths,
+            422,
+            "BAD_INPUT",
+            "请指定设备与无线参数",
         )
-        n, b = hits[0]
-        require(
-            not dev["hardware_id"] or dev["hardware_id"] == b["hardware_id"],
-            409,
-            "DEVICE_CHANGED",
-            "板卡身份已改变",
-            role=role,
-        )
-        if r["path"] == "cache":
-            require(
-                (b.get("cache_capacity") or 0) >= target
-                and n["node_id"] == mapping["tx"]["node_id"],
-                409,
-                "CACHE_UNAVAILABLE",
-                "需由发射节点代收并核对缓存容量",
-                role=role,
-            )
-        require(role not in mapping, 422, "BAD_ROLES", "接收角色不得占用 tx")
-        mapping[role] = {
-            **b,
-            "device_id": dev["device_id"],
-            "node_id": n["node_id"],
-            "node_instance_id": n["node_instance_id"],
+        planned = normalize(cx, data.devices, data.option, Capture(target_count=1))
+        requested = {
+            role: path
+            for role, path in {
+                "tx": planned["tx_path"],
+                **{r["role"]: r["path"] for r in planned["rx"]},
+            }.items()
+            if path != "auto"
         }
-    require(
-        len({d["hardware_id"] for d in mapping.values()}) == len(mapping),
-        409,
-        "DEVICE_CONFLICT",
-        "物理设备重复",
-    )
-    if radio["tx_path"] == "air":
-        require(
-            mapping["tx"]["node_id"] == mapping[radio["rx"][0]["role"]]["node_id"],
-            409,
-            "BAD_PATH",
-            "无线控制需由第一路接收板桥接",
-        )
+        target = 1
+    radio, mapping = bind_paths(cx, owners(cx, epoch), planned, requested, target)
     return {
         "config": radio,
         "devices": mapping,
@@ -173,6 +125,11 @@ def queue(cx, s, kind, run=None, stage="", ttl=15000):
     mapping = devices(cx, s)
     radio = json.loads(s["config"])
     view = run_info(cx, run["run_id"]) if run else None
+    check_count = (
+        detail_task(cx, s["task_id"])["capture"]["target_count"]
+        if kind == "configure" and s["task_id"]
+        else None
+    )
     for node in {d["node_id"] for d in mapping.values()}:
         mine = {r: d for r, d in mapping.items() if d["node_id"] == node}
         if stage == "listen" and not set(mine) - {"tx"}:
@@ -194,6 +151,8 @@ def queue(cx, s, kind, run=None, stage="", ttl=15000):
             "frame_epoch": view["frame_epoch"] if view else s["frame_epoch"],
             "generation": s["generation"],
         }
+        if check_count is not None:
+            payload["target_count"] = check_count
         if view:
             payload.update(
                 package_id=view["package_id"],

@@ -154,6 +154,10 @@ def write_package(root, group, spec, cell, number, store, data, capture):
         process.attrs.update(source="he20_com13.csv", unit="complex rotation")
     for di, role in enumerate(spec["roles"]):
         item = next(i for i in pkg["items"] if i["role"] == role)
+        # Management notes are mutable. Only publish the validated snapshot,
+        # even if a phone edits an Item while the export is in the queue.
+        item.pop("version", None)
+        item["note"] = cell.get("item_notes", {}).get(role, "")
         arrival = json.loads(manifest["run"]["arrival"])
         for revision in review.get("annotations", []):
             if revision["xyz_m"] is None:

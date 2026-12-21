@@ -135,6 +135,7 @@ def candidates(cx, base):
     records = rows(
         cx,
         """SELECT p.package_id,p.status,p.triggered_at,p.version,r.station_id,r.target_count,
+        p.note package_note, (SELECT json_group_object(role,note) FROM item i WHERE i.package_id=p.package_id) item_notes,
         v.review_id,a.sha256 AS manifest_sha256,
         (SELECT max(annotation_id) FROM annotation WHERE package_id=p.package_id) annotation_id
         FROM package p JOIN run r USING(run_id)
@@ -145,7 +146,11 @@ def candidates(cx, base):
         base["scene"]["scene_version_id"],
     )
     return {
-        r["package_id"]: {**r, **base["stations"][r["station_id"]]}
+        r["package_id"]: {
+            **r,
+            "item_notes": json.loads(r["item_notes"]),
+            **base["stations"][r["station_id"]],
+        }
         for r in records
         if r["station_id"] in base["stations"]
     }

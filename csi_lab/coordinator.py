@@ -7,6 +7,7 @@ import time
 
 from . import control
 from .archive import seal
+from .capacity import CACHE_TARGET, cache_duration_ms, cache_slots, drain_timeout_ms
 from .http import Problem
 from .recording import active_run, progress, release
 from .store import emit, encode, now, one, rows
@@ -51,7 +52,18 @@ def cache_ready(commands, count, period_us):
     # Buffered receivers cannot contribute to matched until drain. A wired
     # receiver on a different host must still listen until the burst finishes.
     sent = next(c for c in commands if c["stage"] == "transmit")
-    duration = min(count + max(8, count // 5), 128) * period_us / 1000 + 40
+    # Old or memory-constrained receivers can have fewer slots than the
+    # current firmware. The bridge uses the same minimum when issuing RUN.
+    capacities = [
+        board["cache_capacity"]
+        for cmd in commands
+        if cmd.get("type") == "prepare" and cmd.get("result")
+        for board in json.loads(cmd["result"])["evidence"]["boards"].values()
+        if board.get("cache_capacity") is not None
+    ]
+    duration = cache_duration_ms(
+        count, period_us, min(capacities, default=cache_slots(CACHE_TARGET))
+    )
     return now() - sent["answered_at"] >= duration
 
 
@@ -117,7 +129,7 @@ def step(cx, s, r, elapsed):
             control.queue(cx, s, "trigger", r, "transmit", ttl=6000)
         elif complete(commands, "trigger", "transmit"):
             radio = json.loads(s["config"])
-            cache = any(d["path"] == "cache" for d in radio["rx"])
+            cache = sum(d["path"] == "cache" for d in radio["rx"])
             if cache and not cache_ready(
                 commands, r["target_count"], radio["period_us"]
             ):
@@ -126,7 +138,9 @@ def step(cx, s, r, elapsed):
             timeout = 15000 + 3 * r["target_count"] * radio["period_us"] / 1000
             if cache or pkg["matched"] >= r["target_count"] or elapsed > timeout:
                 r = progress(cx, key, {"recording"}, "draining")
-                control.queue(cx, s, "drain", r, ttl=60000 if cache else 15000)
+                control.queue(
+                    cx, s, "drain", r, ttl=drain_timeout_ms(r["target_count"], cache)
+                )
     elif state == "draining" and complete(
         commands, "abort" if r["intent"] else "drain"
     ):

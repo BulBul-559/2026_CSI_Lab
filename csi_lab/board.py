@@ -9,10 +9,14 @@ from modes import Lab
 from radio import open_port
 from transport import ETH, Burst, Ethernet, wire_row
 
+from .capacity import CACHE_TARGET, cache_duration_ms
+
 SERIALS = {"68B1A67CFFBCF0118841157148E9DE0F": 2, "5C94142152": 0, "5C94141790": 1}
 
 
-def discover(ids, ethernet=False, cache=(), air=None):
+def discover(
+    ids, ethernet=False, cache=(), air=None, *, allow_missing=False, auto_paths=False
+):
     actual = {
         SERIALS[p.serial_number]: p
         for p in list_ports.comports()
@@ -21,15 +25,21 @@ def discover(ids, ethernet=False, cache=(), air=None):
     result = []
     for fid in ids:
         opt = {}
-        if fid in cache:
-            path, port, identity = "cache", f"cache-{fid}", f"wireless-{fid}"
-            opt["cache_capacity"] = 128
-        elif fid == air:
+        if fid == air:
             path, port, identity = "air", f"air-{fid}", f"wireless-{fid}"
+        elif (fid in cache and not auto_paths) or (
+            auto_paths and fid < 2 and fid not in actual
+        ):
+            path, port, identity = "cache", f"cache-{fid}", f"wireless-{fid}"
+            opt["cache_capacity"] = CACHE_TARGET
+            if auto_paths:
+                opt["cache_fallback"] = True
         elif fid == 2 and ethernet:
             path, port, identity = "ethernet", ETH, "ethernet-2"
         else:
             if fid not in actual:
+                if allow_missing:
+                    continue
                 raise ValueError(f"找不到板卡 {fid}")
             p = actual[fid]
             path, port, identity = "usb", p.device, p.serial_number
@@ -39,9 +49,70 @@ def discover(ids, ethernet=False, cache=(), air=None):
     return result
 
 
+def ethernet_status():
+    """Verify the dedicated S31 link with INFO only. USB presence says nothing about it."""
+    try:
+        port = Ethernet()
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError):
+            return "unsupported"
+        return "no_interface"
+    except (TypeError, ValueError):
+        return "unsupported"
+    try:
+        lab = Lab()
+        lab.ports[2] = port
+        status = lab.cmd(2, "INFO")
+        return "up" if status[1] == 0 else "no_reply"
+    except (OSError, ValueError, IndexError):
+        return "no_reply"
+    finally:
+        port.close()
+
+
+def scan_links(args):
+    """Scan only the configured devices. Do not issue radio commands while idle."""
+    eth = ethernet_status() if 2 in args.ids and args.air != 2 else None
+    links = discover(
+        args.ids,
+        False,
+        args.cache,
+        args.air,
+        allow_missing=True,
+        auto_paths=args.auto_paths,
+    )
+    if eth == "up":
+        ethernet = {
+            "firmware_id": 2,
+            "port": ETH,
+            "path": "ethernet",
+            "hardware_id": "ethernet-2",
+        }
+        links.insert(0 if args.ethernet else len(links), ethernet)
+    # A wireless C5 can be either a delayed receiver or the transmitter
+    # controlled by a wired C5. A missing serial port does not prove power.
+    if args.auto_paths and any(
+        d["firmware_id"] < 2 and d["path"] == "usb" for d in links
+    ):
+        wired = {d["firmware_id"] for d in links if d["path"] in ("usb", "ethernet")}
+        for fid in args.ids:
+            if fid in wired or fid == args.air:
+                continue
+            links.append(
+                {
+                    "firmware_id": fid,
+                    "port": f"air-{fid}",
+                    "path": "air",
+                    "hardware_id": f"air-{fid}",
+                    "air_fallback": True,
+                }
+            )
+    return {"devices": links, "ethernet": eth}
+
+
 class Driver:
     def __init__(self, inventory):
-        self.inventory = {d["firmware_id"]: d for d in inventory}
+        self.set_inventory(inventory)
         self.lab = None
         self.burst = None
         self.sending = False
@@ -50,6 +121,9 @@ class Driver:
         self.tx = None
         self.tele = {}
         self.limit = None
+
+    def set_inventory(self, boards):
+        self.inventory = {(d["firmware_id"], d["path"]): d for d in boards}
 
     def cmd(self, i, line):
         st = self.lab.cmd(i, line)
@@ -83,7 +157,7 @@ class Driver:
         dev = p["devices"]
         mine = {r: dev[r] for r in p["assigned_roles"]}
         for r, d in mine.items():
-            local = self.inventory.get(d["firmware_id"])
+            local = self.inventory.get((d["firmware_id"], d["path"]))
             if not local or any(
                 d[k] != local[k] for k in ("hardware_id", "port", "path")
             ):
@@ -95,11 +169,14 @@ class Driver:
             if r != "tx" and d["path"] == "usb"
         }
         self.tx = src if "tx" in mine and cfg["tx_path"] != "air" else None
-        self.bridge = (
-            self.rx[cfg["rx"][0]["role"]]
-            if "tx" in mine and cfg["tx_path"] == "air"
-            else None
-        )
+        self.bridge = None
+        if "tx" in mine and cfg["tx_path"] == "air":
+            self.bridge = next(
+                (self.rx[d["role"]] for d in cfg["rx"] if d["role"] in self.rx),
+                None,
+            )
+            if self.bridge is None:
+                raise ValueError("无线发射控制需要同节点的 USB 接收板")
         cache = [d["firmware_id"] for d in mine.values() if d["path"] == "cache"]
         self.c = {
             "src": src,
@@ -150,8 +227,14 @@ class Driver:
                 self.burst.pull(i, 65535)
                 self.burst.pull(i, 65534)
                 status = self.burst.status[str(i)]
-                if status["count"] or status["capacity"] < p.get("target_count", 1):
-                    raise ValueError("缓存容量不足或未清空")
+                target = p.get("target_count", 1)
+                if status["count"]:
+                    raise ValueError(f"{r} 路无线缓存在采集前未清空")
+                if status["capacity"] < target:
+                    raise ValueError(
+                        f"{r} 路仅有 {status['capacity']} 个缓存槽，目标 {target} 包。"
+                        "请检查接收板固件与 PSRAM，或改用 USB。"
+                    )
                 report.update(
                     cache_capacity=status["capacity"],
                     count=status["count"],
@@ -164,7 +247,34 @@ class Driver:
             reports[r] = report
         if observation and not any(d["path"] == "cache" for d in dev.values()):
             self.transmit(None)
+            if self.bridge is not None:
+                self.check_air(cfg)
+                reports["tx"].update(source="air_csi", bridge=self.bridge)
+                for r, i in self.rx.items():
+                    if i == self.bridge:
+                        reports[r].update(source="CFG", actual=self.tele[str(i)])
         return reports
+
+    def check_air(self, cfg):
+        # AIR itself is acknowledged by the wired bridge, not the transmitter.
+        # Lab.read checks CRC and frame_epoch. Consume only setup previews here,
+        # before any recording exists. Formal samples get a fresh frame_epoch.
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            self.renew()
+            for row in self.lab.read(self.bridge, True):
+                if (
+                    row[2] == cfg["fmt"]
+                    and row[3] in (cfg["length"], cfg["length"] + 2)
+                    and row[4] == cfg["channel"]
+                    and row[5] == cfg["secondary"]
+                    and not row[7]
+                ):
+                    return
+            time.sleep(0.005)
+        raise ValueError(
+            "无线发射未收到本次会话的有效 CSI，请检查发射板供电、固件和距离"
+        )
 
     def transmit(self, target):
         if self.bridge is not None:
@@ -179,8 +289,7 @@ class Driver:
             cap = min(v["capacity"] for v in self.burst.status.values())
             self.limit = (
                 time.monotonic()
-                + min(target + max(8, target // 5), cap) * self.c["period"] / 1e6
-                + 0.04
+                + cache_duration_ms(target, self.c["period"], cap) / 1000
             )
         self.keep = 0
         self.renew()
@@ -234,18 +343,30 @@ class Driver:
             time.sleep(0.003)
         summary = {}
         p = cmd["payload"]
+        buffered = {}
         for r in p["assigned_items"]:
             i = p["devices"][r]["firmware_id"]
             if r in self.rx:
                 summary[r] = {"crc_errors": self.lab.crc[i]}
-            elif self.burst:
+            elif self.burst and cmd["type"] == "drain":
+                if not alive():
+                    raise TimeoutError("回传中断")
                 self.burst.pull(i, 65535)
-                count = self.burst.status[str(i)]["count"]
-                for index in range(count):
-                    if not alive():
-                        raise TimeoutError("回传中断")
-                    append({r: [self.burst.pull(i, index)]})
+                status = self.burst.status[str(i)]
+                count = status["count"]
+                if not 0 <= count <= status["capacity"]:
+                    raise ValueError(f"{r} 路板端缓存数量无效")
+                buffered[r] = (i, count)
                 summary[r] = {"cache_count": count}
+        # Interleave reads to renew every receiver and stream both lanes to
+        # the Hub, even if one captured fewer packets than its peer.
+        for index in range(max((n for _, n in buffered.values()), default=0)):
+            for r, (i, count) in buffered.items():
+                if index >= count:
+                    continue
+                if not alive():
+                    raise TimeoutError("回传中断")
+                append({r: [self.burst.pull(i, index)]})
         return summary
 
     def close(self):

@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import __version__
-from .board import Driver, discover
+from .board import Driver, scan_links
 from .frames import Frame, pack
 
 
@@ -208,11 +208,15 @@ class Preview:
 
 
 class Agent:
-    def __init__(self, call, node_id, boards, driver=None):
+    def __init__(self, call, node_id, boards, driver=None, scanner=None, probe=None):
         self.call = call
         self.peer = {"node_id": node_id, "node_instance_id": str(uuid.uuid4())}
         self.driver = driver or Driver(boards)
         self.boards = boards
+        self.scanner = scanner
+        self.probe = probe
+        self.refresh_id = None
+        self.scan = None
         self.upload = None
         self.exit = threading.Event()
         self.commands = queue.Queue(maxsize=1)
@@ -223,24 +227,30 @@ class Agent:
         self.active_run = None
         self.allowed = None
         self.revoked = set()
+        self.drained_run = None
         self.showing = None
         self.preview = None
 
     def heartbeat(self):
         offered = 0
+        reported = None
         try:
             while not self.exit.is_set():
                 start = time.monotonic()
+                scan = self.scan
                 reply = self.call(
                     "exchange",
                     {
                         **self.peer,
                         "last_command_no": self.last,
                         "telemetry": self.driver.tele.copy(),
+                        **({"scan": scan} if scan is not reported else {}),
                     },
                 )
                 if reply["hub_epoch"] != self.peer["hub_epoch"]:
                     raise Rejected("Hub 已重启")
+                reported = scan
+                self.refresh_id = reply.get("refresh_id")
                 self.expires = start + reply["lease_ms"] / 1000
                 self.allowed = reply["session"] and reply["session"]["session_id"]
                 for cmd in reply["commands"]:
@@ -317,12 +327,30 @@ class Agent:
             else:
                 raise Rejected("未知启动阶段")
         elif kind in ("drain", "abort"):
+            if kind == "abort" and c["run_id"] and c["run_id"] == self.drained_run:
+                # A faster peer may have already sealed its wired lane while
+                # the other node was still reading the receiver cache.
+                evidence["state"] = "aborted"
+                return evidence
             if self.active_run != c["run_id"]:
                 raise Rejected("录制代次不符")
             if not self.upload:
                 self.upload = Upload(c, self.peer, self.call, self.executor)
-            summary = self.driver.drain(c, self.upload.append, self.alive)
+
+            def active():
+                if kind == "drain" and c["run_id"] in self.revoked:
+                    raise InterruptedError("回传已取消")
+                return self.alive() and time.monotonic() < deadline
+
+            try:
+                summary = self.driver.drain(c, self.upload.append, active)
+            except InterruptedError:
+                if kind != "drain" or c["run_id"] not in self.revoked:
+                    raise
+                # The next abort command seals the prefix already uploaded.
+                return
             self.upload.end(summary, "complete" if kind == "drain" else "cancelled")
+            self.drained_run = c["run_id"]
             self.preview = None
             self.upload = None
             self.active_run = None
@@ -344,7 +372,9 @@ class Agent:
         except Exception as exc:  # noqa: BLE001 - driver errors must stop radios and fail the command
             self.close()
             data.update(ok=False, error=str(exc)[:300])
-        if c["type"] != "void":
+        if c["type"] != "void" and not (
+            c["type"] == "drain" and c["run_id"] in self.revoked
+        ):
             self.call("commands/" + c["command_id"] + "/ack", data, method="PUT")
         self.last = c["command_no"]
 
@@ -354,6 +384,7 @@ class Agent:
             {**self.peer, "driver": __version__, "protocol": 1, "devices": self.boards},
         )
         self.peer["hub_epoch"] = info["hub_epoch"]
+        next_scan = 0
         beat = threading.Thread(target=self.heartbeat, name="heartbeat")
         with (
             ThreadPoolExecutor(
@@ -379,6 +410,33 @@ class Agent:
                                 self.upload.append(rows)
                             if self.preview:
                                 self.preview.append(rows)
+                        elif (
+                            self.scanner
+                            and info.get("accept_scan")
+                            and not self.allowed
+                            and (
+                                time.monotonic() >= next_scan
+                                or (
+                                    self.refresh_id
+                                    and self.refresh_id
+                                    != (self.scan or {}).get("refresh_id")
+                                )
+                            )
+                        ):
+                            request_id = self.refresh_id
+                            latest = self.scanner()
+                            if (
+                                self.probe
+                                and info.get("accept_presence")
+                                and not self.allowed
+                            ):
+                                latest["presence"] = self.probe(
+                                    latest["devices"], bool(request_id)
+                                )
+                                latest["refresh_id"] = request_id
+                            self.driver.set_inventory(latest["devices"])
+                            self.scan = latest
+                            next_scan = time.monotonic() + 2
                     else:
                         self.perform(c, deadline)
             finally:
@@ -390,6 +448,8 @@ class Agent:
 
 
 def main():
+    from .presence import poll
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
     parser.add_argument("--name", required=True)
@@ -397,12 +457,16 @@ def main():
     parser.add_argument("--ids", nargs="+", type=int, required=True, choices=range(3))
     parser.add_argument("--air", type=int, choices=range(3))
     parser.add_argument("--ethernet", action="store_true")
+    parser.add_argument(
+        "--auto-paths",
+        action="store_true",
+        help="优先检测有线板卡，允许缺席的发射板经本机 USB C5 无线控制、接收板经有线发射板回传",
+    )
     parser.add_argument("--cache", nargs="+", type=int, default=[], choices=range(2))
     parser.add_argument(
         "--credentials", type=Path, default=Path("node-credentials.json")
     )
     args = parser.parse_args()
-    boards = discover(args.ids, args.ethernet, args.cache, args.air)
     api = Endpoint(args.url, args.ca)
     file = args.credentials
     if file.exists():
@@ -426,7 +490,29 @@ def main():
             json.dump(cred, out)
     api.token = cred["token"]
     print(args.name, "ready", flush=True)
-    Agent(api.call, cred["node_id"], boards).run()
+    while True:
+        try:
+            scan = scan_links(args)
+            # v1 hello accepts only one entry per device. The idle scan reports
+            # extra usable routes when the Hub advertises that extension.
+            boards = {}
+            for board in scan["devices"]:
+                boards.setdefault(board["firmware_id"], board)
+            Agent(
+                api.call,
+                cred["node_id"],
+                list(boards.values()),
+                scanner=lambda: scan_links(args),
+                probe=poll,
+            ).run()
+            return
+        except Rejected as exc:
+            if "STALE_INSTANCE" not in str(exc) and "NODE_BUSY" not in str(exc):
+                raise
+        except (OSError, http.client.HTTPException):
+            pass
+        print("Hub 失联或租期过期，等待原会话释放后重新登记。", flush=True)
+        time.sleep(7)
 
 
 if __name__ == "__main__":

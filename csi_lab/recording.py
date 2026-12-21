@@ -8,6 +8,7 @@ from pydantic import Field
 
 from .geometry import XYZ
 from .http import Body, Change, Label, command, find, match, read, require
+from .inventory import compatible
 from .plans import detail_task, editable, station_info
 from .radio import Capture
 from .store import emit, encode, now, one, rows, uid
@@ -123,7 +124,7 @@ def checked_station(cx, key, plan_id, session_id, generation):
         session["state"] == "ready"
         and session["generation"] == generation
         and task["task_id"] == session["task_id"]
-        and task["radio"] == json.loads(session["config"]),
+        and compatible(task["radio"], json.loads(session["config"])),
         409,
         "SESSION_CHANGED",
         "请核对当前会话、设备与任务",

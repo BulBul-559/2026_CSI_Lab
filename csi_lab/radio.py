@@ -7,6 +7,7 @@ from pydantic import Field
 
 from modes import MODES, choices, expected
 
+from .capacity import CACHE_TARGET, WIRED_TARGET
 from .http import Body, Label, read, require
 from .store import now, rows, uid
 
@@ -27,14 +28,14 @@ def seed(store):
 class RX(Body):
     role: Label
     device_id: Label
-    path: Literal["usb", "cache"] = "usb"
+    path: Literal["auto", "usb", "cache"] = "auto"
     movement: Literal["fixed", "moving"] = "moving"
     purpose: Literal["target", "reference"] = "target"
 
 
 class Devices(Body):
     tx_device_id: Label
-    tx_path: Literal["usb", "ethernet", "air"] = "usb"
+    tx_path: Literal["auto", "usb", "ethernet", "air"] = "auto"
     rx: list[RX] = Field(min_length=1, max_length=2)
 
 
@@ -47,7 +48,7 @@ class Option(Body):
 
 class Capture(Body):
     strategy: Literal["valid_count"] = "valid_count"
-    target_count: int = Field(default=100, ge=1, le=5000)
+    target_count: int = Field(default=100, ge=1, le=WIRED_TARGET)
     settle_ms: int = Field(default=3000, ge=0)
 
 
@@ -90,6 +91,7 @@ def normalize(cx, devices, option, capture):
         and set(rx) <= {0, 1}
         and tx not in rx
         and len(set(rx)) == len(rx)
+        and all(r.role != "tx" for r in devices.rx)
         and len({r.role for r in devices.rx}) == len(rx),
         422,
         "DEVICE_CONFLICT",
@@ -108,7 +110,7 @@ def normalize(cx, devices, option, capture):
         "BAD_PATH",
         "缓存回传需要有线控制 Tx",
     )
-    limit = 128 if cache else 5000
+    limit = CACHE_TARGET if cache else WIRED_TARGET
     require(
         capture.target_count <= limit,
         422,
@@ -140,7 +142,7 @@ def capabilities(request: Request):
             "modes": modes,
             "min_period_us": 500,
             "max_period_us": 100000,
-            "count_limit": 5000,
-            "cache_limit": 128,
+            "count_limit": WIRED_TARGET,
+            "cache_limit": CACHE_TARGET,
             "requires_device_check": True,
         }

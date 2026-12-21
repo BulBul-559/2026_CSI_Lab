@@ -187,10 +187,11 @@ class Registration(Body):
         list[Annotated[list[FiniteFloat], Field(min_length=4, max_length=4)]],
         Field(min_length=4, max_length=4),
     ]
-    check_lengths_m: Annotated[
-        list[Annotated[FiniteFloat, Field(gt=0)]], Field(min_length=2)
-    ]
-    direction_check: Label
+    # Accept legacy registration metadata without requiring manual checks.
+    check_lengths_m: (
+        Annotated[list[Annotated[FiniteFloat, Field(gt=0)]], Field(min_length=2)] | None
+    ) = None
+    direction_check: Label | None = None
 
     def checked(self):
         mat = np.asarray(self.model_to_project)
@@ -203,7 +204,7 @@ class Registration(Body):
             "配准矩阵必须可逆，轴正交且缩放符合源单位",
         )
         return {
-            **self.model_dump(),
+            **self.model_dump(exclude_none=True),
             "project_to_model": np.linalg.inv(mat).tolist(),
             "mirrored": bool(np.linalg.det(basis) < 0),
         }

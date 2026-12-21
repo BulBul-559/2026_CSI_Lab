@@ -1,0 +1,362 @@
+"""Shared node lease, connection inventory and per-session path resolution."""
+
+import json
+from copy import deepcopy
+
+from .capacity import CACHE_TARGET, WIRED_TARGET
+from .http import find, require
+from .store import now, rows
+
+LEASE = 6000
+FRESH = 60000
+BEAT_TTL = 6000
+PATH = {"usb": "USB", "ethernet": "RJ45", "cache": "无线缓存", "air": "无线控制"}
+
+
+def fallback(board):
+    return (board["path"] == "cache" and board.get("cache_fallback")) or (
+        board["path"] == "air" and board.get("air_fallback")
+    )
+
+
+def directory(cx, epoch):
+    items = rows(
+        cx,
+        """SELECT node_id,name,node_instance_id,version,capabilities,
+                       last_seen_at,revoked_at FROM node ORDER BY created_at""",
+    )
+    cutoff = now() - LEASE
+    for n in items:
+        caps = json.loads(n.pop("capabilities") or "{}")
+        n["online"] = bool(
+            not n["revoked_at"]
+            and caps.get("hub_epoch") == epoch
+            and n["last_seen_at"]
+            and n["last_seen_at"] > cutoff
+        )
+        n["devices"] = caps.get("devices", [])
+        n["driver"] = caps.get("driver")
+        n["telemetry"] = caps.get("telemetry", {})
+        n["scanned_at"] = caps.get("scanned_at")
+        n["ethernet"] = caps.get("ethernet")
+        n["checks"] = caps.get("checks", {})
+        n["presence"] = caps.get("presence", {})
+        n["can_probe"] = caps.get("can_probe", False)
+        n["completed_refresh"] = caps.get("completed_refresh")
+    # A wireless candidate is not another owner when a different online
+    # node has this board connected or explicitly assigned.
+    claimed = {
+        b["firmware_id"]
+        for n in items
+        if n["online"]
+        for b in n["devices"]
+        if not fallback(b)
+    }
+    for n in items:
+        n["devices"] = [
+            b for b in n["devices"] if not (fallback(b) and b["firmware_id"] in claimed)
+        ]
+    return items
+
+
+def check_key(board):
+    return (
+        f"{board['firmware_id']}:{board['path']}:{board['port']}:{board['hardware_id']}"
+    )
+
+
+def remember(cx, node, command, answer):
+    """Only an actual firmware response verifies a cache board, never its registration."""
+    caps = json.loads(node["capabilities"])
+    checks = caps.setdefault("checks", {})
+    reports = answer.evidence.get("boards", {}) if answer.ok else {}
+    for role in command["assigned_roles"]:
+        board = command["devices"][role]
+        report = reports.get(role, {})
+        if board["path"] == "air" and (answer.ok and report.get("source") != "air_csi"):
+            # Prepare does not transmit and older agents only checked the bridge.
+            continue
+        # A failed grouped command cannot identify which endpoint failed.
+        checks[check_key(board)] = {
+            "at": now(),
+            "ok": answer.ok,
+            "error": "" if answer.ok else answer.error[:210],
+            "capacity": report.get("cache_capacity"),
+            "temperature": (report.get("actual") or {}).get("temperature_c")
+            if isinstance(report.get("actual"), dict)
+            else None,
+        }
+    cx.execute(
+        "UPDATE node SET capabilities=? WHERE node_id=?",
+        (json.dumps(caps), node["node_id"]),
+    )
+
+
+def radio_state(report, stamp):
+    if stamp - report["at"] > BEAT_TTL:
+        return "offline"
+    if report["result"] in ("unsupported", "busy"):
+        return "unverified"
+    if (
+        report["result"] in ("no_bridge", "bridge_error")
+        or report["misses"] >= 2
+        or (report["manual"] and report["misses"])
+    ):
+        return "offline"
+    if report["seen_at"] is None:
+        return "unverified"
+    return "verified" if stamp - report["seen_at"] <= BEAT_TTL else "offline"
+
+
+def status(cx, epoch):
+    nodes = directory(cx, epoch)
+    stamp = now()
+    occupied = {
+        r["node_id"]
+        for r in rows(
+            cx,
+            """SELECT DISTINCT node_id FROM session_device
+        JOIN session USING(session_id) WHERE state IN ('configuring','ready','stopping')""",
+        )
+    }
+    devices = rows(cx, "SELECT * FROM device ORDER BY firmware_id")
+    for dev in devices:
+        links = dev["links"] = []
+        for n in nodes:
+            if n["revoked_at"]:
+                continue
+            for b in n["devices"]:
+                if b["firmware_id"] != dev["firmware_id"]:
+                    continue
+                check = n["checks"].get(check_key(b))
+                fresh = check and stamp - check["at"] <= FRESH and check["ok"]
+                state = "unverified"
+                radio = b["path"] in ("cache", "air")
+                report = n["presence"].get(str(b["firmware_id"])) if radio else None
+                paused = n["node_id"] in occupied
+                if not n["online"]:
+                    state = "offline"
+                elif (
+                    report and not paused and (not fresh or report["at"] >= check["at"])
+                ):
+                    state = radio_state(report, stamp)
+                elif fresh:
+                    state = "verified"
+                elif (
+                    b["path"] in ("usb", "ethernet")
+                    and n["scanned_at"]
+                    and stamp - n["scanned_at"] <= FRESH
+                ):
+                    state = "detected"
+                links.append(
+                    {
+                        **b,
+                        "node_id": n["node_id"],
+                        "node_name": n["name"],
+                        "available": n["online"],
+                        "state": state,
+                        "presence": report,
+                        "paused": paused,
+                        "check": check,
+                    }
+                )
+        active = [l for l in links if l["available"]]
+        if not active:
+            dev["state"] = "offline"
+        elif len({l["node_id"] for l in active if not fallback(l)}) > 1:
+            dev["state"] = "conflict"
+        else:
+            dev["state"] = next(
+                s
+                for s in ("verified", "detected", "unverified", "offline")
+                if any(l["state"] == s for l in active)
+            )
+    return {
+        "nodes": nodes,
+        "devices": devices,
+        "at": stamp,
+        "lease_ms": LEASE,
+        "fresh_ms": FRESH,
+    }
+
+
+def apply_paths(planned, paths, target):
+    """Only change transport. Never replace the device, role, RF or placement."""
+    radio = deepcopy(planned)
+    require(
+        set(paths) <= {"tx", *(r["role"] for r in radio["rx"])},
+        422,
+        "BAD_PATH",
+        "连接方式中包含未知角色",
+    )
+    tx = radio["tx_path"] = paths.get("tx", radio["tx_path"])
+    require(tx in ("usb", "ethernet", "air"), 422, "BAD_PATH", "发射端不支持此接入方式")
+    for r in radio["rx"]:
+        r["path"] = paths.get(r["role"], r["path"])
+        require(
+            r["path"] in ("usb", "cache"), 422, "BAD_PATH", "接收端不支持此接入方式"
+        )
+    cache = any(r["path"] == "cache" for r in radio["rx"])
+    require(not cache or tx != "air", 422, "BAD_PATH", "无线缓存需要有线连接发射板")
+    if cache:
+        require(
+            target <= CACHE_TARGET,
+            422,
+            "CAPACITY_EXCEEDED",
+            f"目标 {target} 包超出无线缓存上限 {CACHE_TARGET} 包。请接回 USB 或降低目标后重建任务。",
+        )
+    radio["planned_limit"] = CACHE_TARGET if cache else WIRED_TARGET
+    return radio
+
+
+def compatible(planned, actual):
+    if planned == actual:
+        return True
+    cfg = deepcopy(planned)
+    cfg["tx_path"] = actual.get("tx_path")
+    cfg["planned_limit"] = actual.get("planned_limit")
+    for a, b in zip(cfg["rx"], actual.get("rx", [])):
+        a["path"] = b.get("path")
+    return cfg == actual
+
+
+def owners(cx, epoch):
+    available = {}
+    stamp = now()
+    for node in directory(cx, epoch):
+        if node["online"]:
+            for board in node["devices"]:
+                report = node["presence"].get(str(board["firmware_id"]))
+                if (
+                    board["path"] in ("air", "cache")
+                    and report
+                    and radio_state(report, stamp) == "offline"
+                ):
+                    continue
+                available.setdefault(board["firmware_id"], []).append((node, board))
+    return available
+
+
+def bind_paths(cx, inventory, planned, requested, target):
+    """Choose current transports without changing the saved plan or its role order.
+
+    A device can be offered by multiple wireless relays. Bind a buffered receiver
+    to the wired sender's node, or an air sender to one of its actual USB receivers.
+    Explicit paths are reserved for manual diagnostics and legacy clients.
+    """
+    ids = {d["device_id"]: d["firmware_id"] for d in rows(cx, "SELECT * FROM device")}
+
+    def choose(identity, paths, default):
+        return next(
+            (
+                d["path"]
+                for _, d in inventory.get(ids.get(identity), [])
+                if d["path"] in paths
+            ),
+            default,
+        )
+
+    selected = {
+        "tx": choose(planned["tx_device_id"], ("usb", "ethernet", "air"), "usb"),
+        **{
+            r["role"]: choose(r["device_id"], ("usb", "cache"), "usb")
+            for r in planned["rx"]
+        },
+    }
+    radio = apply_paths(planned, {**selected, **requested}, target)
+    tx = {"role": "tx", "device_id": radio["tx_device_id"], "path": radio["tx_path"]}
+    mapping = {}
+    if tx["path"] != "air":
+        mapping["tx"] = resolve(cx, inventory, tx)
+    for r in radio["rx"]:
+        role = r["role"]
+        require(role != "tx" and role not in mapping, 422, "BAD_ROLES", "接收角色冲突")
+        nodes = [mapping["tx"]["node_id"]] if r["path"] == "cache" else []
+        b = mapping[role] = resolve(cx, inventory, r, nodes)
+        if nodes:
+            require(
+                b["node_id"] in nodes,
+                409,
+                "CACHE_UNAVAILABLE",
+                f"{role} 路无线缓存需要同一节点的有线发射板",
+                role=role,
+            )
+            require(
+                (b.get("cache_capacity") or 0) >= target,
+                409,
+                "CACHE_UNAVAILABLE",
+                f"{role} 路缓存容量不足，计划需要 {target} 包",
+                role=role,
+            )
+    if tx["path"] == "air":
+        nodes = [b["node_id"] for b in mapping.values()]
+        b = mapping["tx"] = resolve(cx, inventory, tx, nodes)
+        # Older manually configured agents use only the first receiver.
+        require(
+            b["node_id"] in (nodes if fallback(b) else nodes[:1]),
+            409,
+            "BAD_PATH",
+            "无线控制发射板需要同节点的 USB 接收板桥接",
+        )
+    require(
+        len({d["hardware_id"] for d in mapping.values()}) == len(mapping),
+        409,
+        "DEVICE_CONFLICT",
+        "物理设备重复",
+    )
+    return radio, mapping
+
+
+def resolve(cx, inventory, spec, preferred_nodes=()):
+    dev = find(cx, "device", spec["device_id"])
+    label, path = dev["label"], spec["path"]
+    if path == "ethernet":
+        require(dev["model"] == "S31", 422, "BAD_PATH", "仅 S31 支持 RJ45")
+    options = inventory.get(dev["firmware_id"], [])
+    require(
+        options,
+        409,
+        "DEVICE_OFFLINE",
+        f"{label} 未在在线节点上发现。请检查接线、节点进程和设备管理页。",
+        device=label,
+        path=path,
+    )
+    names = sorted({n["name"] for n, _ in options})
+    require(
+        len({n["node_id"] for n, b in options if not fallback(b)}) <= 1,
+        409,
+        "DEVICE_CONFLICT",
+        f"{label} 被多个节点同时登记（{'、'.join(names)}）。请只保留实际接入的节点。",
+        device=label,
+        path=path,
+    )
+    hits = [(n, b) for n, b in options if b["path"] == path]
+    if hits and all(fallback(b) for _, b in hits):
+        for node_id in preferred_nodes:
+            selected = [(n, b) for n, b in hits if n["node_id"] == node_id]
+            if selected:
+                hits = selected
+                break
+    actual = "、".join(PATH[b["path"]] for n, b in options)
+    require(
+        len(hits) == 1,
+        409,
+        "PATH_MISMATCH",
+        f"{label} 当前在 {names[0]} 可用{actual}，需要{PATH[path]}。请检查接线，无线发射需要 USB 接收板桥接。",
+        device=label,
+        path=path,
+    )
+    n, b = hits[0]
+    require(
+        not dev["hardware_id"] or dev["hardware_id"] == b["hardware_id"],
+        409,
+        "DEVICE_CHANGED",
+        f"{label} 物理身份已改变",
+        role=spec["role"],
+    )
+    return {
+        **b,
+        "device_id": dev["device_id"],
+        "node_id": n["node_id"],
+        "node_instance_id": n["node_instance_id"],
+    }

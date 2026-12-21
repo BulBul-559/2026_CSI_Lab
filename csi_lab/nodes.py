@@ -13,7 +13,8 @@ from starlette.concurrency import run_in_threadpool
 from . import archive, control, live
 from .frames import MAX_BYTES
 from .http import Body, Change, Label, Problem, command, find, match, read, require
-from .store import digest, emit, encode, now, one, rows, uid
+from .inventory import directory, remember, status
+from .store import digest, emit, encode, now, one, uid
 
 router = APIRouter()
 wire = APIRouter(prefix="/node/v1")
@@ -32,6 +33,8 @@ class Board(Body):
     port: Label
     path: Literal["usb", "ethernet", "cache", "air"] = "usb"
     cache_capacity: int | None = Field(default=None, ge=0)
+    cache_fallback: bool = False
+    air_fallback: bool = False
     firmware: str = ""
 
 
@@ -46,7 +49,31 @@ class Hello(Instance):
     devices: list[Board] = Field(max_length=3)
 
 
+class Presence(Body):
+    firmware_id: int = Field(ge=0, le=2)
+    result: Literal[
+        "heartbeat",
+        "reply",
+        "timeout",
+        "no_bridge",
+        "bridge_error",
+        "busy",
+        "unsupported",
+    ]
+    age_ms: int = Field(default=0, ge=0, le=3000)
+    via: Label | None = None
+
+
+class Scan(Body):
+    presence: list[Presence] | None = Field(default=None, max_length=3)
+    refresh_id: Label | None = None
+    # S31 USB + Ethernet, a wired C5 bridge, a wireless C5 in either role.
+    devices: list[Board] = Field(max_length=5)
+    ethernet: Literal["up", "no_reply", "no_interface", "unsupported"] | None = None
+
+
 class Ping(Instance):
+    scan: Scan | None = None
     hub_epoch: Label
     last_command_no: int = Field(ge=0)
     session_id: Label | None = None
@@ -102,23 +129,36 @@ def verify(request, cx, peer=None, instance=True):
     return node
 
 
-def directory(cx, epoch):
-    items = rows(
-        cx,
-        "SELECT node_id,name,node_instance_id,version,capabilities,last_seen_at,revoked_at FROM node ORDER BY created_at",
-    )
-    for n in items:
-        caps = json.loads(n.pop("capabilities") or "{}")
-        n["online"] = bool(
-            not n["revoked_at"]
-            and caps.get("hub_epoch") == epoch
-            and n["last_seen_at"]
-            and n["last_seen_at"] > now() - LEASE
+@router.get("/inventory")
+def inventory(request: Request):
+    with read(request) as (cx, _):
+        return status(cx, request.app.state.store.epoch)
+
+
+@router.post("/inventory/refresh")
+def refresh(request: Request, data: Body):
+    def apply(cx, who):
+        pending, skipped = {}, []
+        for n in directory(cx, request.app.state.store.epoch):
+            if not n["online"]:
+                continue
+            key = n["node_id"]
+            if not n["can_probe"] or member(cx, key):
+                skipped.append(n["name"])
+                continue
+            caps = json.loads(find(cx, "node", key)["capabilities"])
+            if now() - caps.get("requested_at", 0) > 5000 or not caps.get("refresh_id"):
+                caps.update(refresh_id=uid(), requested_at=now())
+                cx.execute(
+                    "UPDATE node SET capabilities=? WHERE node_id=?",
+                    (encode(caps), key),
+                )
+            pending[key] = caps["refresh_id"]
+        return Change(
+            "inventory.refresh", uid(), {"pending": pending, "skipped": skipped}
         )
-        n["devices"] = caps.get("devices", [])
-        n["driver"] = caps.get("driver")
-        n["telemetry"] = caps.get("telemetry", {})
-    return items
+
+    return command(request, data, apply)
 
 
 @router.get("/nodes")
@@ -215,6 +255,8 @@ def hello(request: Request, data: Hello):
             emit(cx, "node.hello", data.node_id, n["version"] + 1)
         return {
             "hub_epoch": store.epoch,
+            "accept_scan": True,
+            "accept_presence": True,
             "heartbeat_ms": 1000,
             "lease_ms": LEASE,
             "protocol": 1,
@@ -229,6 +271,57 @@ def exchange(request: Request, data: Ping):
         caps = json.loads(n["capabilities"])
         require(caps["hub_epoch"] == store.epoch, 409, "STALE_INSTANCE", "需要重新登记")
         caps["telemetry"] = data.telemetry
+        session = member(cx, data.node_id)
+        if data.scan and not session:
+            boards = data.scan.devices
+            require(
+                len({(b.firmware_id, b.path) for b in boards})
+                == len({b.hardware_id for b in boards})
+                == len({b.port for b in boards})
+                == len(boards),
+                422,
+                "DEVICE_CONFLICT",
+                "扫描报告内设备路径或物理标识重复",
+            )
+            latest = [b.model_dump() for b in boards]
+            if latest != caps["devices"]:
+                caps.pop("checks", None)
+                caps.pop("presence", None)
+            if data.scan.presence is not None:
+                wireless = {b.firmware_id for b in boards if b.path in ("air", "cache")}
+                require(
+                    {p.firmware_id for p in data.scan.presence} == wireless
+                    and len(data.scan.presence) == len(wireless),
+                    422,
+                    "BAD_PRESENCE",
+                    "无线核验与设备清单不匹配",
+                )
+                stamp = now()
+                reports = {}
+                for p in data.scan.presence:
+                    key = str(p.firmware_id)
+                    previous = caps.get("presence", {}).get(key, {})
+                    seen = previous.get("seen_at")
+                    if p.result in ("reply", "heartbeat"):
+                        seen = stamp - p.age_ms
+                    misses = (
+                        previous.get("misses", 0) + 1 if p.result == "timeout" else 0
+                    )
+                    reports[key] = {
+                        **p.model_dump(),
+                        "seen_at": seen,
+                        "at": stamp,
+                        "misses": misses,
+                        "manual": bool(data.scan.refresh_id),
+                    }
+                caps.update(can_probe=True, presence=reports)
+                if data.scan.refresh_id and data.scan.refresh_id == caps.get(
+                    "refresh_id"
+                ):
+                    caps["completed_refresh"] = caps.pop("refresh_id")
+            caps.update(devices=latest, ethernet=data.scan.ethernet, scanned_at=now())
+        if session or now() - caps.get("requested_at", 0) > 5000:
+            caps.pop("refresh_id", None)
         cx.execute(
             "UPDATE node SET last_seen_at=?,capabilities=? WHERE node_id=?",
             (now(), encode(caps), data.node_id),
@@ -236,7 +329,8 @@ def exchange(request: Request, data: Ping):
         return {
             "hub_epoch": store.epoch,
             "lease_ms": LEASE,
-            "session": member(cx, data.node_id),
+            "session": session,
+            "refresh_id": caps.get("refresh_id"),
             "commands": control.inbox(cx, n, data.last_command_no),
         }
 
@@ -252,7 +346,7 @@ class Answer(Instance):
 @wire.put("/commands/{key}/ack")
 def answer(request: Request, key: str, data: Answer):
     with request.app.state.store.transaction(True) as cx:
-        verify(request, cx, data)
+        node = verify(request, cx, data)
         cmd = one(
             cx,
             "SELECT * FROM node_command WHERE command_id=? AND node_id=? AND node_instance_id=? AND hub_epoch=? AND command_no=?",
@@ -329,6 +423,8 @@ def answer(request: Request, key: str, data: Answer):
                             "缓存未就绪",
                             role=r,
                         )
+        if cmd["type"] in ("configure", "prepare"):
+            remember(cx, node, p, data)
         cx.execute(
             "UPDATE node_command SET state='ack',result=?,answered_at=? WHERE command_id=?",
             (result, now(), key),

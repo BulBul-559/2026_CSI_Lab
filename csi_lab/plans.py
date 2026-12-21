@@ -8,13 +8,16 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import Field
 
+from . import maps
 from .geometry import XYZ
 from .http import Body, Change, Label, Problem, command, find, match, read, require
+from .layouts import layout_for, layout_hash
 from .radio import Capture, Devices, Option, normalize
 from .scenes import active
 from .store import digest, encode, now, one, rows, uid
 
 router = APIRouter()
+router.include_router(maps.router)
 
 
 class Job(Body):
@@ -99,34 +102,40 @@ def combinations(job):
                 yield f"{i}.{j}.{k}", tx, opt, devices
 
 
+def validate_job(cx, scene_id, owner, data):
+    sites = {
+        r[0]
+        for r in cx.execute(
+            "SELECT tx_site_id FROM tx_site WHERE scene_version_id=? AND job_id IS ?",
+            (scene_id, owner),
+        )
+    }
+    require(
+        set(data.tx_site_ids) <= sites
+        and len(set(data.tx_site_ids)) == len(data.tx_site_ids),
+        422,
+        "BAD_TX",
+        "Tx 位置重复或不在当前布局",
+    )
+    codes = {c for c, *_ in combinations(data)}
+    require(
+        set(data.required_combinations) <= codes and data.exceptions.keys() <= codes,
+        422,
+        "BAD_MATRIX",
+        "必采或例外组合不存在",
+    )
+
+
 @router.post("/scenes/{scene_id}/jobs")
 def new_job(request: Request, scene_id: str, data: Job):
+    """Compatibility endpoint for clients planning points before creating a Job."""
+
     def apply(cx, _):
         editable(cx, scene_id)
-        sites = {
-            p["tx_site_id"]
-            for p in rows(
-                cx, "SELECT tx_site_id FROM tx_site WHERE scene_version_id=?", scene_id
-            )
-        }
-        require(
-            set(data.tx_site_ids) <= sites
-            and len(set(data.tx_site_ids)) == len(data.tx_site_ids),
-            422,
-            "BAD_TX",
-            "Tx 位置重复或不在当前场景",
-        )
-        codes = {c for c, *_ in combinations(data)}
-        require(
-            set(data.required_combinations) <= codes
-            and data.exceptions.keys() <= codes,
-            422,
-            "BAD_MATRIX",
-            "必采或例外组合不存在",
-        )
+        validate_job(cx, scene_id, None, data)
         key = uid()
         cx.execute(
-            "INSERT INTO job VALUES(?,?,?,?,1,?,?)",
+            "INSERT INTO job(job_id,scene_version_id,name,scope,created_at,updated_at,layout_locked) VALUES(?,?,?,?,?,?,1)",
             (key, scene_id, data.name, encode(data.model_dump()), now(), now()),
         )
         return Change(
@@ -135,6 +144,58 @@ def new_job(request: Request, scene_id: str, data: Job):
             {**detail_job(cx, key), "url": f"/api/v1/jobs/{key}"},
             201,
         )
+
+    return command(request, data, apply)
+
+
+@router.put("/jobs/{key}")
+def configure_job(request: Request, key: str, data: Job):
+    def apply(cx, _):
+        job = detail_job(cx, key)
+        match(request, job)
+        editable(cx, job["scene_version_id"])
+        require(job["layout_locked"], 409, "CONFIRM_LAYOUT", "请先确认并锁定点位规划")
+        require(
+            not one(cx, "SELECT 1 FROM task WHERE job_id=?", key),
+            409,
+            "IN_USE",
+            "已有任务，请新建 Job 并复制点位",
+        )
+        validate_job(cx, *layout_for(job).params, data)
+        cx.execute(
+            "UPDATE job SET name=?,scope=?,version=version+1,updated_at=? WHERE job_id=?",
+            (data.name, encode(data.model_dump()), now(), key),
+        )
+        return Change("job.configured", key, detail_job(cx, key))
+
+    return command(request, data, apply)
+
+
+class ExtraTx(Body):
+    tx_site_ids: list[Label] = Field(min_length=1)
+
+
+@router.post("/jobs/{key}/extend-tx")
+def extend_tx(request: Request, key: str, data: ExtraTx):
+    def apply(cx, _):
+        job = detail_job(cx, key)
+        match(request, job)
+        editable(cx, job["scene_version_id"])
+        require(
+            job["layout_locked"] and job["scope"]["tx_site_ids"],
+            409,
+            "CONFIRM_LAYOUT",
+            "请先确认点位并配置设备",
+        )
+        # Existing combination indices, including exceptions, never shift.
+        spec = Job.model_validate(job["scope"])
+        spec.tx_site_ids.extend(data.tx_site_ids)
+        validate_job(cx, *layout_for(job).params, spec)
+        cx.execute(
+            "UPDATE job SET scope=?,version=version+1,updated_at=? WHERE job_id=?",
+            (encode(spec.model_dump()), now(), key),
+        )
+        return Change("job.extended", key, detail_job(cx, key))
 
     return command(request, data, apply)
 
@@ -192,18 +253,26 @@ def validate_visits(scene_locations, visits, rx):
                 )
 
 
-def location_ids(cx, scene):
+def location_ids(cx, job):
     return {
         r[0]
         for r in cx.execute(
-            "SELECT location_id FROM location WHERE scene_version_id=?", (scene,)
+            "SELECT location_id FROM location WHERE scene_version_id=? AND job_id IS ?",
+            layout_for(job).params,
         )
     }
 
 
 def expansion(cx, job, data):
+    require(job["layout_locked"], 409, "CONFIRM_LAYOUT", "请先确认并锁定点位规划")
+    require(
+        job["scope"]["tx_site_ids"],
+        409,
+        "JOB_NOT_CONFIGURED",
+        "请先配置 Job 的发射位置和设备",
+    )
     spec = Job.model_validate(job["scope"])
-    ids = location_ids(cx, job["scene_version_id"])
+    ids = location_ids(cx, job)
     require(
         not any(s.station_id for s in data.stations),
         422,
@@ -254,6 +323,8 @@ def expansion(cx, job, data):
             [
                 job["job_id"],
                 job["version"],
+                layout_hash(cx, layout_for(job), "location"),
+                layout_hash(cx, layout_for(job), "tx_site"),
                 data.model_dump(exclude={"preview_hash"}),
                 matrix,
             ]
@@ -361,6 +432,23 @@ def draft(cx, task, visits, reason, inputs):
     }
 
 
+def insert_receivers(cx, key, r):
+    cx.executemany(
+        "INSERT INTO task_rx VALUES (?,?,?,?,?,?)",
+        [
+            (
+                key,
+                p["role"],
+                p["device_id"],
+                p["purpose"],
+                p["movement"],
+                p["path"],
+            )
+            for p in r["rx"]
+        ],
+    )
+
+
 @router.post("/jobs/{job_id}/tasks")
 def expand(request: Request, job_id: str, data: Expand):
     def apply(cx, _):
@@ -408,20 +496,7 @@ def expand(request: Request, job_id: str, data: Expand):
                     now(),
                 ),
             )
-            cx.executemany(
-                "INSERT INTO task_rx VALUES (?,?,?,?,?,?)",
-                [
-                    (
-                        key,
-                        p["role"],
-                        p["device_id"],
-                        p["purpose"],
-                        p["movement"],
-                        p["path"],
-                    )
-                    for p in r["rx"]
-                ],
-            )
+            insert_receivers(cx, key, r)
             plan = draft(
                 cx, detail_task(cx, key), data.stations, "initial", data.plan_input
             )
@@ -457,6 +532,104 @@ def tasks(request: Request, job_id: str):
 def task_info(request: Request, task_id: str):
     with read(request) as (cx, _):
         return detail_task(cx, task_id)
+
+
+class TaskSettings(Body):
+    tx_site_id: Label
+    capture: Capture
+    signal: Option
+    devices: Devices
+
+
+@router.put("/tasks/{task_id}/settings")
+def task_settings(request: Request, task_id: str, data: TaskSettings):
+    """A change to radio settings must never relabel historical measurements."""
+
+    def apply(cx, _):
+        task = detail_task(cx, task_id)
+        for_change(request, cx, task_id, task["active_plan_version_id"])
+        require(
+            not one(
+                cx,
+                "SELECT 1 FROM run JOIN station USING(station_id) WHERE station.task_id=?",
+                task_id,
+            ),
+            409,
+            "HAS_RUNS",
+            "已有录制历史，请新增任务，以免改变历史数据的含义",
+        )
+        job = detail_job(cx, task["job_id"])
+        spec = Job.model_validate(job["scope"])
+        radio = normalize(cx, data.devices, data.signal, data.capture)
+        old = {r["role"]: r["movement"] for r in task["radio"]["rx"]}
+        require(
+            old == {r.role: r.movement for r in data.devices.rx},
+            409,
+            "BAD_ROLES",
+            "接收角色或移动方式变化时请重新规划站次",
+        )
+
+        # Reuse an existing matrix entry or append it. Never mutate a shared entry in place.
+        def slot(seq, value):
+            if value not in seq:
+                seq.append(value)
+            return seq.index(value)
+
+        code = ".".join(
+            map(
+                str,
+                [
+                    slot(spec.tx_site_ids, data.tx_site_id),
+                    slot(spec.radio_options, data.signal),
+                    slot(spec.device_sets, data.devices),
+                ],
+            )
+        )
+        validate_job(cx, *layout_for(job).params, spec)
+        require(
+            not one(
+                cx,
+                "SELECT 1 FROM task WHERE job_id=? AND combination=? AND task_id<>?",
+                job["job_id"],
+                code,
+                task_id,
+            ),
+            409,
+            "DUPLICATE_TASK",
+            "该发射点、信号与设备组合已有任务",
+        )
+        require(
+            code == task["combination"]
+            or task["combination"] not in spec.required_combinations,
+            409,
+            "REQUIRED",
+            "不可替换必采组合，请另建任务",
+        )
+        cx.execute(
+            "UPDATE job SET scope=?,version=version+1,updated_at=? WHERE job_id=?",
+            (encode(spec.model_dump()), now(), job["job_id"]),
+        )
+        cx.execute(
+            """UPDATE task SET tx_site_id=?,tx_device_id=?,channel=?,mode_id=?,center_hz=?,radio=?,
+                   capture=?,combination=?,version=version+1,updated_at=? WHERE task_id=?""",
+            (
+                data.tx_site_id,
+                radio["tx_device_id"],
+                radio["channel"],
+                radio["mode_id"],
+                radio["center_hz"],
+                encode(radio),
+                encode(data.capture.model_dump()),
+                code,
+                now(),
+                task_id,
+            ),
+        )
+        cx.execute("DELETE FROM task_rx WHERE task_id=?", (task_id,))
+        insert_receivers(cx, task_id, radio)
+        return Change("task.settings", task_id, detail_task(cx, task_id))
+
+    return command(request, data, apply)
 
 
 @router.get("/tasks/{task_id}/plans")
@@ -498,8 +671,12 @@ def for_change(request, cx, task_id, base):
 @router.post("/tasks/{task_id}/plans")
 def revise(request: Request, task_id: str, data: Revision):
     def apply(cx, _):
-        task, scene = for_change(request, cx, task_id, data.base_plan_version_id)
-        validate_visits(location_ids(cx, scene), data.stations, task["radio"]["rx"])
+        task, _ = for_change(request, cx, task_id, data.base_plan_version_id)
+        validate_visits(
+            location_ids(cx, find(cx, "job", task["job_id"])),
+            data.stations,
+            task["radio"]["rx"],
+        )
         result = draft(cx, task, data.stations, data.reason, data.plan_input)
         cx.execute(
             "UPDATE task SET version=version+1,updated_at=? WHERE task_id=?",
@@ -556,11 +733,14 @@ def publish(request: Request, task_id: str, data: Publish):
     return command(request, data, apply)
 
 
-def station_rows(cx, plan_id, after=0, limit=10000, station_id=None):
+def station_rows(cx, plan_id, after=0, limit=10000, station_id=None, ordinals=None):
+    selected = json.dumps(ordinals) if ordinals is not None else None
     data = rows(
         cx,
         """WITH page AS (SELECT * FROM plan_station WHERE plan_version_id=? AND ordinal>?
-             AND (? IS NULL OR station_id=?) ORDER BY ordinal LIMIT ?)
+             AND (? IS NULL OR station_id=?)
+             AND (? IS NULL OR ordinal IN (SELECT value FROM json_each(?)))
+             ORDER BY ordinal LIMIT ?)
         SELECT s.*,p.ordinal,p.plan_version_id,p.instruction,p.required,r.role,r.note,r.orientation,
             l.location_id,l.code,l.x,l.y,l.z,l.reference,l.orientation AS default_orientation
         FROM page p JOIN station s USING(station_id) JOIN station_rx r USING(plan_version_id,station_id)
@@ -569,6 +749,8 @@ def station_rows(cx, plan_id, after=0, limit=10000, station_id=None):
         after,
         station_id,
         station_id,
+        selected,
+        selected,
         limit,
     )
     visits = {}
@@ -594,10 +776,11 @@ def stations(
     plan_id: str,
     cursor: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
+    ordinal: Annotated[list[int] | None, Query(max_length=200)] = None,
 ):
     with read(request) as (cx, _):
         find(cx, "plan_version", plan_id)
-        page = station_rows(cx, plan_id, cursor, limit + 1)
+        page = station_rows(cx, plan_id, cursor, limit + 1, ordinals=ordinal)
         return {
             "items": page[:limit],
             "has_more": len(page) > limit,
