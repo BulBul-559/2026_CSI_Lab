@@ -120,6 +120,58 @@ def topo(g, axis, count):
     ]
 
 
+def calibration_info(processing):
+    """Older files have the per-package coefficients without a card or digest."""
+    card = None
+    expected = processing.attrs.get("template_digest")
+    if "calibration" in processing:
+        card = json.loads(doc(processing, "calibration"))
+        check(
+            isinstance(card, dict) and isinstance(card.get("sha256"), str),
+            "calibration",
+        )
+        check(expected is None or card["sha256"] == expected, "template_digest")
+        expected = card["sha256"]
+    if expected is not None:
+        check(
+            isinstance(expected, str) and re.fullmatch("[a-f0-9]{64}", expected),
+            "template_digest",
+        )
+    return card, expected
+
+
+def embedded_correction(processing, pid, k):
+    group = child(processing, pid)
+    require("correction" in group, 422, "BAD_TEMPLATE", "文件未内嵌此配置的模板")
+    corr = child(group, "correction")
+    indices = child(group, "template_k")
+    check(corr.shape == k.shape and corr.dtype.kind == "c", "correction")
+    check(
+        indices.shape == k.shape
+        and indices.dtype.kind in "iu"
+        and np.array_equal(indices[:], k),
+        "template_k",
+    )
+    factor = corr[:]
+    check(
+        np.isfinite(factor).all() and np.allclose(abs(factor), 1, atol=1e-6, rtol=0),
+        "correction",
+    )
+    if "correction_sha256" in group.attrs:
+        check(
+            group.attrs["correction_sha256"] == calibration.digest(factor),
+            "correction_sha256",
+        )
+    _, expected = calibration_info(processing)
+    if expected is not None:
+        # The card covers all 245 slots, including the three unused central ones.
+        check(np.array_equal(k, calibration.K), "template_k")
+        full = np.ones(245, dtype=np.complex64)
+        full[calibration.K + 122] = factor
+        check(calibration.digest(full) == expected, "template_digest")
+    return factor
+
+
 def describe(path, external=False):
     with opened(path) as f:
         if external:
@@ -227,10 +279,9 @@ def describe(path, external=False):
             "size_bytes": path.stat().st_size,
         }
         if not sim:
+            card, _ = calibration_info(child(f, "processing"))
             result.update(
-                calibration=json.loads(doc(f, "processing/calibration"))
-                if "calibration" in child(f, "processing")
-                else None,
+                calibration=card,
                 recipe=json.loads(doc(f, "processing/recipe")),
                 scene=json.loads(
                     doc(
@@ -344,31 +395,7 @@ def read_slice(path, meta, q):
                 samples = child(item, raw_field)
                 idx = (interval(q, "event", info["raw_count"]),)
                 if q.processing.template:
-                    p = child(child(f, "processing"), pid)
-                    require(
-                        "correction" in p, 422, "BAD_TEMPLATE", "文件未内嵌此配置的模板"
-                    )
-                    check(child(p, "correction").shape == (len(freq),), "correction")
-                    corr = child(p, "correction")
-                    indices = child(p, "template_k")
-                    check(
-                        corr.dtype.kind == "c"
-                        and indices.shape == k.shape
-                        and indices.dtype.kind in "iu"
-                        and np.array_equal(indices[:], k),
-                        "template_k",
-                    )
-                    factor = corr[:]
-                    check(
-                        np.isfinite(factor).all()
-                        and np.allclose(abs(factor), 1, atol=1e-6, rtol=0),
-                        "correction",
-                    )
-                    if "correction_sha256" in p.attrs:
-                        check(
-                            p.attrs["correction_sha256"] == calibration.digest(factor),
-                            "correction_sha256",
-                        )
+                    factor = embedded_correction(child(f, "processing"), pid, k)
             else:
                 samples = at(g, "dataset/cfr")
                 idx = tuple(pos.values())

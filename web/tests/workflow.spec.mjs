@@ -357,6 +357,10 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await expect(table).toContainText("追加到 1 组");
   await click("确认追加备注");
   await expect(table.locator("tbody tr").first()).toContainText("空间检查");
+  await table.getByLabel("跨任务搜索").fill("空间检查");
+  await table.getByLabel("排序依据").selectOption("snr");
+  await expect(table.locator("tbody tr")).toHaveCount(2);
+  await table.getByLabel("本页").check();
   await table.getByRole("button", { name: "空间定位" }).first().click();
   await expect(table.locator(".inspector")).toContainText("最近通过");
   await table.getByLabel("空间指标").selectOption("snr");
@@ -367,6 +371,21 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await click("关闭回放");
   await click("定位层级");
   await expect(records).toHaveCount(2);
+  await expect(drawer.locator('article[aria-current="true"]')).toContainText(
+    "已定位",
+  );
+  await click("表格");
+  await expect(table.getByLabel("跨任务搜索")).toHaveValue("空间检查");
+  await expect(table.getByLabel("排序依据")).toHaveValue("snr");
+  await expect(table.getByLabel("本页")).toBeChecked();
+  await click("层级");
+  await drawer
+    .getByRole("button", { name: "项目", exact: true })
+    .first()
+    .click();
+  await click("表格");
+  await expect(table.getByLabel("跨任务搜索")).toHaveValue("");
+  await expect(table.getByLabel("本页")).not.toBeChecked();
   await click("关闭管理");
   await click("数据");
   await expect(drawer).toContainText("数据中心");

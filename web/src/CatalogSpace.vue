@@ -1,7 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch, shallowRef } from "vue";
 import { api, type Scene, type Site } from "./api";
-import { type RecordItem, numberText, statuses, stamp } from "./catalog";
+import {
+  type RecordItem,
+  numberText,
+  statuses,
+  stamp,
+  publicationText,
+  publishedTemplate,
+} from "./catalog";
 import { toSite, txColor } from "./mapModel";
 import Viewport from "./Viewport.vue";
 const props = defineProps<{
@@ -17,12 +24,18 @@ type History = Pick<
   | "id"
   | "package_id"
   | "station_id"
+  | "ordinal"
+  | "session_id"
+  | "run_id"
   | "status"
   | "rssi"
   | "snr"
   | "corr"
   | "triggered_at"
   | "review_revision"
+  | "review_id"
+  | "template"
+  | "publications"
   | "algorithm"
 > & { reference: number | null; first_packet: number; packet_count: number };
 type Coord = { code: string; x: number; y: number; z: number };
@@ -108,9 +121,10 @@ const groups = computed(() => {
       location_id: p.location_id,
       history,
       latest,
-      coverage:
-        parts.filter((x) => x.history.some((h) => h.status === "accepted"))
-          .length / parts.length,
+      coverage: history.length
+        ? parts.filter((x) => x.history.some((h) => h.status === "accepted"))
+            .length / parts.length
+        : null,
       count: history.length
         ? parts.reduce((n, x) => n + Math.max(0, x.history.length - 1), 0)
         : null,
@@ -130,6 +144,11 @@ function choose(key?: string) {
     location.value = key;
     record.value = "";
   }
+}
+function showSource() {
+  if (!data.value) return;
+  location.value = data.value.scope.location_id;
+  record.value = data.value.scope.id;
 }
 const values = computed(() =>
   groups.value.map((p) => {
@@ -229,6 +248,16 @@ function row(h: History): RecordItem {
         </p>
       </section>
       <section class="inspector">
+        <button
+          class="outline source"
+          @click="showSource"
+          :disabled="selected?.id === data.scope.id"
+        >
+          {{
+            selected?.id === data.scope.id ? "当前为来源记录" : "查看来源记录"
+          }}
+          · {{ data.scope.location_code }} · Item {{ data.scope.id.slice(-6) }}
+        </button>
         <label
           >接收点
           <select
@@ -248,7 +277,11 @@ function row(h: History): RecordItem {
         <template v-if="active">
           <p>
             {{ active.xyz_m.join(" / ") }} m · 完成
-            {{ Math.round(active.coverage * 100) }}%
+            {{
+              active.coverage == null
+                ? "暂无记录"
+                : Math.round(active.coverage * 100) + "%"
+            }}
           </p>
           <template v-if="selected">
             <strong
@@ -268,6 +301,21 @@ function row(h: History): RecordItem {
                 selected.review_revision ?? "—"
               }}</small
             >
+            <details
+              v-if="selected.publications.length"
+              class="published"
+              :key="selected.id"
+            >
+              <summary>
+                该路 H5 · {{ selected.publications.length }} 版 ·
+                {{ publishedTemplate[selected.template] }}
+              </summary>
+              <small>补偿仅作用于派生数据，原始 CSI 不变。</small>
+              <small v-for="p in selected.publications" :key="p.release_id">{{
+                publicationText(p, selected.review_id)
+              }}</small>
+            </details>
+            <p v-else>该路未发布</p>
             <div class="row">
               <button
                 class="primary"
@@ -289,7 +337,8 @@ function row(h: History): RecordItem {
             :aria-pressed="selected?.id === h.id"
             @click="record = h.id"
           >
-            {{ stamp(h.triggered_at) }} · {{ statuses[h.status] }} ·
+            {{ h.id === data.scope.id ? "来源 · " : ""
+            }}{{ stamp(h.triggered_at) }} · {{ statuses[h.status] }} ·
             {{ h.package_id.slice(-6) }}
           </button>
         </template>
@@ -313,6 +362,20 @@ function row(h: History): RecordItem {
   max-height: 70vh;
   background: var(--soft);
   border-radius: 10px;
+}
+.source {
+  margin-bottom: 12px;
+  white-space: normal;
+}
+.published {
+  margin-top: 10px;
+  cursor: pointer;
+}
+.published small {
+  display: block;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  margin-top: 8px;
 }
 section {
   min-width: 0;

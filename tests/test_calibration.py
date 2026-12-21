@@ -10,7 +10,7 @@ from test_plans import checked
 from test_publication import start, wait
 
 from csi_lab import calibration as cal
-from csi_lab import hdf, processing, radio
+from csi_lab import hdf, processing, radio, reader
 from csi_lab.http import Problem
 from csi_lab.store import uid
 
@@ -108,6 +108,55 @@ def test_embedded_only(hub, tmp_path, monkeypatch):
     assert not checked(hub.post("calibration/inspect", json={"package_id": b.pid}))[
         "entries"
     ][0]["allowed"]
+
+
+def test_offline_card_digest_and_legacy_coefficients(hub, tmp_path, monkeypatch):
+    b, path, _, token = start(hub, template=True)
+    release = publish(hub, path, token)
+    assert release["state"] == "ready"
+    copy = tmp_path / "offline.h5"
+    copy.write_bytes(hub.get("releases/" + release["release_id"] + "/file").content)
+    monkeypatch.setattr(cal, "FILE", tmp_path / "missing.csv")
+    meta = reader.describe(copy, external=True)
+    request = reader.Slice(
+        group_id=next(iter(meta["groups"])),
+        signal="raw",
+        processing={"template": True},
+        ranges={"event": [0, 1]},
+    )
+    expected = reader.read_slice(copy, meta, request)
+
+    # A rotation can still have unit magnitude after its phase is changed.
+    group_path = "processing/" + b.pid
+    with h5py.File(copy, "r+") as f:
+        correction = f[group_path + "/correction"]
+        correction[0] = -correction[0]
+    with pytest.raises(Problem, match="correction_sha256"):
+        reader.read_slice(copy, meta, request)
+
+    with h5py.File(copy, "r+") as f:
+        correction = f[group_path + "/correction"]
+        correction[0] = -correction[0]
+        card = json.loads(f["processing/calibration"][()])
+        card["sha256"] = "0" * 64
+        f["processing/calibration"][()] = json.dumps(card)
+    with pytest.raises(Problem, match="template_digest"):
+        reader.describe(copy, external=True)
+
+    # Even matching metadata must agree with the actual 242 saved rotations.
+    with h5py.File(copy, "r+") as f:
+        f["processing"].attrs["template_digest"] = card["sha256"]
+    with pytest.raises(Problem, match="template_digest"):
+        reader.read_slice(copy, reader.describe(copy, external=True), request)
+
+    # Pre-card exports had only template_k and correction in the package.
+    with h5py.File(copy, "r+") as f:
+        del f["processing"].attrs["template_digest"]
+        del f["processing/calibration"]
+        del f[group_path].attrs["correction_sha256"]
+    legacy = reader.describe(copy, external=True)
+    assert legacy["calibration"] is None
+    assert reader.read_slice(copy, legacy, request) == expected
 
 
 def test_changed_during_export(hub, monkeypatch):

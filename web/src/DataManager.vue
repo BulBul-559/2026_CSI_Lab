@@ -45,20 +45,36 @@ const full = ref(props.expanded);
 const sections = ["层级", "表格", "空间", "回收站"] as const;
 const section = ref<(typeof sections)[number]>("层级");
 const reason = ref("");
-const context = ref<Record<string, string>>({});
+const explorer = ref<InstanceType<typeof CatalogExplorer>>();
+const context = ref<Record<string, string>>();
+const located = ref("");
+function layerScope() {
+  const f: Record<string, string> = { q: q.value, status: status.value };
+  for (const p of parents.value) f[p.level.slice(0, -1) + "_id"] = p.id!;
+  if (scope.value.scene_version_id && index.value > 0)
+    f.scene_version_id = scope.value.scene_version_id;
+  return f;
+}
+let lastScope = "";
 function navigate(name: (typeof sections)[number]) {
   if (section.value === "层级" && name !== "层级") {
-    const f: Record<string, string> = { q: q.value, status: status.value };
-    for (const p of parents.value) f[p.level.slice(0, -1) + "_id"] = p.id!;
-    if (scope.value.scene_version_id && index.value > 0)
-      f.scene_version_id = scope.value.scene_version_id;
-    context.value = f;
+    const f = layerScope();
+    const signature = JSON.stringify(f);
+    if (signature !== lastScope) {
+      lastScope = signature;
+      context.value = f;
+    }
   }
+  if ((name === "表格" || name === "空间") && !context.value)
+    context.value = layerScope();
   section.value = name;
 }
 function locate(row: CatalogRow) {
   section.value = "层级";
   jump("items", row);
+  located.value = row.id;
+  // Inspecting one Item must not implicitly narrow the search to its Package.
+  lastScope = JSON.stringify(layerScope());
 }
 const kind = ref(props.initial);
 const scope = ref<Partial<CatalogRow>>({
@@ -150,6 +166,12 @@ async function load() {
       return;
     }
     if (pane.value) pane.value.scrollTop = 0;
+    if (located.value) {
+      await nextTick();
+      pane.value
+        ?.querySelector('[aria-current="true"]')
+        ?.scrollIntoView({ block: "nearest" });
+    }
   } catch (e) {
     if (request === serial) {
       list.value = [];
@@ -171,6 +193,8 @@ watch([kind, scope, q, status, offset], () => {
   debounce = window.setTimeout(load, q.value ? 180 : 0);
 });
 function jump(k: CatalogMode, r?: CatalogRow) {
+  located.value = "";
+  lastScope = "";
   if (r) scope.value = r;
   else {
     const next = { ...scope.value };
@@ -217,10 +241,13 @@ function openEditor(r: CatalogRow) {
   };
   modal.value = "edit";
 }
-async function reload() {
+async function reload(fromExplorer = false) {
   modal.value = undefined;
   await props.refresh();
-  await load();
+  await Promise.all([
+    load(),
+    fromExplorer ? undefined : explorer.value?.refresh(),
+  ]);
 }
 function save() {
   action(async () => {
@@ -254,7 +281,7 @@ function saveProtection() {
       row.version,
     );
     modal.value = undefined;
-    await load();
+    await Promise.all([load(), explorer.value?.refresh()]);
   });
 }
 function confirmDelete(r: CatalogRow) {
@@ -362,15 +389,17 @@ function info(r: CatalogRow) {
           <X />
         </button>
       </div>
-      <RecycleBin v-if="section === '回收站'" @changed="reload" />
+      <RecycleBin v-if="section === '回收站'" @changed="reload()" />
       <CatalogExplorer
-        v-if="full && (section === '表格' || section === '空间')"
+        v-if="full && context"
+        v-show="section === '表格' || section === '空间'"
+        ref="explorer"
         :filters="context"
         :spatial="section === '空间'"
         @switch="navigate"
         @locate="locate"
         @play="play"
-        @changed="reload"
+        @changed="reload(true)"
       />
       <template v-if="section === '层级'">
         <div class="tabs">
@@ -425,10 +454,18 @@ function info(r: CatalogRow) {
             v-for="r in list"
             :key="loadedKind + r.id"
             class="record"
+            :aria-current="
+              loadedKind === 'items' && located === r.id ? 'true' : undefined
+            "
             :inert="loading"
           >
             <div class="summary">
               <strong :title="r.id">{{ title(r) }}</strong>
+              <span
+                v-if="loadedKind === 'items' && located === r.id"
+                class="badge"
+                >已定位</span
+              >
               <span v-if="rowNotes" class="badge" :class="r.status">{{
                 statuses[r.status] || r.status
               }}</span>
@@ -794,6 +831,10 @@ function info(r: CatalogRow) {
 }
 .record:hover {
   background: var(--soft);
+}
+.record[aria-current="true"] {
+  background: var(--shade);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .record button {
   padding: 6px 7px;

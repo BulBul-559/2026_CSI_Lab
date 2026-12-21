@@ -6,6 +6,8 @@ import {
   stamp,
   numberText,
   bytesText,
+  publicationText,
+  publishedTemplate,
   type RecordItem,
   type Impact,
 } from "./catalog";
@@ -197,6 +199,13 @@ function use(next: Filter) {
   end.value = local(before);
   f.value = { status: "", template: "", ...rest };
 }
+watch(() => props.filters, use);
+defineExpose({
+  refresh() {
+    clear();
+    return load();
+  },
+});
 async function presets() {
   saved.value = (await api("catalog/filters")).items;
 }
@@ -273,9 +282,10 @@ onUnmounted(() => {
       </select>
       <select aria-label="已发布模板" v-model="f.template">
         <option value="">全部模板记录</option>
-        <option value="yes">发布时已补偿</option>
-        <option value="no">已发布 · 未补偿</option>
-        <option value="unknown">未记录发布</option>
+        <option value="yes">有已补偿的发布版本</option>
+        <option value="no">有未补偿的发布版本</option>
+        <option value="mixed">两种发布版本都有</option>
+        <option value="unknown">无模板记录</option>
       </select>
       <select
         aria-label="常用筛选"
@@ -335,7 +345,10 @@ onUnmounted(() => {
           maxlength="160"
         /><button class="outline" :disabled="!name || busy" @click="save">
           <Bookmark />保存当前条件</button
-        ><small>同名条件会更新。模板状态仅来自成功发布的快照。</small>
+        ><small
+          >同名条件会更新。模板筛选只看该路成功发布的
+          H5，任一版本符合即命中。</small
+        >
       </div>
     </details>
     <div class="line counts">
@@ -473,7 +486,7 @@ onUnmounted(() => {
               <th>Tx / 无线配置</th>
               <th>RSSI / SNR</th>
               <th>相关性 P05</th>
-              <th>发布模板 / 备注</th>
+              <th>H5 发布记录 / 备注</th>
               <th>查看</th>
             </tr>
           </thead>
@@ -530,13 +543,17 @@ onUnmounted(() => {
                 }}<small>{{ r.algorithm || "未记录" }}</small>
               </td>
               <td>
-                {{
-                  r.template === "unknown"
-                    ? "未记录"
-                    : r.template === "yes"
-                      ? "已补偿"
-                      : "未补偿"
-                }}<small>{{
+                <details v-if="r.publications.length" class="published">
+                  <summary>
+                    {{ r.publications.length }} 版 ·
+                    {{ publishedTemplate[r.template] }}
+                  </summary>
+                  <small v-for="p in r.publications" :key="p.release_id">{{
+                    publicationText(p, r.review_id)
+                  }}</small>
+                </details>
+                <span v-else>该路未发布</span>
+                <small>{{
                   [r.package_note, r.note, r.annotations]
                     .filter(Boolean)
                     .join(" / ")
@@ -576,7 +593,8 @@ onUnmounted(() => {
       <div class="line foot">
         <small
           >强度取质检窗口中位数，估计 SNR 取 RSSI
-          和噪声底中位数之差。缺测值不按零计算。</small
+          和噪声底中位数之差。缺测值不按零计算。模板补偿仅作用于发布的派生数据，原始
+          CSI 不变。</small
         ><span class="grow" />
         <button
           class="outline"
@@ -652,6 +670,16 @@ summary {
   color: var(--accent);
   cursor: pointer;
   font-weight: 600;
+}
+.published {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+.published small {
+  margin-top: 8px;
+  white-space: pre-line;
 }
 .fields {
   display: grid;

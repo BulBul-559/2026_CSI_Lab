@@ -29,13 +29,43 @@ FIELDS = (
     "r.station_id,r.target_count,r.plan_version_id,ps.ordinal, (SELECT revision_no FROM plan_version pv WHERE pv.plan_version_id=r.plan_version_id) plan_revision,g.package_id,g.status,g.matched,g.triggered_at",
     "l.code location_code,d.label device_label",
 )
+ITEM_ANNOTATIONS = """(SELECT group_concat(a.display_name||' · '||a.note,' | ' ORDER BY a.annotation_id)
+ FROM annotation a WHERE a.package_id=g.package_id AND (a.role IS NULL OR a.role=i.role))"""
 SEARCH = (
-    ("p.name", "p.place", "p.owner", "p.description", "p.note"),
-    ("j.name",),
-    ("t.name", "x.code"),
-    ("g.note", "g.package_id", "ps.ordinal"),
-    ("i.note", "l.code", "d.label", "i.role"),
+    ("p.project_id", "p.name", "p.place", "p.owner", "p.description", "p.note"),
+    ("j.job_id", "j.name", "j.scene_version_id"),
+    ("t.task_id", "t.name", "x.tx_site_id", "x.code"),
+    (
+        "g.package_id",
+        "g.note",
+        "ps.ordinal",
+        "r.station_id",
+        "r.plan_version_id",
+        "r.run_id",
+        "r.session_id",
+    ),
+    (
+        "i.item_id",
+        "i.note",
+        "i.role",
+        "i.location_id",
+        "l.code",
+        "d.device_id",
+        "d.label",
+        "d.alias",
+        ITEM_ANNOTATIONS,
+    ),
 )
+
+
+def text_filter(kind, term):
+    """Search the current level and its parents with the same fields in both views."""
+    term = term.strip()
+    if not term:
+        return "1", []
+    columns = [col for group in SEARCH[: LEVELS.index(kind) + 1] for col in group]
+    sql = " OR ".join(f"instr(lower({col}),lower(?))" for col in columns)
+    return "(" + sql + ")", [term] * len(columns)
 
 
 def unpack(row):
@@ -91,8 +121,8 @@ def browse(
     key = f"{ALIASES[level]}.{kind[:-1]}_id"
     columns = ",".join(FIELDS[: level + 1])
     source = " ".join(JOINS[: level + 1])
-    filters = ["1"]
-    params = []
+    clause, params = text_filter(kind, q)
+    filters = [clause]
     for minimum, col, value in (
         (0, "p.project_id", project_id),
         (1, "j.scene_version_id", scene_version_id),
@@ -105,12 +135,6 @@ def browse(
             require(level >= minimum, 422, "BAD_FILTER", "筛选字段不适用于当前层级")
             filters.append(f"{col}=?")
             params.append(value)
-    if q.strip():
-        search = [key, *(col for group in SEARCH[: level + 1] for col in group)]
-        filters.append(
-            "(" + " OR ".join(f"instr(lower({col}),lower(?))" for col in search) + ")"
-        )
-        params.extend([q.strip()] * len(search))
     source += " WHERE " + " AND ".join(filters)
     with read(request) as (cx, _):
         total = cx.execute(f"SELECT count(*) FROM {source}", params).fetchone()[0]

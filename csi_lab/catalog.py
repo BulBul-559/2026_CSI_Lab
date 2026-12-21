@@ -11,7 +11,7 @@ from pydantic import Field
 
 from . import queues, recovery, route_plan
 from .http import Body, Change, Label, command, csrf, find, read, require
-from .management import FIELDS, JOINS
+from .management import FIELDS, ITEM_ANNOTATIONS, JOINS, text_filter
 from .store import digest, emit, encode, now, one, rows, uid
 
 router = APIRouter(prefix="/catalog")
@@ -36,7 +36,7 @@ class Filters(Body):
     q: str = ""
     batch: str = ""
     device: str = ""
-    template: Literal["", "yes", "no", "unknown"] = ""
+    template: Literal["", "yes", "no", "mixed", "unknown"] = ""
     min_rssi: float | None = None
     min_snr: float | None = None
     min_corr: float | None = None
@@ -91,13 +91,34 @@ def remember(request: Request, data: Saved):
     return command(request, data, apply)
 
 
-# Use the quality revision that was reviewed. Only unreviewed items use the latest report.
+# A release exports only spec.roles. Keep its frozen selections separate from
+# the current review and aggregate before joining so each Item still has one row.
 QUERY = f"""
-WITH published AS MATERIALIZED (
- SELECT json_extract(c.value,'$.package_id') package_id,
-       max(json_extract(e.snapshot,'$.spec.recipe.processing.template')) applied
- FROM visible_release e JOIN work w USING(work_id),json_each(e.snapshot,'$.groups') group_row,
-      json_each(group_row.value,'$.cells') c WHERE w.state='ready' GROUP BY 1
+WITH snapshots AS MATERIALIZED (
+ SELECT e.release_id,e.revision_no,e.created_at,e.dataset_id,e.dataset_version,
+        json_extract(e.snapshot,'$.spec.name') dataset_name,
+        json_extract(e.snapshot,'$.spec.roles') roles,
+        json_extract(e.snapshot,'$.spec.recipe.processing.template') applied,
+        json_extract(e.snapshot,'$.template_digest') template_digest,
+        json_extract(e.snapshot,'$.groups') groups_json
+ FROM visible_release e JOIN work w USING(work_id) WHERE w.state='ready'
+), published AS MATERIALIZED (
+ SELECT json_extract(c.value,'$.package_id') package_id,lane.value role,
+        CASE WHEN min(e.applied)<>max(e.applied) THEN 'mixed'
+             WHEN max(e.applied)=1 THEN 'yes' WHEN max(e.applied)=0 THEN 'no' ELSE 'unknown' END template,
+        json_group_array(json_object(
+            'release_id',e.release_id,'release_revision',e.revision_no,'created_at',e.created_at,
+            'dataset_id',e.dataset_id,'dataset_name',e.dataset_name,'dataset_version',e.dataset_version,
+            'review_id',json_extract(c.value,'$.review_id'),'review_revision',frozen.revision_no,
+            'round_no',json_extract(c.value,'$.round_no'),
+            'template',CASE e.applied WHEN 1 THEN 'yes' WHEN 0 THEN 'no' ELSE 'unknown' END,
+            'template_digest',e.template_digest
+        ) ORDER BY e.created_at DESC,e.release_id DESC) publications
+ FROM snapshots e,json_each(e.groups_json) group_row,json_each(group_row.value,'$.cells') c,
+      json_each(e.roles) lane
+ LEFT JOIN review frozen ON frozen.review_id=json_extract(c.value,'$.review_id')
+                        AND frozen.package_id=json_extract(c.value,'$.package_id')
+ GROUP BY 1,2
 ), catalog AS (
  SELECT {",".join(FIELDS)},p.archived,t.active_plan_version_id,pv.revision_no AS revision,
         i.item_id AS id,i.role,i.device_id,i.record_count,i.valid_count,i.note,g.note AS package_note,
@@ -112,9 +133,8 @@ WITH published AS MATERIALIZED (
         json_extract(qq.metrics,'$.correlation.p05') corr,json_extract(qq.metrics,'$.reference') reference,
         coalesce(json_extract(qq.metrics,'$.first'),1) first_packet,
         json_extract(qq.metrics,'$.count') packet_count,
-        (SELECT group_concat(a.display_name||' · '||a.note,' | ') FROM annotation a
-           WHERE a.package_id=g.package_id AND (a.role IS NULL OR a.role=i.role)) AS annotations,
-        CASE pub.applied WHEN 1 THEN 'yes' WHEN 0 THEN 'no' ELSE 'unknown' END AS template
+        {ITEM_ANNOTATIONS} AS annotations,
+        coalesce(pub.template,'unknown') AS template,coalesce(pub.publications,'[]') AS publications
  FROM {" ".join(JOINS)}
  JOIN plan_version pv ON pv.plan_version_id=r.plan_version_id JOIN device txd ON txd.device_id=t.tx_device_id
  LEFT JOIN session_device sd ON sd.session_id=r.session_id AND sd.device_id=i.device_id
@@ -122,10 +142,10 @@ WITH published AS MATERIALIZED (
  LEFT JOIN review_quality rq ON rq.review_id=rv.review_id AND rq.item_id=i.item_id
  LEFT JOIN quality qq ON qq.quality_id=CASE WHEN rv.review_id IS NOT NULL THEN rq.quality_id ELSE
    (SELECT quality_id FROM quality WHERE item_id=i.item_id ORDER BY quality_id DESC LIMIT 1) END
- LEFT JOIN published pub ON pub.package_id=g.package_id
+ LEFT JOIN published pub ON pub.package_id=g.package_id AND pub.role=i.role
+ WHERE {{search}}
 ) """
 FIELDS_SEARCH = {
-    "q": "project_name job_name task_name project_id job_id task_id plan_version_id station_id package_id id tx_code location_code note package_note annotations",
     "tx": "tx_code tx_label tx_alias tx_device_id tx_physical_id",
     "rx": "location_code role device_label alias",
     "batch": "run_id session_id boot_id",
@@ -134,8 +154,9 @@ FIELDS_SEARCH = {
 
 
 def query(f, ids=None):
-    conditions, values = ["1"], []
-    for k, v in f.model_dump().items():
+    clause, values = text_filter("items", f.q)
+    conditions = ["1"]
+    for k, v in f.model_dump(exclude={"q"}).items():
         if v is None or v == "":
             continue
         if k in FIELDS_SEARCH:
@@ -144,6 +165,10 @@ def query(f, ids=None):
                 "(" + " OR ".join(f"instr(lower({x}),lower(?))" for x in fields) + ")"
             )
             values.extend([v] * len(fields))
+        elif k == "template" and v in ("yes", "no"):
+            # A lane with both types of export belongs in either historical search.
+            conditions.append("template IN (?, 'mixed')")
+            values.append(v)
         else:
             conditions.append(
                 {
@@ -158,32 +183,44 @@ def query(f, ids=None):
     if ids is not None:
         conditions.append("id IN (SELECT value FROM json_each(?))")
         values.append(encode(ids))
-    return " FROM catalog WHERE " + " AND ".join(conditions), values
+    return (
+        QUERY.format(search=clause),
+        " FROM catalog WHERE " + " AND ".join(conditions),
+        values,
+    )
 
 
 def order(data):
     return f" ORDER BY {data.sort} {'DESC' if data.descending else 'ASC'} NULLS LAST,id DESC"
 
 
+def with_publications(row):
+    row["publications"] = json.loads(row["publications"])
+    return row
+
+
 @router.post("/search")
 def search(request: Request, data: Search):
-    tail, args = query(data.filters)
+    source, tail, args = query(data.filters)
     with read(request) as (cx, _):
         return {
             **one(
                 cx,
-                QUERY
+                source
                 + "SELECT count(*) total,count(DISTINCT package_id) packages"
                 + tail,
                 *args,
             ),
-            "items": rows(
-                cx,
-                QUERY + "SELECT *" + tail + order(data) + " LIMIT ? OFFSET ?",
-                *args,
-                data.limit,
-                data.offset,
-            ),
+            "items": [
+                with_publications(row)
+                for row in rows(
+                    cx,
+                    source + "SELECT *" + tail + order(data) + " LIMIT ? OFFSET ?",
+                    *args,
+                    data.limit,
+                    data.offset,
+                )
+            ],
         }
 
 
@@ -194,9 +231,9 @@ class Space(Body):
 
 @router.post("/space")
 def space(request: Request, data: Space):
-    tail, args = query(data.filters)
+    source, tail, args = query(data.filters)
     with read(request) as (cx, _):
-        pin = one(cx, QUERY + "SELECT *" + tail + " AND id=?", *args, data.item_id)
+        pin = one(cx, source + "SELECT *" + tail + " AND id=?", *args, data.item_id)
         require(pin, 409, "FILTER_CHANGED", "选中记录已不在筛选范围内")
         plan, role, height = pin["plan_version_id"], pin["role"], pin["z"]
         points = rows(
@@ -210,9 +247,9 @@ def space(request: Request, data: Space):
         )
         history = rows(
             cx,
-            QUERY
-            + """SELECT id,package_id,station_id,status,triggered_at,rssi,snr,corr,
-           reference,first_packet,packet_count,algorithm,review_revision,template"""
+            source
+            + """SELECT id,package_id,station_id,ordinal,session_id,run_id,status,triggered_at,rssi,snr,corr,
+           reference,first_packet,packet_count,algorithm,review_id,review_revision,template,publications"""
             + tail
             + " AND plan_version_id=? AND role=? AND z=? ORDER BY triggered_at DESC,id DESC",
             *args,
@@ -222,12 +259,12 @@ def space(request: Request, data: Space):
         )
         grouped = {}
         for h in history:
-            grouped.setdefault(h["station_id"], []).append(h)
+            grouped.setdefault(h["station_id"], []).append(with_publications(h))
         for point in points:
             point["history"] = grouped.get(point["station_id"], [])
         tx = find(cx, "tx_site", pin["tx_site_id"])
         return {
-            "scope": pin,
+            "scope": with_publications(pin),
             "tx": {k: tx[k] for k in ("x", "y", "z", "code")},
             "points": points,
         }
@@ -241,8 +278,8 @@ class Batch(Search):
 
 
 def assess(cx, who, request, data, expiry):
-    tail, args = query(data.filters, data.ids)
-    entries = rows(cx, QUERY + "SELECT *" + tail + order(data), *args)
+    source, tail, args = query(data.filters, data.ids)
+    entries = rows(cx, source + "SELECT *" + tail + order(data), *args)
     require(entries, 409, "EMPTY", "没有符合条件的记录")
     require(
         data.ids is None or len(set(data.ids)) == len(entries),
@@ -352,6 +389,7 @@ def csv_text(entries):
                 "snr": "estimated_snr_dB",
                 "corr": "correlation_P05",
                 "triggered_at": "time_UTC",
+                "publications": "publications_json",
                 "x": "x_m",
                 "y": "y_m",
                 "z": "z_m",

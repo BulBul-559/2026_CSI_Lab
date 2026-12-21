@@ -243,7 +243,7 @@ function markersFor(
   // A selected point has a larger halo behind it. The centre remains the
   // status colour, even while a run is in progress.
   mesh.renderOrder =
-    tag === "selected" ? 7 : tag === "marked" ? 3 : tag === "tx" ? 5 : 4;
+    tag === "marked" ? 2 : tag === "selected" ? 3 : tag === "tx" ? 5 : 4;
   const transform = new T.Matrix4();
   const paint = new T.Color(swatch(color));
   points.forEach((p, i) => {
@@ -431,7 +431,10 @@ onMounted(async () => {
     sun.position.set(-5, 12, 6);
     world.add(sun);
     grid = new T.GridHelper(
-      100, 100, swatch("var(--bupt-light)"), swatch("var(--map-grid)"),
+      100,
+      100,
+      swatch("var(--bupt-light)"),
+      swatch("var(--map-grid)"),
     );
     grid.material.transparent = true;
     grid.material.opacity = dark.value ? 0.16 : 0.56;
