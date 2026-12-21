@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -82,9 +82,13 @@ class Endpoint:
 
 
 class Upload:
-    def __init__(self, cmd, peer, call, executor):
+    def __init__(self, cmd, peer, call, executor, alive=lambda: True):
         self.call = call
         self.executor = executor
+        self.alive = alive
+        self.closed = threading.Event()
+        self.sealed = set()
+        self.finishing = False
         self.pending = []
         self.metrics = {
             "upload_peak": 0,
@@ -112,7 +116,17 @@ class Upload:
         self.last = {}
         self.flushed = time.monotonic()
 
+    def close(self):
+        self.closed.set()
+        for task in self.pending:
+            task.cancel()
+
+    def check(self, active=None):
+        if self.closed.is_set() or not self.alive() or (active and not active()):
+            raise TimeoutError("上传已超过命令期限或会话已失效")
+
     def send(self, role, no, data, index):
+        self.check()
         begin = time.monotonic_ns()
         headers = {
             **self.headers,
@@ -151,6 +165,8 @@ class Upload:
             self.buffers[role].clear()
 
     def append(self, data):
+        if self.finishing:
+            return
         while self.pending and self.pending[0].done():
             self.collect(self.pending.pop(0))
         for r, rows in data.items():
@@ -166,14 +182,27 @@ class Upload:
                 self.flush(r)
             self.flushed = time.monotonic()
 
-    def end(self, summary, reason):
+    def end(self, summary, reason, active=None):
+        self.finishing = True
+        self.check(active)
         begin = time.monotonic_ns()
         for r in self.paths:
             self.flush(r)
-        for task in self.pending:
-            self.collect(task)
+        # The heartbeat can revoke this drain while a slow disk or a lost
+        # response is delaying a chunk. Leave the prefix for the abort command.
+        while self.pending:
+            self.check(active)
+            task = self.pending[0]
+            if task.done():
+                self.collect(task)
+                self.pending.pop(0)
+            else:
+                wait([task], timeout=0.04)
         self.metrics["upload_wait_ns"] = time.monotonic_ns() - begin
         for r, path in self.paths.items():
+            if r in self.sealed:
+                continue
+            self.check(active)
             last = self.last.get(r)
             data = {
                 "record_count": self.count[r],
@@ -187,6 +216,8 @@ class Upload:
             }
             if not self.call(path + "end", data, self.headers, "PUT")["sealed"]:
                 raise Rejected("末批未确认")
+            self.sealed.add(r)
+        self.check(active)
         self.metrics["finish_ns"] = time.monotonic_ns() - begin
 
 
@@ -318,6 +349,8 @@ class Agent:
     def close(self):
         self.preview = None
         self.trial = None
+        if self.upload:
+            self.upload.close()
         self.driver.close()
         self.upload = None
         self.active_run = None
@@ -384,7 +417,7 @@ class Agent:
             ):
                 raise Rejected("未准备或已取消")
             if c["stage"] == "listen":
-                self.upload = Upload(c, self.peer, self.call, self.executor)
+                self.upload = Upload(c, self.peer, self.call, self.executor, self.alive)
                 evidence["state"] = (
                     "bridge_pending" if self.driver.bridge is not None else "listening"
                 )
@@ -402,7 +435,7 @@ class Agent:
             if self.active_run != c["run_id"]:
                 raise Rejected("录制代次不符")
             if not self.upload:
-                self.upload = Upload(c, self.peer, self.call, self.executor)
+                self.upload = Upload(c, self.peer, self.call, self.executor, self.alive)
 
             def active():
                 if kind == "drain" and c["run_id"] in self.revoked:
@@ -426,31 +459,37 @@ class Agent:
 
                 self.driver.pressure = pressure
             try:
-                summary = self.driver.drain(c, self.upload.append, active)
+                try:
+                    summary = self.driver.drain(c, self.upload.append, active)
+                except InterruptedError:
+                    raise
+                except (RuntimeError, OSError, ValueError):
+                    if (
+                        isinstance(self.driver, Driver)
+                        and self.driver.burst
+                        and kind == "drain"
+                        and active()
+                    ):
+                        # Retain even the last short contiguous prefix. A failing
+                        # end reason prevents publication as a complete capture.
+                        totals = self.driver.transfer.get("lanes", {})
+                        self.upload.end(
+                            {r: {"cache_count": v["total"]} for r, v in totals.items()},
+                            "readout_failed",
+                            active,
+                        )
+                    raise
+                self.upload.end(
+                    summary, "complete" if kind == "drain" else "cancelled", active
+                )
             except InterruptedError:
                 if kind != "drain" or c["run_id"] not in self.revoked:
                     raise
-                # The next abort command seals the prefix already uploaded.
+                # Abort can resume the same upload and seal any remaining lanes.
                 return
-            except (RuntimeError, OSError, ValueError):
-                if (
-                    isinstance(self.driver, Driver)
-                    and self.driver.burst
-                    and kind == "drain"
-                    and active()
-                ):
-                    # Retain even the last short contiguous prefix. A failing
-                    # end reason prevents publication as a complete capture.
-                    totals = self.driver.transfer.get("lanes", {})
-                    self.upload.end(
-                        {r: {"cache_count": v["total"]} for r, v in totals.items()},
-                        "readout_failed",
-                    )
-                raise
             finally:
                 if isinstance(self.driver, Driver):
                     self.driver.pressure = lambda: False
-            self.upload.end(summary, "complete" if kind == "drain" else "cancelled")
             if p.get("trace_id"):
                 evidence["transfer"] = {
                     "trace_id": p.get("trace_id"),

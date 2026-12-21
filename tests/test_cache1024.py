@@ -104,7 +104,7 @@ def test_cancel_interrupts_range_and_seals_partial():
     agent.session = agent.allowed = "test"
     end = agent.expires = time.monotonic() + 30
     agent.upload = SimpleNamespace(
-        append=lambda _: None, end=lambda meta, why: ends.append(why)
+        append=lambda _: None, end=lambda meta, why, active: ends.append(why)
     )
     command = {
         "command_no": 1,
