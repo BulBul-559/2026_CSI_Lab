@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 from collections import Counter
 from contextlib import closing, nullcontext
+from itertools import groupby, pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,7 +53,57 @@ def identify(options, key, prefix):
     return ids[0]
 
 
-def itinerary(cx, qid, points, *, required=CONFIGS):
+def rehearsal_lines(cx, store, records, report):
+    """Only accept sealed, explicitly rejected predecessors in a desk rehearsal."""
+    selected = []
+    for _, attempts in groupby(records, key=lambda r: r["line_id"]):
+        history = list(attempts)
+        selected.append(history[-1])
+        for old, new in pairwise(history):
+            pid = old["package_id"]
+            decision = one(
+                cx,
+                "SELECT * FROM review WHERE package_id=? ORDER BY revision_no DESC",
+                pid,
+            )
+            check(
+                old["stage"] == "sealed"
+                and not old["failure"]
+                and old["run_state"] == "completed"
+                and old["status"] == "rejected"
+                and new["previous_package_id"] == pid
+                and old["config"] == new["config"]
+                and old["placement"] == new["placement"]
+                and decision
+                and decision["decision"] == "rejected"
+                and decision["reason"].strip()
+                and old["ended_at"] <= decision["created_at"] <= new["started_at"],
+                f"第 {old['visit']} 站第 {old['ordinal']} 组复采链不符",
+            )
+            pkg, manifest, _, lanes = analysis.source(store, cx, pid)
+            check(
+                manifest["run"]["run_id"] == old["run_id"]
+                and manifest["session"]["session_id"] == old["session_id"]
+                and len(pkg["items"]) == 2
+                and set(lanes) == {"A", "B"}
+                and all(
+                    len(lanes[i["role"]]) == i["record_count"] for i in pkg["items"]
+                ),
+                f"拒收原始档案不符 · {pid}",
+            )
+            report["rejected"].append(
+                {
+                    "visit": old["visit"],
+                    "ordinal": old["ordinal"],
+                    "package_id": pid,
+                    "reason": decision["reason"],
+                    "next_package_id": new["package_id"],
+                }
+            )
+    return selected
+
+
+def itinerary(cx, qid, points, *, required=CONFIGS, rehearsal=None, store=None):
     size = len(required)
     q = one(cx, "SELECT state,scope,job_id FROM queue WHERE queue_id=?", qid)
     check(q["state"] == "completed", "队列未完成")
@@ -63,16 +114,19 @@ def itinerary(cx, qid, points, *, required=CONFIGS):
             "SELECT action FROM audit WHERE entity_id=? AND result='ok'", (qid,)
         )
     )
-    check(
-        review in {"each", "visit"}
-        and actions["queue.started"] == points
-        and actions["queue.reviewed"] == points * (size if review == "each" else 1),
-        "到位或审核次数不符",
-    )
+    starts, submissions = actions["queue.started"], actions["queue.reviewed"]
+    check(review in {"each", "visit"}, "审核模式不符")
+    if rehearsal is None:
+        check(
+            starts == points
+            and submissions == points * (size if review == "each" else 1),
+            "到位或审核次数不符",
+        )
     records = rows(
         cx,
         """
         SELECT v.ordinal visit, v.setup, l.ordinal, l.state, l.station_id, l.task_id,
+               l.line_id,a.started_at,a.ended_at,p.previous_package_id,
                l.plan_version_id, a.placement, a.run_id, a.session_id, a.stage, a.failure,
                r.arrival, r.target_count, r.state run_state, s.config, p.package_id, p.status
         FROM queue_visit v JOIN queue_line l USING(queue_id,visit_id)
@@ -84,6 +138,19 @@ def itinerary(cx, qid, points, *, required=CONFIGS):
         WHERE v.queue_id=? ORDER BY v.ordinal,l.ordinal,a.started_at""",
         qid,
     )
+    if rehearsal is not None:
+        rehearsal.update(starts=starts, review_submissions=submissions, rejected=[])
+        attempts = len(records)
+        records = rehearsal_lines(cx, store, records, rehearsal)
+        check(
+            points <= starts <= points + len(rehearsal["rejected"])
+            and (
+                submissions == attempts
+                if review == "each"
+                else starts <= submissions <= attempts
+            ),
+            "演练启动或审核次数不符",
+        )
     check(
         len(records) == size * points
         and len({r["station_id"] for r in records}) == size * points,
@@ -641,7 +708,12 @@ def run(
     phone_copy=None,
     sha256=None,
     check_template=False,
+    rehearsal=False,
 ):
+    check(
+        not rehearsal or (queue and release and not phone_copy and not sha256),
+        "工位演练需要队列及发布编号",
+    )
     check(not check_template or phone_copy is not None, "模板复验需要单点副本")
     phone = phone_copy is not None or sha256 is not None
     if phone:
@@ -662,7 +734,8 @@ def run(
         if phone:
             return phone_check(store, cx, qid, Path(phone_copy), sha256, check_template)
         rid = identify(options["releases"], "release_id", release or "")
-        expected, review = itinerary(cx, qid, points)
+        report = {} if rehearsal else None
+        expected, review = itinerary(cx, qid, points, rehearsal=report, store=store)
         rel = one(
             cx,
             """SELECT r.* FROM visible_release r JOIN work w USING(work_id)
@@ -681,7 +754,7 @@ def run(
             check(sha == rel["sha256"], "H5 文件摘要不符")
         with h5py.File(path, "r") as f:
             counts = compare(store, cx, f, rel, expected, points)
-        return dict(
+        result = dict(
             queue_id=qid,
             release_id=rid,
             review=review,
@@ -692,6 +765,9 @@ def run(
             sha256=sha,
             **counts,
         )
+        if rehearsal:
+            result.update(scope="工位演练，示意坐标，不计入现场验收", rehearsal=report)
+        return result
 
 
 if __name__ == "__main__":
@@ -700,6 +776,9 @@ if __name__ == "__main__":
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--queue")
     parser.add_argument("--release")
+    parser.add_argument(
+        "--rehearsal", action="store_true", help="工位演练，单独核对拒收后复采的历史"
+    )
     parser.add_argument(
         "--phone-copy", type=Path, help="仅核对 F01 单点 CH11 HE SU 验收副本"
     )
@@ -718,6 +797,7 @@ if __name__ == "__main__":
                 args.phone_copy,
                 args.sha256,
                 args.check_template,
+                args.rehearsal,
             )
         ):
             parser.error("--list 不能与核对参数混用")
@@ -735,6 +815,7 @@ if __name__ == "__main__":
                     phone_copy=args.phone_copy,
                     sha256=args.sha256,
                     check_template=args.check_template,
+                    rehearsal=args.rehearsal,
                 ),
                 indent=2,
                 ensure_ascii=False,

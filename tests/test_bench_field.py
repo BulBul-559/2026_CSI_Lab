@@ -110,6 +110,54 @@ def test_offline_audit(hub, monkeypatch):
         run(*args, points=1)
 
 
+def test_rehearsal_checks_rejected_predecessor_without_relaxing_q01(hub):
+    store = hub.app.state.store
+    with simulate(store):
+        ready(hub)
+        root, scope = six(hub, points=1)
+        path = save(hub, root, {**scope, "review": "visit"})
+        q = checked(hub.get(path))
+        token = begin(hub, path, q)
+        state = wait_review(hub, path, token)
+        body = selection(hub, state["visits"][0], token)
+        old = body["selected"][-1]
+        old.update(decision="rejected", reason="序号不全")
+        checked(post(hub, path + "/reviews", body, state["version"]))
+        token = begin(hub, path, checked(hub.get(path)))
+        state = wait_review(hub, path, token)
+        newer = selection(hub, state["visits"][0], token)
+        assert len(newer["selected"]) == 1
+        checked(post(hub, path + "/reviews", newer, state["version"]))
+    scene = checked(hub.get(root.removesuffix("/queues")))["scene_version_id"]
+    publish(hub, scene, q["plans"], 6)
+    rid = run(store.root)["releases"][0]["release_id"]
+    args = store.root, q["queue_id"], rid
+    with pytest.raises(ValueError, match="次数"):
+        run(*args, points=1)
+    result = run(*args, points=1, rehearsal=True)
+    assert result["official_pairs"] == 600 and "工位演练" in result["scope"]
+    new_id = newer["selected"][0]["package_id"]
+    assert result["rehearsal"] == {
+        "starts": 2,
+        "review_submissions": 2,
+        "rejected": [
+            {
+                "visit": 1,
+                "ordinal": 6,
+                "package_id": old["package_id"],
+                "reason": "序号不全",
+                "next_package_id": new_id,
+            }
+        ],
+    }
+    with store.transaction(True) as cx:
+        cx.execute(
+            "UPDATE package SET previous_package_id=NULL WHERE package_id=?", (new_id,)
+        )
+    with pytest.raises(ValueError, match="复采链"):
+        run(*args, points=1, rehearsal=True)
+
+
 def test_single_phone_copy_is_separate_from_q01(hub, tmp_path):
     store = hub.app.state.store
     with simulate(store):
