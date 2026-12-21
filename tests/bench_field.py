@@ -278,11 +278,32 @@ def package_check(store, cx, f, g, cell, rec, counts):
         "审核版本不符或存在事后修订，需人工复核",
     )
     devices = {d["role"]: d for d in manifest["devices"]}
-    check(set(devices) == set(rec["setup"]), "收发机角色不符")
+    bindings = rows(
+        cx, "SELECT * FROM session_device WHERE session_id=?", rec["session_id"]
+    )
+    check(
+        len(manifest["devices"]) == len(bindings) == 3
+        and set(devices) == set(rec["setup"])
+        and devices == {d["role"]: d for d in bindings},
+        "归档接法与会话设备绑定不符",
+    )
     for role, d in devices.items():
         mapping = json.loads(d["mapping"])
         info = mapping.get("info") or {}
-        check(d["device_id"] == rec["setup"][role]["device_id"], "收发机与到访记录不符")
+        planned = rec["setup"][role]
+        check(
+            d["device_id"] == planned["device_id"]
+            and all(
+                mapping[k] == d[k]
+                for k in ("node_id", "node_instance_id", "device_id", "path")
+            )
+            and (
+                not planned.get("physical_id")
+                or info.get("physical_id") == planned["physical_id"]
+            ),
+            f"{role} 收发机身份或接法与到访记录不符",
+        )
+        counts["verified_links"] += 1
         if (
             info.get("boot_id") == "simulation"
             or info.get("build_id") == "mock"
@@ -357,6 +378,30 @@ def package_check(store, cx, f, g, cell, rec, counts):
         )
 
 
+def check_topology(g, group, cell, rec):
+    # The axes describe the plan. Measured positions are checked separately
+    # against the arrival record in capture/sources, including fixed role A.
+    row = cell["row"]
+    top = g["topology"]
+    check(
+        cell["round_no"] == 1
+        and group["rounds"][row] == [cell["location_id"], 1]
+        and top["round_no"][row] == 1
+        and top["round_ids"].asstr()[row] == "1",
+        "复测轮次与计划不符",
+    )
+    for axis, role, idx, key in (("tx", "tx", 0, "tx"), ("rx", "B", row, "targets")):
+        planned = rec["setup"][role]
+        point = group[key][planned["point_id"]]
+        xyz = [point[k] for k in "xyz"]
+        check(
+            top[axis + "_labels"].asstr()[idx] == point["code"] == planned["code"]
+            and xyz == planned["xyz_m"]
+            and np.array_equal(top[axis + "_positions_m"][idx], xyz),
+            f"{role} 拓扑标签或计划坐标不符",
+        )
+
+
 def compare(store, cx, f, release, expected, points):
     snap = json.loads(f["manifest/descriptor"][()])
     required = CONFIGS if release is not None else PHONE
@@ -406,6 +451,14 @@ def compare(store, cx, f, release, expected, points):
         )
         check(
             g["dataset/cfr"].shape == (points, 1, TARGET, 2, len(k))
+            and json.loads(g["dataset"].attrs["index_order"])
+            == group["axes"]
+            == ["sample", "tx", "snapshot", "role", "subcarrier"]
+            and g["dataset"].attrs["layout"] == spec["layout"]
+            and not g["dataset"].attrs["coherent"]
+            and g["dataset"].attrs["tx_time_multiplexed"]
+            and g["topology/tx_positions_m"].shape == (1, 3)
+            and g["topology/rx_positions_m"].shape == (points, 3)
             and len(g["capture/events"]) == points * 2 * TARGET
             and g["capture/sources"].shape == (points, 1, 2)
             and list(g["topology/roles"].asstr()[:]) == ["A", "B"]
@@ -436,6 +489,7 @@ def compare(store, cx, f, release, expected, points):
                 f"配置、点位或归属不符 · {pid}",
             )
             try:
+                check_topology(g, group, cell, r)
                 package_check(store, cx, f, g, cell, r, counts)
             except (KeyError, IndexError, ValueError) as exc:
                 raise ValueError(

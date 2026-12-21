@@ -58,21 +58,54 @@ def test_offline_audit(hub, monkeypatch):
     assert counts["official_pairs"] == 600 and counts["extra_pairs"] == 6
     assert counts["unmatched"] == counts["excluded"] == 12
     assert counts["frames"] == 6 * 2 * 103
+    assert counts["verified_links"] == 18
+
+    # Keep the archive untouched while changing one session's route.
+    with store.transaction(True) as cx:
+        sid, original = cx.execute(
+            "SELECT session_id,path FROM session_device WHERE role='A' LIMIT 1"
+        ).fetchone()
+        update = "UPDATE session_device SET path=? WHERE session_id=? AND role='A'"
+        cx.execute(update, ("air" if original == "usb" else "usb", sid))
+    with pytest.raises(ValueError, match="会话设备绑定"):
+        run(*args, points=1)
+    with store.transaction(True) as cx:
+        cx.execute(update, (original, sid))
+
+    path = store.root / "exports" / (rid + ".h5")
+
+    def refresh_digest():
+        with store.transaction(True) as cx:
+            cx.execute(
+                "UPDATE release SET sha256=?,size_bytes=? WHERE release_id=?",
+                (sha256(path.read_bytes()).hexdigest(), path.stat().st_size, rid),
+            )
+
+    # B has a measured arrival offset. Only the topology must stay on plan.
+    for key, index, corrupt, error in (
+        ("rx_positions_m", (0, 0), 2.1, "计划坐标"),
+        ("tx_labels", 0, "T002", "拓扑标签"),
+        ("round_no", 0, 2, "复测轮次"),
+    ):
+        with h5py.File(path, "r+") as f:
+            axis = next(iter(f["groups"].values()))["topology"][key]
+            original = axis[index]
+            axis[index] = corrupt
+        refresh_digest()
+        with pytest.raises(ValueError, match=error):
+            run(*args, points=1)
+        with h5py.File(path, "r+") as f:
+            next(iter(f["groups"].values()))["topology"][key][index] = original
 
     # Even when a defective publisher recorded a matching SHA, the masks must
     # be verified independently against the physical source indices.
-    path = store.root / "exports" / (rid + ".h5")
     with h5py.File(path, "r+") as f:
         pkg = next(iter(f["packages"].values()))
         lane = next(iter(pkg["items"].values()))
         lane["official_mask"][1] = False
     with pytest.raises(ValueError, match="摘要|长度"):
         run(*args, points=1)
-    with store.transaction(True) as cx:
-        cx.execute(
-            "UPDATE release SET sha256=?,size_bytes=? WHERE release_id=?",
-            (sha256(path.read_bytes()).hexdigest(), path.stat().st_size, rid),
-        )
+    refresh_digest()
     with pytest.raises(ValueError, match="正式窗口"):
         run(*args, points=1)
 
