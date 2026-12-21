@@ -6,6 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Query, Request
 from pydantic import Field
 
+from . import tracing
 from .geometry import XYZ
 from .http import Body, Change, Label, command, find, match, read, require
 from .inventory import compatible
@@ -63,6 +64,8 @@ def pending(cx):
 
 def run_info(cx, key):
     run = find(cx, "run", key)
+    trace = one(cx, "SELECT trace_id FROM run_trace WHERE run_id=?", key)
+    run["trace_id"] = trace and trace["trace_id"]
     run["arrival"] = json.loads(run["arrival"])
     run["remaining_ms"] = (
         max(0, run["created_at"] + run["settle_ms"] - now())
@@ -233,6 +236,7 @@ def start(request: Request, key: str, data: Admission):
             "UPDATE station SET version=version+1,updated_at=? WHERE station_id=?",
             (stamp, key),
         )
+        tracing.start(cx, run)
         return Change("run.created", run, run_info(cx, run), 202)
 
     return command(request, data, apply)
@@ -252,6 +256,7 @@ def progress(cx, key, expected, state, **values):
         "UPDATE run SET " + ",".join(k + "=?" for k in fields) + " WHERE run_id=?",
         (*fields.values(), key),
     )
+    tracing.mark(cx, key, state)
     emit(cx, "run." + state, key, fields["version"])
     return find(cx, "run", key)
 
@@ -282,6 +287,12 @@ def release(cx, key, generation):
     )
     emit(cx, "package.collecting", pid, 1)
     return run_info(cx, key)
+
+
+@router.get("/runs/{key}/trace")
+def trace(request: Request, key: str):
+    with read(request) as (cx, _):
+        return tracing.report(cx, key)
 
 
 @router.get("/runs/{key}")

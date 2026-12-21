@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from pydantic import Field
 
-from . import objects, processing
+from . import objects, processing, tracing
 from .frames import index_events, unpack
 from .http import Body, Label, Problem, find, require
 from .recording import active_run, progress
@@ -135,6 +135,8 @@ def receive(store, context, item_id, no, content, checksum):
                 **ack(row),
             )
             asset = objects.register(cx, obj, "item", item_id, "csb1")
+            if no == 0:
+                tracing.lane(cx, item_id, first=True)
             last = frames[-1]
             cx.execute(
                 "INSERT INTO chunk VALUES(?,?,?,?,?,?,?,?)",
@@ -205,6 +207,7 @@ def finish(store, context, item_id, data: End):
                 **ack(row),
             )
             cx.execute("INSERT INTO item_end VALUES(?,?,?)", (item_id, summary, now()))
+            tracing.lane(cx, item_id)
             return ack(lane(cx, item_id, context))
     raise Problem(409, "CHUNK_CONFLICT", "末批摘要冲突")
 
@@ -383,7 +386,9 @@ def seal(store, key):
             )
         cx.execute("DELETE FROM receipt WHERE package_id=?", (pid,))
         emit(cx, "package." + status, pid, 2)
-        return find(cx, "package", pid)
+        result = find(cx, "package", pid)
+    tracing.committed(store, key)
+    return result
 
 
 def recover(store):

@@ -85,6 +85,13 @@ class Upload:
         self.call = call
         self.executor = executor
         self.pending = []
+        self.metrics = {
+            "upload_peak": 0,
+            "upload_bytes": 0,
+            "ack_ns": 0,
+            "ack_max_ns": 0,
+            "acks": 0,
+        }
         p = cmd["payload"]
         self.headers = {
             "X-Hub-Epoch": peer["hub_epoch"],
@@ -105,6 +112,7 @@ class Upload:
         self.flushed = time.monotonic()
 
     def send(self, role, no, data, index):
+        begin = time.monotonic_ns()
         headers = {
             **self.headers,
             "Content-Type": "application/octet-stream",
@@ -113,6 +121,14 @@ class Upload:
         ack = self.call(self.paths[role] + f"chunks/{no}", data, headers, "PUT")
         if ack["next_chunk_no"] != no + 1 or ack["next_source_index"] != index:
             raise Rejected("块确认位置不一致")
+        return len(data), time.monotonic_ns() - begin
+
+    def collect(self, task):
+        size, elapsed = task.result()
+        self.metrics["upload_bytes"] += size
+        self.metrics["ack_ns"] += elapsed
+        self.metrics["acks"] += 1
+        self.metrics["ack_max_ns"] = max(self.metrics["ack_max_ns"], elapsed)
 
     def flush(self, role):
         if self.buffers[role]:
@@ -128,11 +144,14 @@ class Upload:
                 )
             )
             self.chunks[role] += 1
+            self.metrics["upload_peak"] = max(
+                self.metrics["upload_peak"], len(self.pending)
+            )
             self.buffers[role].clear()
 
     def append(self, data):
         while self.pending and self.pending[0].done():
-            self.pending.pop(0).result()
+            self.collect(self.pending.pop(0))
         for r, rows in data.items():
             for row in rows:
                 f = Frame.from_wire(self.count[r], row, time.monotonic_ns() // 1000)
@@ -147,10 +166,12 @@ class Upload:
             self.flushed = time.monotonic()
 
     def end(self, summary, reason):
+        begin = time.monotonic_ns()
         for r in self.paths:
             self.flush(r)
         for task in self.pending:
-            task.result()
+            self.collect(task)
+        self.metrics["upload_wait_ns"] = time.monotonic_ns() - begin
         for r, path in self.paths.items():
             last = self.last.get(r)
             data = {
@@ -165,6 +186,7 @@ class Upload:
             }
             if not self.call(path + "end", data, self.headers, "PUT")["sealed"]:
                 raise Rejected("末批未确认")
+        self.metrics["finish_ns"] = time.monotonic_ns() - begin
 
 
 class Preview:
@@ -386,6 +408,7 @@ class Agent:
                     raise InterruptedError("回传已取消")
                 return self.alive() and time.monotonic() < deadline
 
+            begin, cpu = time.monotonic_ns(), time.process_time_ns()
             try:
                 summary = self.driver.drain(c, self.upload.append, active)
             except InterruptedError:
@@ -394,6 +417,14 @@ class Agent:
                 # The next abort command seals the prefix already uploaded.
                 return
             self.upload.end(summary, "complete" if kind == "drain" else "cancelled")
+            if p.get("trace_id"):
+                evidence["transfer"] = {
+                    "trace_id": p.get("trace_id"),
+                    "driver": getattr(self.driver, "transfer", {}),
+                    **self.upload.metrics,
+                    "duration_ns": time.monotonic_ns() - begin,
+                    "process_cpu_ns": time.process_time_ns() - cpu,
+                }
             self.drained_run = c["run_id"]
             self.preview = None
             self.upload = None

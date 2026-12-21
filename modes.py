@@ -15,7 +15,7 @@ MODES+=['LR 250K','LR 500K']+[name+' SGI' for name in MODES[2:8]]
 FMT=['11b','OFDM','HT','VHT','HE SU','HE MU','HE ER SU','HE TB']
 HEAD=struct.Struct('<4sIIIIHBBBBb')
 def choices(ch):
-    if ch in (1,6):return [4]
+    if ch in (1,6):return [4,1]
     return [m for m in range(len(MODES)) if not ((ch==11 and m in (3,13)) or (ch==157 and m in (9,10,11)))]
 def expected(mode,force):
     if mode>=12:mode-=10

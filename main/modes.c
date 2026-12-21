@@ -81,7 +81,7 @@ static esp_err_t setup(int src,int ch,int mode,int force,int interval,unsigned e
     bool short_gi=mode==8||(mode>=12&&mode<=17);
     if(mode>=12&&mode<=17)mode-=10;
     if(src<0||src>2||mode<0||mode>11||interval<500||interval>100000||
-        (ch!=11&&ch!=157&&!((ch==1||ch==6)&&mode==4))||(ch==157&&(id==2||src==2||mode>=9))||(mode==3&&ch==11))return ESP_ERR_INVALID_ARG;
+        (ch!=11&&ch!=157&&!((ch==1||ch==6)&&!short_gi&&(mode==4||mode==1)))||(ch==157&&(id==2||src==2||mode>=9))||(mode==3&&ch==11))return ESP_ERR_INVALID_ARG;
     bool wide=mode==2;
     bool he=mode>=4&&mode<=7;
     bool five=ch==157;
@@ -136,6 +136,8 @@ static void command(char *line){
         describe_board(out);
     }else if(sscanf(line,"WHO %d %u",&src,&epoch)==2){
         rc=query_board(src,epoch,out);
+    }else if(sscanf(line,"PSTAT %u",&epoch)==1){
+        rc=pull_report(epoch,out);
     }else if(sscanf(line,"PRES %d %u",&src,&epoch)==2){
         rc=presence(src,epoch,out);
     }else if(sscanf(line,"ARM %d %d %d %d %d %u",&src,&ch,&mode,&force,&interval,&epoch)==6){

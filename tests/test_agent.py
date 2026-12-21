@@ -244,4 +244,21 @@ def test_agent(hub):
             if sum(x["online"] for x in checked(hub.get("nodes"))["items"]) == 2:
                 break
             time.sleep(0.1)
-        assert cycle(hub, plans[0], False)[0]["status"] == "accepted"
+        package = cycle(hub, plans[0], False)[0]
+        assert package["status"] == "accepted"
+        trace = checked(hub.get(f"runs/{package['run_id']}/trace"))
+        assert (
+            trace["recording_ns"]
+            < trace["draining_ns"]
+            <= trace["finalizing_ns"]
+            < trace["committed_ns"]
+        )
+        assert trace["drain_ms"] == (trace["committed_ns"] - trace["draining_ns"]) / 1e6
+        assert trace["matched"] == 100 and len(trace["agents"]) == 2
+        for lane in trace["lanes"]:
+            assert lane["record_count"] == 100
+            assert lane["first_ns"] <= lane["end_ns"] < trace["committed_ns"]
+        for node in trace["agents"]:
+            a = node["transfer"]
+            assert a["trace_id"] == trace["trace_id"]
+            assert a["upload_peak"] and a["acks"] and a["upload_bytes"] > 0

@@ -60,6 +60,7 @@ class Burst:
         self.next_poll=0
         self.index=0
         self.limit=0
+        self.stats=None
 
     def send(self,line):
         return self.command(self.cfg['src'],line)
@@ -69,14 +70,32 @@ class Burst:
             self.send(f'ARM {i} '+'{ch} {mode} {force} {period} {gen}'.format(**self.cfg))
 
     def pull(self,i,n):
+        stats=self.stats
         for attempt in range(3):
             try:
-                _,raw=self.send(f"PULL {i} {self.cfg['gen']} {n}")
+                if stats is not None:
+                    stats['requests']+=1
+                    stats['retries']+=int(attempt>0)
+                    begin=time.monotonic_ns()
+                try:
+                    _,raw=self.send(f"PULL {i} {self.cfg['gen']} {n}")
+                finally:
+                    if stats is not None:
+                        elapsed=time.monotonic_ns()-begin
+                        stats['request_ns']+=elapsed
+                        stats['slowest_ns']=max(stats['slowest_ns'],elapsed)
+                if stats is not None:
+                    stats['reply_bytes']+=len(raw)
                 tag,count,cap,*data=raw.split()
                 if tag!=b'@RAM':raise ValueError('缓存回复缺失')
                 self.status[str(i)]=dict(capacity=int(cap),count=int(count))
                 if n<65534:
-                    return unpack_frame(bytes.fromhex(data[0].decode()),self.cfg['gen'])
+                    begin=time.monotonic_ns()
+                    row=unpack_frame(bytes.fromhex(data[0].decode()),self.cfg['gen'])
+                    if stats is not None:
+                        stats['decode_ns']+=time.monotonic_ns()-begin
+                        stats['frames']+=1
+                    return row
                 return
             except (IndexError,ValueError,TimeoutError,OSError):
                 if attempt==2:raise ValueError(f'无线接收板 {i} 缓存读取失败，请检查供电和固件')

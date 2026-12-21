@@ -74,7 +74,7 @@ static void ethernet_poll(void){
     if(strcmp(line,"INFO")&&strcmp(line,"STOP")&&strcmp(line,"HOME")&&
        strncmp(line,"CFG 2 ",6)&&strncmp(line,"RUN ",4)&&strncmp(line,"ARM ",4)&&
        strncmp(line,"PULL ",5)&&strncmp(line,"FREE ",5)&&strncmp(line,"PRES ",5)&&
-       strncmp(line,"WHO ",4))return;
+       strncmp(line,"WHO ",4)&&strncmp(line,"PSTAT ",6))return;
     network_command=true;
     command(line);
     network_command=false;

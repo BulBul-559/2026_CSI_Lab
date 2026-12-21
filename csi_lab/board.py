@@ -368,6 +368,19 @@ class Driver:
             self.cmd(self.tx, "STOP")
 
     def drain(self, cmd, append, alive):
+        begin = time.monotonic_ns()
+        stats = self.transfer = {
+            "protocol": "PULL" if self.burst else "wired",
+            "requests": 0,
+            "retries": 0,
+            "request_ns": 0,
+            "slowest_ns": 0,
+            "reply_bytes": 0,
+            "decode_ns": 0,
+            "frames": 0,
+        }
+        if self.burst:
+            self.burst.stats = stats
         if self.limit and cmd["type"] in ("drain", "trial_drain"):
             while self.sending and alive():
                 append(self.read())
@@ -377,6 +390,7 @@ class Driver:
         while time.monotonic() < end and alive():
             append(self.read())
             time.sleep(0.003)
+        stats["stop_ns"] = time.monotonic_ns() - begin
         summary = {}
         p = cmd["payload"]
         buffered = {}
@@ -394,6 +408,9 @@ class Driver:
                     raise ValueError(f"{r} 路板端缓存数量无效")
                 buffered[r] = (i, count)
                 summary[r] = {"cache_count": count}
+        stats["frozen_ns"] = time.monotonic_ns() - begin
+        stats["expected"] = sum(n for _, n in buffered.values())
+        tick = time.monotonic_ns() + 1_000_000_000
         # Interleave reads to renew every receiver and stream both lanes to
         # the Hub, even if one captured fewer packets than its peer.
         for index in range(max((n for _, n in buffered.values()), default=0)):
@@ -403,6 +420,34 @@ class Driver:
                 if not alive():
                     raise TimeoutError("回传中断")
                 append({r: [self.burst.pull(i, index)]})
+                if p.get("trace_id") and time.monotonic_ns() >= tick:
+                    self.tele["transfer"] = {**stats, "trace_id": p.get("trace_id")}
+                    tick = time.monotonic_ns() + 1_000_000_000
+        stats["readout_ns"] = time.monotonic_ns() - begin
+        if (
+            buffered
+            and p.get("trace_id")
+            and p["devices"]["tx"].get("info")
+            and alive()
+        ):
+            # A failed optional diagnostic does not invalidate captured frames.
+            try:
+                epoch = p["frame_epoch"]
+                _, reply = self.cmd(self.tx, f"PSTAT {epoch}")
+                tag, gen, *values = reply.split()
+                if tag == b"@PSTAT" and int(gen) == epoch and len(values) == 6:
+                    fields = (
+                        "pulls",
+                        "sends",
+                        "timeouts",
+                        "observed_peak",
+                        "wait_us",
+                        "encode_us",
+                    )
+                    stats["bridge"] = dict(zip(fields, map(int, values), strict=True))
+            except (OSError, ValueError):
+                stats["bridge"] = None
+        self.tele.pop("transfer", None)
         return summary
 
     def close(self):

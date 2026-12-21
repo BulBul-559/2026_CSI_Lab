@@ -92,6 +92,13 @@ def preset(cx, data, epoch, *, default_target=1):
     radio, mapping = bind_paths(cx, owners(cx, epoch), planned, requested, target)
     for role, b in mapping.items():
         info = b.get("info")
+        if radio["channel"] in (1, 6) and radio["mode_id"] == 1:
+            require(
+                info,
+                409,
+                "UNSUPPORTED_PHY",
+                f"{role} 需要支持 CH1、CH6 HT20 的新版固件和板端核验",
+            )
         if info:
             require(
                 ("5" if radio["channel"] == 157 else "2.4") in info["bands"]
@@ -191,6 +198,7 @@ def queue(cx, s, kind, run=None, stage="", ttl=15000, required_slots=None):
             payload["target_count"] = check_count
         if view:
             payload.update(
+                trace_id=view["trace_id"],
                 package_id=view["package_id"],
                 target_count=view["target_count"],
                 assigned_items={

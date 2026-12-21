@@ -166,6 +166,18 @@ static void service_control(void){
     if(!op)home();
     else until=(uint32_t)esp_timer_get_time()+4000000;
 }
+// The command loop is the only writer. Count data pulls only, excluding
+// capacity checks and clears so the host can retain its PULL baseline.
+static struct {
+    unsigned epoch, pulls, sends, timeouts, peak;
+    int64_t wait_us, encode_us;
+} pull_stats;
+static esp_err_t pull_report(unsigned epoch,char *out){
+    if(!epoch||epoch!=pull_stats.epoch)return ESP_ERR_INVALID_STATE;
+    sprintf(out,"@PSTAT %u %u %u %u %u %lld %lld",epoch,pull_stats.pulls,pull_stats.sends,
+        pull_stats.timeouts,pull_stats.peak,(long long)pull_stats.wait_us,(long long)pull_stats.encode_us);
+    return ESP_OK;
+}
 static esp_err_t cache_control(int dst,control_t msg,char *out){
     if(dst<0||dst>1||dst==id||!msg.epoch||until||recorder>=0)return ESP_ERR_INVALID_ARG;
     msg.magic=0x354c5443;
@@ -177,12 +189,27 @@ static esp_err_t cache_control(int dst,control_t msg,char *out){
         return ESP_OK;
     }
     cache_reply_t ans;
+    bool data=msg.ch<CACHE_CLEAR;
+    if(msg.epoch!=pull_stats.epoch){
+        memset(&pull_stats,0,sizeof(pull_stats));
+        pull_stats.epoch=msg.epoch;
+    }
+    if(data)pull_stats.pulls++;
     xQueueReset(answers);
     asking=dst;
     for(int j=0;j<4;j++){
+        int64_t start=esp_timer_get_time();
         esp_now_send(address(dst),(uint8_t*)&msg,sizeof(msg));
-        if(!xQueueReceive(answers,&ans,pdMS_TO_TICKS(70))||ans.magic!=0x35584951||
-           ans.epoch!=msg.epoch||ans.index!=msg.ch)continue;
+        bool ok=xQueueReceive(answers,&ans,pdMS_TO_TICKS(70));
+        int64_t received=esp_timer_get_time();
+        if(data){
+            pull_stats.sends++;
+            pull_stats.wait_us+=received-start;
+            unsigned depth=uxQueueMessagesWaiting(answers)+(ok?1:0);
+            if(depth>pull_stats.peak)pull_stats.peak=depth;
+            if(!ok)pull_stats.timeouts++;
+        }
+        if(!ok||ans.magic!=0x35584951||ans.epoch!=msg.epoch||ans.index!=msg.ch)continue;
         asking=-1;
         int n=sprintf(out,"@RAM %u %u ",(unsigned)ans.count,(unsigned)ans.bytes);
         if(msg.ch<ans.count){
@@ -198,6 +225,7 @@ static esp_err_t cache_control(int dst,control_t msg,char *out){
             }
         }
         out[n]=0;
+        if(data)pull_stats.encode_us+=esp_timer_get_time()-received;
         return ESP_OK;
     }
     asking=-1;
