@@ -199,6 +199,7 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   }
   await evidence();
   await page.getByPlaceholder("拒收或修订原因").fill("复采演示");
+  page.once("dialog", (d) => d.accept());
   await click("整组拒收");
   await page.setViewportSize({ width: 1440, height: 900 });
   await confirm.check();

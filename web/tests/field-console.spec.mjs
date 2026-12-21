@@ -486,3 +486,95 @@ test("联合队列，同点跨 Task 逐组审核与集中复核", async ({ page 
   }
   expect(errors).toEqual([]);
 });
+
+test("总览与补采按需导航，窄屏简洁模式保留实测起点且不重复启动", async ({
+  page,
+}, info) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(110000);
+  const errors = [],
+    starts = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /\/(runs|start)$/.test(r.url()))
+      starts.push(r.url());
+  });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "wakeLock", {
+      value: {
+        request: async () => {
+          throw new Error("拒绝");
+        },
+      },
+    });
+    Object.defineProperty(navigator, "vibrate", { value: undefined });
+  });
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const { name } = await publish(page, 2);
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.goto("/#overview");
+  const job = page.locator(".job").filter({ hasText: name });
+  await expect(job).toContainText("0 / 2 格");
+  const fits = async () =>
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(page.viewportSize().width);
+  await fits();
+  await job.click();
+  await expect(page.locator(".cell")).toHaveCount(2);
+  await fits();
+  await page.locator("thead button").first().click();
+  await expect(page.locator("h1")).toContainText("Task 看板");
+  await page.locator(".cell button").first().click();
+  await button("进入站次与回放").click();
+  await expect(button("简洁")).toBeVisible();
+  await button("简洁").click();
+  await expect(page.getByLabel("移动指引")).toContainText("按计划摆位");
+  await fits();
+  await button("返回").click();
+  await expect(page.locator(".cell.focused")).toHaveCount(1);
+  await button("返回 Job").click();
+  await button("选本页可补采格").click();
+  await button("预览补采队列").click();
+  await button("创建并查看队列").click();
+  await expect(button("简洁")).toHaveAttribute("aria-pressed", "true");
+  await button("现场设置").click();
+  await expect(page.getByLabel("振动", { exact: true })).toBeDisabled();
+  await page.getByLabel("屏幕常亮").check();
+  await expect(page.getByLabel("现场提醒设置")).toContainText("系统未允许常亮");
+  await page.getByLabel("通过后切站").check();
+  await page.getByLabel("录制开始", { exact: true }).uncheck();
+  await button("现场设置").click();
+  await fits();
+  expect(starts).toHaveLength(0);
+  await page.locator(".placements summary").click();
+  await page.getByLabel("填写实测位置").last().check();
+  await page.getByLabel("B X", { exact: true }).fill("1.25");
+  await page.locator(".placements summary").click();
+  await button("核验本站设备").click();
+  await page.getByLabel("已核对全部收发位置").check();
+  await button("确认并开始本站").click();
+  await button("专业").click();
+  await button("简洁").click();
+  await expect(button("整组通过")).toBeEnabled({ timeout: 28000 });
+  await button("整组通过").click();
+  await expect(page.getByLabel("移动指引")).toContainText("向南 0.25 m");
+  await expect(page.getByLabel("移动指引")).toContainText("向东 1.00 m");
+  await expect(page.getByLabel("移动指引")).toContainText("上站实测 R01");
+  await expect(button("核验本站设备")).toBeVisible();
+  await page.getByLabel("外观主题").selectOption("dark");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fits();
+  await page.screenshot({
+    path: info.outputPath("movement.png"),
+    fullPage: true,
+  });
+  await page.reload();
+  await expect(page.getByLabel("移动指引")).toContainText("按计划摆位");
+  expect(starts).toHaveLength(1);
+  await button("返回").click();
+  await expect(page.locator(".meters")).toContainText("1 / 2 格");
+  await page.locator("header").getByRole("button", { name: "总览" }).click();
+  await expect(job).toContainText("1 / 2 格");
+  expect(errors).toEqual([]);
+});

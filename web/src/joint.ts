@@ -3,6 +3,7 @@ import type { XYZ } from "./api";
 export type Point = {
   point_id: string;
   device_id: string;
+  physical_id: string | null;
   role: string;
   code: string;
   label: string;
@@ -51,6 +52,8 @@ export type Preview = Route & {
 };
 export type Queue = Route & {
   queue_id: string;
+  job_id: string;
+  job_name: string;
   version: number;
   state: string;
   accepted: number;
@@ -85,6 +88,8 @@ export const titles: Record<string, string> = {
   recording: "录制中",
   accepted: "已通过",
   failed: "未完成",
+  interrupted: "已中断",
+  cancelled: "已中止",
   rejected: "待复采",
   arming: "准备接收",
   settling: "静置中",

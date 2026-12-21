@@ -65,7 +65,11 @@ export type Stop = {
   required: boolean;
   skip_reason: string | null;
   instruction: string;
-  rx: (Site & { role: string; orientation: unknown })[];
+  rx: (Site & {
+    role: string;
+    orientation: unknown;
+    default_orientation?: unknown;
+  })[];
 };
 export type Choice = {
   combination: string;

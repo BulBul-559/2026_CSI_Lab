@@ -118,3 +118,23 @@ async function collectPages<T>(path: string) {
   } while (cursor);
   return { items, layout_hash };
 }
+
+export function backFromField(fallback = "") {
+  const origin = sessionStorage.getItem("field-origin");
+  sessionStorage.removeItem("field-origin");
+  if (origin) {
+    try {
+      const { to, from } = JSON.parse(origin);
+      if (
+        to === location.hash &&
+        /^#(overview|coverage\/[\da-f-]{36})$/.test(from)
+      ) {
+        location.hash = from;
+        return;
+      }
+    } catch {
+      /* Obsolete session. */
+    }
+  }
+  location.hash = fallback;
+}

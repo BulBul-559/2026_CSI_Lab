@@ -8,6 +8,7 @@ import {
   SlidersHorizontal,
   LockKeyhole,
   Route,
+  Grid2x2,
 } from "lucide-vue-next";
 import {
   action,
@@ -131,6 +132,9 @@ onMounted(() => init().catch((e) => (error.value = e.message)));
       <h1>采集计划</h1>
       <span class="stamp"><LockKeyhole />点位已锁定</span>
       <span class="grow" />
+      <a v-if="jobId" class="outline row" :href="'#coverage/' + jobId">
+        <Grid2x2 />采集覆盖
+      </a>
       <button
         v-if="tasks.some((t) => t.active_plan_version_id)"
         :class="joint ? 'outline' : 'primary'"
@@ -276,46 +280,13 @@ onMounted(() => init().catch((e) => (error.value = e.message)));
   </main>
 </template>
 <style>
-.planning {
-  display: grid;
-  gap: 24px;
-  padding-top: 30px;
-  min-width: 0;
-  grid-template-columns: minmax(0, 1fr);
-}
 .taskgrid > .stack {
   min-width: 0;
   overflow-wrap: anywhere;
   grid-template-columns: minmax(0, 1fr);
 }
-.planning .flow {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px 20px;
-}
 .taskgrid > .stack > .row {
   flex-wrap: wrap;
-}
-.planning .paper {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 22px;
-  min-width: 0;
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-.planning .lined {
-  border-top: 1px solid var(--line);
-  padding-top: 14px;
-}
-.planning .compact {
-  width: auto;
-  max-width: 100%;
-}
-.planning .issue {
-  color: var(--warm);
 }
 .taskgrid {
   display: grid;
@@ -330,24 +301,9 @@ onMounted(() => init().catch((e) => (error.value = e.message)));
   justify-content: start;
   white-space: normal;
 }
-.planning a {
-  display: inline-flex;
-  align-items: center;
-  color: var(--accent);
-  gap: 6px;
-}
-.planning a svg {
-  width: 16px;
-}
-.planning input[type="checkbox"] {
-  accent-color: var(--accent);
-}
 @media (max-width: 850px) {
   .taskgrid {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .planning .paper {
-    padding: 16px;
   }
   .planning .pair {
     grid-template-columns: minmax(0, 1fr);

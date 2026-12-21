@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, toRef, watch } from "vue";
+import { computed, ref, shallowRef, toRef, watch, onUnmounted } from "vue";
+import FieldSettings from "./FieldSettings.vue";
+import MoveGuide from "./MoveGuide.vue";
+import { fieldMode } from "./useFieldPrompts";
+import type { Origin } from "./movement";
 import {
   ArrowLeft,
   ChevronLeft,
@@ -17,7 +21,7 @@ import {
   AlertTriangle,
   CircleCheck,
 } from "lucide-vue-next";
-import { action, busy, api } from "./api";
+import { action, busy, api, backFromField } from "./api";
 import { outstanding, useQueueOptions } from "./stationQueue";
 import { labels, useFieldConsole } from "./useFieldConsole";
 import { type MapStation, type Progress } from "./mapModel";
@@ -34,6 +38,8 @@ import CaptureReview from "./CaptureReview.vue";
 const props = defineProps<{ stationId?: string }>();
 const {
   devices,
+  targets,
+  recorded,
   cacheLimit,
   modes,
   station,
@@ -68,6 +74,39 @@ const {
   cancel,
   decide,
 } = useFieldConsole(toRef(props, "stationId"));
+const simple = fieldMode(),
+  settings = ref<InstanceType<typeof FieldSettings>>();
+const previous = ref<Origin>(),
+  nextId = ref("");
+const owned = computed(
+  () => !!recorded.value && here.value?.run_id === recorded.value.id,
+);
+function forget() {
+  if (document.hidden || !online.value) {
+    previous.value = undefined;
+    recorded.value = undefined;
+  }
+}
+document.addEventListener("visibilitychange", forget);
+onUnmounted(() => document.removeEventListener("visibilitychange", forget));
+watch(online, forget);
+function proceed(next: MapStation) {
+  const s = station.value,
+    p = recorded.value;
+  previous.value =
+    s &&
+    p &&
+    p.scope === s.plan_version_id &&
+    p.ordinal === s.ordinal &&
+    p.day === new Date().toDateString() &&
+    next.ordinal === p.ordinal + 1 &&
+    group.value?.status === "accepted" &&
+    group.value?.run_id === p.id
+      ? p
+      : undefined;
+  nextId.value = next.station_id;
+  location.hash = "station/" + next.station_id;
+}
 const places = computed(() =>
   station.value
     ? [{ ...station.value.tx, role: "tx" }, ...station.value.rx]
@@ -79,7 +118,9 @@ const visitState = computed(() => {
   return group.value?.status || history.value[0]?.status || "unvisited";
 });
 const state = computed(() =>
-  visitState.value === "skipped" ? "已跳过" : labels[visitState.value] || "未采样",
+  visitState.value === "skipped"
+    ? "已跳过"
+    : labels[visitState.value] || "未采样",
 );
 const visits = shallowRef<MapStation[]>([]),
   progress = shallowRef<Progress>({});
@@ -96,6 +137,8 @@ const nextVisit = computed(() =>
 const queueNote = ref("");
 async function accepted() {
   const current = station.value;
+  if (current)
+    settings.value?.signal("done", group.value?.run_id || current.station_id);
   if (!advance.value || !current) return;
   const patch = await api("plans/" + current.plan_version_id + "/map?after=0");
   if (
@@ -108,7 +151,7 @@ async function accepted() {
   const next = outstanding(visits.value, progress.value).find(
     (s) => s.ordinal > current.ordinal,
   );
-  if (next) location.hash = "station/" + next.station_id;
+  if (next) proceed(next);
   else queueNote.value = "已接受，后续没有待采站次。";
 }
 const isFault = computed(
@@ -147,7 +190,7 @@ const otherSession = computed(
 function jump(n?: number) {
   if (blocked.value || !n || !queue.value.some((v) => v.ordinal === n)) return;
   jumping.value = false;
-  location.hash = "station/" + visits.value[n - 1].station_id;
+  proceed(visits.value[n - 1]);
 }
 function tabTo(which: typeof tab.value) {
   tab.value = which;
@@ -164,6 +207,9 @@ function choose(id: string) {
 watch(
   () => props.stationId,
   () => {
+    if (props.stationId !== nextId.value) previous.value = undefined;
+    recorded.value = undefined;
+    nextId.value = "";
     queueNote.value = "";
     jumping.value = false;
     tabTo("map");
@@ -192,7 +238,7 @@ watch(
   },
 );
 function back() {
-  location.hash = "";
+  backFromField();
 }
 </script>
 <template>
@@ -274,12 +320,9 @@ function back() {
             <button type="button" @click="jumping = false">取消</button>
           </form>
         </div>
-        <span
-          class="visitStatus"
-          role="status"
-          :class="visitState"
-          >{{ state }}</span
-        >
+        <span class="visitStatus" role="status" :class="visitState">{{
+          state
+        }}</span>
         <div v-if="visits.length" class="coverage">
           <span>已采样 {{ passed }} / {{ visits.length }} 站</span>
           <progress
@@ -363,307 +406,336 @@ function back() {
       <Waves v-if="visible" :key="visible" :path="visible" />
     </template>
 
-    <div v-else-if="station" class="fieldBody" :aria-busy="changing">
-      <section class="stage">
-        <div class="switcher">
-          <div role="group" aria-label="现场视图" class="views">
-            <button :aria-pressed="tab === 'map'" @click="tabTo('map')">
-              <MapPin />地图
-            </button>
-            <button :aria-pressed="tab === 'csi'" @click="tabTo('csi')">
-              <Activity />CSI 波形
-            </button>
+    <template v-else-if="station">
+      <FieldSettings
+        ref="settings"
+        v-model:simple="simple"
+        v-model:advance="advance"
+        v-model:only-new="onlyNew"
+        :scope="station.station_id"
+        :owned="owned"
+        :run="here"
+        :lost="!online"
+        :fault="isFault ? stateMessage : undefined"
+      />
+      <div class="fieldBody" :class="{ simple }" :aria-busy="changing">
+        <section class="stage" v-show="!simple || !!here">
+          <div class="switcher">
+            <div role="group" aria-label="现场视图" class="views">
+              <button :aria-pressed="tab === 'map'" @click="tabTo('map')">
+                <MapPin />地图
+              </button>
+              <button :aria-pressed="tab === 'csi'" @click="tabTo('csi')">
+                <Activity />CSI 波形
+              </button>
+              <button
+                v-if="group"
+                :aria-pressed="tab === 'report'"
+                @click="tabTo('report')"
+              >
+                <ScanLine />质检详情
+              </button>
+            </div>
+            <select
+              v-if="history.length && !run"
+              aria-label="切换录制"
+              :value="group?.package_id || ''"
+              :disabled="busy || changing"
+              @change="choose(($event.target as HTMLSelectElement).value)"
+            >
+              <option value="">实时窗口</option>
+              <option
+                v-for="(g, index) in history"
+                :key="g.package_id"
+                :value="g.package_id"
+              >
+                {{ index === 0 ? "最新" : "历史" }} ·
+                {{
+                  new Date(g.triggered_at).toLocaleString("zh-CN", {
+                    month: "2-digit",
+                    day: "2-digit",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                    hour12: false,
+                  })
+                }}
+                ·
+                {{ labels[g.status] }}
+              </option>
+            </select>
+          </div>
+
+          <CaptureProgress
+            v-if="here"
+            :key="here.run_id"
+            :run="here"
+            :cached="cached"
+            @cancel="cancel"
+          />
+          <StationMap
+            v-show="tab === 'map'"
+            :key="station.plan_version_id"
+            :plan-id="station.plan_version_id"
+            :station-id="station.station_id"
+            :queue="onlyNew ? queue : undefined"
+            :running-id="run?.station_id"
+            :actual="actual"
+            :revision="mapRevision"
+            @layout="visits = $event"
+            @progress="progress = $event"
+          />
+          <template v-if="tab === 'csi'">
+            <div v-if="!visible" class="panelBox placeholder">
+              <Activity />
+              <strong>{{
+                group
+                  ? "没有可回放的有效包"
+                  : cached.length
+                    ? "无线缓存，封存后回放"
+                    : "等待 CSI"
+              }}</strong>
+              <p v-if="!group && !session">
+                连接任务设备后，可查看 USB 接收板的实时波形。
+              </p>
+              <p v-else-if="!here && !group && cached.length">
+                缓存数据在录制结束后回传。
+              </p>
+            </div>
             <button
-              v-if="group"
-              :aria-pressed="tab === 'report'"
-              @click="tabTo('report')"
+              v-else
+              class="link enlarge"
+              :aria-expanded="expanded"
+              @click="expanded = !expanded"
             >
-              <ScanLine />质检详情
+              <Shrink v-if="expanded" /><Expand v-else />{{
+                expanded ? "收起波形" : "展开全部波形"
+              }}
+            </button>
+          </template>
+          <div
+            v-if="showingWave"
+            v-show="tab === 'csi'"
+            class="signal"
+            :class="{ expanded }"
+          >
+            <Waves
+              :key="visible"
+              :path="visible"
+              field
+              :mixed="cached.length > 0 && !group"
+              :total="counts?.replay"
+              :unit="
+                group?.status === 'incomplete'
+                  ? '个事件'
+                  : counts?.paired
+                    ? '对'
+                    : '包'
+              "
+              :incomplete="group?.status === 'incomplete'"
+            />
+          </div>
+          <section
+            v-if="group && tab === 'report'"
+            class="panelBox report"
+            :key="group.package_id"
+          >
+            <Quality v-if="reports.length" :reports="reports" :gaps="gaps" />
+            <small v-if="counts?.extra"
+              >按发射顺序取前 {{ counts.target }}
+              {{
+                counts.paired ? "对同包" : "个有效包"
+              }}。冗余数据保留在原始记录中，质检与回放使用正式窗口。</small
+            >
+            <ReviewTools
+              :group="group"
+              :notes="notes"
+              :can-evaluate="group.status !== 'incomplete'"
+              :reload="() => selectGroup(group?.package_id)"
+            />
+            <ProcessPreview
+              v-if="group.status !== 'incomplete'"
+              :id="group.package_id"
+              :total="group.target_count"
+            />
+            <details v-if="log.length">
+              <summary>查看 {{ log.length }} 次审核记录</summary>
+              <p v-for="r in log" :key="r.review_id">
+                {{ labels[r.decision] }} · {{ r.reason }} ·
+                {{ Object.values(r.evidence).join(" / ") }}
+              </p>
+            </details>
+          </section>
+        </section>
+
+        <aside class="side" :inert="changing || !online">
+          <div v-if="simple && !here" class="panelBox">
+            <b>{{ station.job_name }} · {{ station.task.name }}</b>
+            <MoveGuide v-if="!pending" :points="targets" :previous="previous" />
+            <button
+              class="outline"
+              @click="
+                simple = false;
+                tabTo(group ? 'csi' : 'map');
+              "
+            >
+              {{ group ? "查看波形与报告" : "打开站次地图" }}
             </button>
           </div>
-          <select
-            v-if="history.length && !run"
-            aria-label="切换录制"
-            :value="group?.package_id || ''"
-            :disabled="busy || changing"
-            @change="choose(($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">实时窗口</option>
-            <option
-              v-for="(g, index) in history"
-              :key="g.package_id"
-              :value="g.package_id"
-            >
-              {{ index === 0 ? "最新" : "历史" }} ·
-              {{
-                new Date(g.triggered_at).toLocaleString("zh-CN", {
-                  month: "2-digit",
-                  day: "2-digit",
-                  hour: "2-digit",
-                  minute: "2-digit",
-                  second: "2-digit",
-                  hour12: false,
-                })
-              }}
-              ·
-              {{ labels[g.status] }}
-            </option>
-          </select>
-        </div>
-
-        <CaptureProgress
-          v-if="here"
-          :key="here.run_id"
-          :run="here"
-          :cached="cached"
-          @cancel="cancel"
-        />
-        <StationMap
-          v-show="tab === 'map'"
-          :key="station.plan_version_id"
-          :plan-id="station.plan_version_id"
-          :station-id="station.station_id"
-          :queue="onlyNew ? queue : undefined"
-          :running-id="run?.station_id"
-          :actual="actual"
-          :revision="mapRevision"
-          @layout="visits = $event"
-          @progress="progress = $event"
-        />
-        <template v-if="tab === 'csi'">
-          <div v-if="!visible" class="panelBox placeholder">
-            <Activity />
-            <strong>{{
-              group
-                ? "没有可回放的有效包"
-                : cached.length
-                  ? "无线缓存，封存后回放"
-                  : "等待 CSI"
-            }}</strong>
-            <p v-if="!group && !session">
-              连接任务设备后，可查看 USB 接收板的实时波形。
-            </p>
-            <p v-else-if="!here && !group && cached.length">
-              缓存数据在录制结束后回传。
-            </p>
-          </div>
-          <button
-            v-else
-            class="link enlarge"
-            :aria-expanded="expanded"
-            @click="expanded = !expanded"
-          >
-            <Shrink v-if="expanded" /><Expand v-else />{{
-              expanded ? "收起波形" : "展开全部波形"
-            }}
-          </button>
-        </template>
-        <div
-          v-if="showingWave"
-          v-show="tab === 'csi'"
-          class="signal"
-          :class="{ expanded }"
-        >
-          <Waves
-            :key="visible"
-            :path="visible"
-            field
-            :mixed="cached.length > 0 && !group"
-            :total="counts?.replay"
-            :unit="
-              group?.status === 'incomplete'
-                ? '个事件'
-                : counts?.paired
-                  ? '对'
-                  : '包'
-            "
-            :incomplete="group?.status === 'incomplete'"
-          />
-        </div>
-        <section
-          v-if="group && tab === 'report'"
-          class="panelBox report"
-          :key="group.package_id"
-        >
-          <Quality v-if="reports.length" :reports="reports" :gaps="gaps" />
-          <small v-if="counts?.extra"
-            >按发射顺序取前 {{ counts.target }}
-            {{
-              counts.paired ? "对同包" : "个有效包"
-            }}。冗余数据保留在原始记录中，质检与回放使用正式窗口。</small
-          >
-          <ReviewTools
+          <CaptureReview
+            v-if="group && !here"
+            :key="group.package_id"
+            class="panelBox"
+            :disabled="!ready || !!run"
             :group="group"
-            :notes="notes"
-            :can-evaluate="group.status !== 'incomplete'"
-            :reload="() => selectGroup(group?.package_id)"
+            :reports="reports"
+            :gaps="gaps"
+            @detail="
+              simple = false;
+              tabTo('report');
+            "
+            @decide="decide($event, accepted)"
           />
-          <ProcessPreview
-            v-if="group.status !== 'incomplete'"
-            :id="group.package_id"
-            :total="group.target_count"
-          />
-          <details v-if="log.length">
-            <summary>查看 {{ log.length }} 次审核记录</summary>
-            <p v-for="r in log" :key="r.review_id">
-              {{ labels[r.decision] }} · {{ r.reason }} ·
-              {{ Object.values(r.evidence).join(" / ") }}
-            </p>
-          </details>
-        </section>
-      </section>
-
-      <aside class="side" :inert="changing || !online">
-        <CaptureReview
-          v-if="group && !here"
-          :key="group.package_id"
-          class="panelBox"
-          :disabled="!ready || !!run"
-          :group="group"
-          :reports="reports"
-          :gaps="gaps"
-          @detail="tabTo('report')"
-          @decide="decide($event, accepted)"
-        />
-        <div class="panelBox stationPanel">
-          <div class="config">
-            <b
-              >CH {{ station.task.radio.channel }} ·
-              {{ station.task.radio.phy }} ·
-              {{ station.task.radio.period_us / 1000 }} ms</b
-            >
-            <span
-              >目标 {{ station.task.capture.target_count }}
-              {{ station.rx.length > 1 ? "对" : "包" }} · 静置
-              {{ station.task.capture.settle_ms / 1000 }} 秒</span
-            >
-          </div>
-          <strong v-if="station.skip_reason"
-            >已跳过 · {{ station.skip_reason }}</strong
-          >
-          <p v-if="station.instruction">{{ station.instruction }}</p>
-          <div class="coordinates">
-            <div v-for="p in places" :key="p.role">
-              <strong :class="{ tx: p.role === 'tx' }"
-                >{{ p.role === "tx" ? "Tx" : "Rx " + p.role }} ·
-                {{ p.code }}</strong
+          <div class="panelBox stationPanel">
+            <div class="config">
+              <b
+                >CH {{ station.task.radio.channel }} ·
+                {{ station.task.radio.phy }} ·
+                {{ station.task.radio.period_us / 1000 }} ms</b
               >
               <span
-                >{{
-                  actual[p.role]?.trim()
-                    ? "实测 " + actual[p.role]
-                    : p.xyz_m.join(" / ")
-                }}
-                m</span
+                >目标 {{ station.task.capture.target_count }}
+                {{ station.rx.length > 1 ? "对" : "包" }} · 静置
+                {{ station.task.capture.settle_ms / 1000 }} 秒</span
               >
             </div>
-          </div>
-          <details :key="station.station_id">
-            <summary>实测位置与备注</summary>
-            <label v-for="p in places" class="measure" :key="p.role"
-              >{{ p.role === "tx" ? "Tx" : p.role }}
+            <strong v-if="station.skip_reason"
+              >已跳过 · {{ station.skip_reason }}</strong
+            >
+            <p v-if="station.instruction">{{ station.instruction }}</p>
+            <div v-if="!simple" class="coordinates">
+              <div v-for="p in places" :key="p.role">
+                <strong :class="{ tx: p.role === 'tx' }"
+                  >{{ p.role === "tx" ? "Tx" : "Rx " + p.role }} ·
+                  {{ p.code }}</strong
+                >
+                <span
+                  >{{
+                    actual[p.role]?.trim()
+                      ? "实测 " + actual[p.role]
+                      : p.xyz_m.join(" / ")
+                  }}
+                  m</span
+                >
+              </div>
+            </div>
+            <details :key="station.station_id">
+              <summary>实测位置与备注</summary>
+              <label v-for="p in places" class="measure" :key="p.role"
+                >{{ p.role === "tx" ? "Tx" : p.role }}
+                <input
+                  :aria-label="p.role + ' 实测位置'"
+                  placeholder="实测 X Y Z，留空用计划值"
+                  v-model="actual[p.role]"
+                  @input="arrival = false"
+                  :disabled="!!run || busy"
+                />
+              </label>
               <input
-                :aria-label="p.role + ' 实测位置'"
-                placeholder="实测 X Y Z，留空用计划值"
-                v-model="actual[p.role]"
-                @input="arrival = false"
+                class="memo"
+                aria-label="录制备注"
+                maxlength="160"
+                placeholder="录制备注"
+                v-model="note"
                 :disabled="!!run || busy"
               />
-            </label>
-            <input
-              class="memo"
-              aria-label="录制备注"
-              maxlength="160"
-              placeholder="录制备注"
-              v-model="note"
-              :disabled="!!run || busy"
-            />
-          </details>
-          <div
-            v-if="stateMessage || !online"
-            class="deviceNotice"
-            :class="{ fault: isFault }"
-            :role="isFault ? 'alert' : 'status'"
-          >
-            <AlertTriangle v-if="isFault" /><CircleCheck v-else />
-            <div>
-              <b>{{
-                !online
-                  ? "Hub 连接中断"
-                  : isFault
-                    ? "设备或采集异常"
-                    : "连接状态"
-              }}</b><br />{{ stateMessage || "正在重新连接…" }}
-            </div>
-          </div>
-          <div v-if="queueNote" role="status" class="deviceNotice">
-            <CircleCheck />{{ queueNote }}
-          </div>
-          <template v-if="!run && !station.skip_reason && online">
-            <TaskConnect
-              v-if="!session"
-              :task="station.task"
-              :cache-limit="cacheLimit"
-              @start="start"
-            />
-            <template v-if="activeForTask && !pending">
-              <label class="check arrival"
-                ><input
-                  type="checkbox"
-                  v-model="arrival"
-                  :disabled="busy"
-                />收发设备已到位，人员已离场</label
-              >
-              <button
-                class="primary launchCapture"
-                :disabled="busy || !arrival || !ready"
-                @click="record"
-              >
-                <RotateCcw v-if="latest" /><CirclePlay v-else />{{
-                  latest ? "原站复采" : "开始录制"
-                }}
-              </button>
-            </template>
-            <button
-              v-if="
-                pending?.station_id === stationId &&
-                pending?.package_id !== group?.package_id
-              "
-              class="outline"
-              @click="choose(pending!.package_id)"
+            </details>
+            <div
+              v-if="stateMessage || !online"
+              class="deviceNotice"
+              :class="{ fault: isFault }"
+              :role="isFault ? 'alert' : 'status'"
             >
-              返回待复核记录
-            </button>
-            <p v-if="otherSession">请先停止其他会话</p>
-          </template>
-          <details v-if="view">
-            <summary>
-              设备与连接 · {{ session ? labels[session.state] : "未连接" }}
-            </summary>
-            <div class="sockets">
-              <span v-for="(d, k) in session?.devices" :key="k"
-                >{{ k }} · {{ d.port }}</span
-              >
-              <span
-                v-for="n in view.nodes.filter((n) => !n.revoked_at)"
-                class="node"
-                :key="n.name"
-                :class="{ ok: n.online }"
-                >{{ n.name }} ·
-                {{
-                  n.online
-                    ? n.devices.map((d) => d.port).join(" / ") || "无设备"
-                    : "离线"
-                }}</span
-              >
-              <small v-if="!view.nodes.some((n) => n.online)"
-                >暂无在线节点，请在管理页检查采集节点</small
-              >
+              <AlertTriangle v-if="isFault" /><CircleCheck v-else />
+              <div>
+                <b>{{
+                  !online
+                    ? "Hub 连接中断"
+                    : isFault
+                      ? "设备或采集异常"
+                      : "连接状态"
+                }}</b><br />{{ stateMessage || "正在重新连接…" }}
+              </div>
             </div>
-          </details>
-        </div>
-      </aside>
-    </div>
+            <div v-if="queueNote" role="status" class="deviceNotice">
+              <CircleCheck />{{ queueNote }}
+            </div>
+            <template v-if="!run && !station.skip_reason && online">
+              <TaskConnect
+                v-if="!session"
+                :task="station.task"
+                :cache-limit="cacheLimit"
+                @start="start"
+              />
+              <template v-if="activeForTask && !pending">
+                <label class="check arrival"
+                  ><input
+                    type="checkbox"
+                    v-model="arrival"
+                    :disabled="busy"
+                  />收发设备已到位，人员已离场</label
+                >
+                <button
+                  class="primary launchCapture"
+                  :disabled="busy || !arrival || !ready"
+                  @click="record"
+                >
+                  <RotateCcw v-if="latest" /><CirclePlay v-else />{{
+                    latest ? "原站复采" : "开始录制"
+                  }}
+                </button>
+              </template>
+              <button
+                v-if="
+                  pending?.station_id === stationId &&
+                  pending?.package_id !== group?.package_id
+                "
+                class="outline"
+                @click="choose(pending!.package_id)"
+              >
+                返回待复核记录
+              </button>
+              <p v-if="otherSession">请先停止其他会话</p>
+            </template>
+            <details v-if="view">
+              <summary>
+                设备与连接 · {{ session ? labels[session.state] : "未连接" }}
+              </summary>
+              <div class="sockets">
+                <span v-for="(d, k) in session?.devices" :key="k"
+                  >{{ k }} · {{ d.port }}</span
+                >
+                <span
+                  v-for="n in view.nodes.filter((n) => !n.revoked_at)"
+                  class="node"
+                  :key="n.name"
+                  :class="{ ok: n.online }"
+                  >{{ n.name }} ·
+                  {{
+                    n.online
+                      ? n.devices.map((d) => d.port).join(" / ") || "无设备"
+                      : "离线"
+                  }}</span
+                >
+                <small v-if="!view.nodes.some((n) => n.online)"
+                  >暂无在线节点，请在管理页检查采集节点</small
+                >
+              </div>
+            </details>
+          </div>
+        </aside>
+      </div>
+    </template>
   </main>
 </template>
 <style>
@@ -893,6 +965,31 @@ function back() {
 }
 .fieldBody[aria-busy="true"] {
   cursor: progress;
+}
+.fieldBody.simple {
+  grid-template-columns: minmax(0, 1fr);
+  margin-inline: auto;
+  width: min(100%, 900px);
+}
+.simple .side {
+  position: static;
+  max-height: none;
+  overflow: visible;
+}
+.simple .stage > :not(.recording) {
+  display: none;
+}
+.simple :deep(button),
+.simple :deep(label),
+.simple :deep(summary) {
+  min-width: 44px;
+  min-height: 44px;
+}
+.simple .stationPanel .launchCapture {
+  position: sticky;
+  bottom: 10px;
+  min-height: 50px;
+  z-index: 2;
 }
 .stage,
 .side {
@@ -1131,15 +1228,15 @@ summary {
     order: -3;
   }
   .stationPanel .coordinates {
-    order: -2;
+    order: -1;
   }
   .stationPanel .launchCapture,
   .stationPanel .arrival,
   .stationPanel :deep(.task-connect) {
-    order: -1;
+    order: -2;
   }
   .stationPanel .deviceNotice {
-    order: -1;
+    order: -3;
   }
   .config b {
     font-size: 14px;
@@ -1200,7 +1297,8 @@ summary {
 }
 @media (max-width: 665px) {
   .stationBar .cycling button {
-    min-width: 40px;
+    min-width: 44px;
+    min-height: 44px;
     padding-inline: 6px;
   }
   .cycling .outline span,

@@ -202,3 +202,32 @@ test("规划器拾取、分栏草稿、跨页选择和空间顺序", async ({ pa
   await expect(rows.last()).toContainText("T002");
   expect(errors).toEqual([]);
 });
+
+import { movement, origin } from "../src/movement.ts";
+test("位移依据物理设备和实测起点，保留双轴和旋转提示", () => {
+  const p = {
+    role: "A",
+    code: "R01",
+    device_id: "c5",
+    physical_id: "one",
+    xyz_m: [0, 1, 2],
+    orientation: { x: [0, 1, 0] },
+  };
+  const start = origin("station1", "plan", 1, [p], { A: [1.0049, 1, 2] });
+  const dest = {
+    ...p,
+    role: "B",
+    xyz_m: [2.0051, 0, 1],
+    orientation: { x: [1, 0, 0] },
+  };
+  const [m] = movement([dest], start);
+  expect(m.text).toBe("向北 1.00 m · 向西 1.00 m");
+  expect(m.note).toContain("降低 1.00 m · 朝向有变");
+  expect(
+    movement([{ ...dest, physical_id: "changed" }], start)[0].before,
+  ).toBeUndefined();
+  expect(
+    movement([{ ...dest, xyz_m: [1.0049, 1, 2], orientation: null }], start)[0]
+      .note,
+  ).toContain("请核对朝向");
+});

@@ -56,6 +56,11 @@ const incomplete = computed(
     lanes.value.some((i) => !evidence.value[i.item_id]?.trim()),
 );
 function decide(decision: Decision["decision"]) {
+  if (
+    decision === "rejected" &&
+    !window.confirm("确认整组拒收？将保留原始记录和拒收原因。")
+  )
+    return;
   emit("decide", {
     decision,
     evidence: { ...evidence.value },

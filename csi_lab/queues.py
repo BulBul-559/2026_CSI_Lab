@@ -107,6 +107,7 @@ def detail(cx, key):
     nxt = joint.next_visit(cx, key)
     return {
         **result,
+        "job_name": find(cx, "job", q["job_id"])["name"],
         "visit_count": result["visits"],
         "visits": visits,
         "plans": q["plans"],
@@ -241,8 +242,14 @@ def status(request: Request, key: str):
         )
         require(q, 404, "NOT_FOUND", "该队列不存在")
         a = joint.active(cx)
-        if a and a["queue_id"] == key and a["run_id"]:
-            q["run"] = recording.run_info(cx, a["run_id"])
+        if a and a["queue_id"] == key:
+            q["active_line"] = a["line_id"]
+            q["paths"] = {
+                role: {"path": d["path"], "port": d["port"]}
+                for role, d in control.devices(cx, a).items()
+            }
+            if a["run_id"]:
+                q["run"] = recording.run_info(cx, a["run_id"])
         return q
 
 

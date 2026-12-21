@@ -6,18 +6,25 @@ import {
   watch,
   type Ref,
 } from "vue";
-import { api, action, busy, error, type Site } from "./api";
+import { api, action, busy, error, type Site, type XYZ } from "./api";
+import { origin, type Origin, type Target } from "./movement";
 import type { Task, Stop, Device, Mode, Capabilities } from "./planning";
 import type { Report } from "./Quality.vue";
 import type { Note } from "./ReviewTools.vue";
 import { sealedCounts, type ItemCounts } from "./captureCounts";
 
-type Visit = Stop & { tx: Site; task: Task; plan_version_id: string };
+type Visit = Stop & {
+  tx: Site & { orientation?: unknown };
+  task: Task;
+  plan_version_id: string;
+  job_name: string;
+};
 type Item = ItemCounts & {
   item_id: string;
   missing_reason?: string;
 };
 export type Group = {
+  run_id: string;
   package_id: string;
   station_id: string;
   triggered_at: number;
@@ -132,6 +139,20 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     group = ref<Group>(),
     note = ref(""),
     arrival = ref(false);
+  const recorded = ref<Origin>();
+  const targets = computed<Target[]>(() => {
+    const s = station.value;
+    if (!s) return [];
+    const cfg = s.task.radio;
+    return [
+      { ...s.tx, role: "tx", device_id: cfg.tx_device_id },
+      ...s.rx.map((p) => ({
+        ...p,
+        orientation: p.orientation || p.default_orientation,
+        device_id: cfg.rx.find((r) => r.role === p.role)?.device_id || "",
+      })),
+    ];
+  });
   const stateMessage = ref(""),
     actual = ref<Record<string, string>>({}),
     log = ref<Review[]>([]),
@@ -363,7 +384,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     const xyz = txt.split(/[，,\s]+/).map(Number);
     if (xyz.length !== 3 || xyz.some((n) => !Number.isFinite(n)))
       throw Error(role + " 请填写三个以空格分隔的坐标");
-    return { source: "measured", xyz_m: xyz };
+    return { source: "measured", xyz_m: xyz as XYZ };
   }
   function record() {
     action(async () => {
@@ -395,7 +416,21 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       try {
         await api(root + "/preflight", args);
         if (!alive || stationId.value !== v.station_id) return;
-        await api(root + "/runs", args, "POST", v.version);
+        const result = await api<Run>(root + "/runs", args, "POST", v.version);
+        const measured = Object.fromEntries(
+          args.arrival.rx.map((r) => [r.role, r.xyz_m]),
+        );
+        measured.tx = args.arrival.tx.xyz_m;
+        recorded.value =
+          alive && stationId.value === v.station_id && !document.hidden
+            ? origin(
+                result.run_id,
+                v.plan_version_id,
+                v.ordinal,
+                targets.value,
+                measured,
+              )
+            : undefined;
       } catch (e) {
         if (alive && stationId.value === v.station_id)
           stateMessage.value = "录制启动失败 · " + (e as Error).message;
@@ -458,6 +493,8 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
   }
   return {
     devices,
+    recorded,
+    targets,
     cacheLimit,
     modes,
     station,

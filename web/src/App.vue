@@ -3,6 +3,8 @@ import ThemePicker from "./ThemePicker.vue";
 import { ref, nextTick, onMounted, computed, defineAsyncComponent } from "vue";
 import {
   Activity,
+  LayoutDashboard,
+  Database,
   Settings2,
   LockKeyhole,
   ListTree,
@@ -26,6 +28,7 @@ import {
   action,
   busy,
   allPages,
+  backFromField,
   type Project,
   type Scene,
   type Operator,
@@ -34,6 +37,9 @@ import type { CatalogMode, CatalogRow } from "./catalog";
 const DataManager = defineAsyncComponent(() => import("./DataManager.vue"));
 import type { Job } from "./planning";
 const Management = defineAsyncComponent(() => import("./Management.vue"));
+const Overview = defineAsyncComponent(() => import("./Overview.vue"));
+const CoverageBoard = defineAsyncComponent(() => import("./CoverageBoard.vue"));
+const VisitConsole = defineAsyncComponent(() => import("./VisitConsole.vue"));
 import SceneEditor from "./SceneEditor.vue";
 import Terminals from "./Terminals.vue";
 const Room = defineAsyncComponent(() => import("./Room.vue"));
@@ -46,14 +52,17 @@ window.addEventListener("hashchange", () => {
   error.value = "";
 });
 const mode = computed(() =>
-  route.value === "#manage"
-    ? "manage"
-    : route.value === "#observe"
-      ? "observe"
-      : "collect",
+  route.value === "#overview"
+    ? "overview"
+    : route.value === "#manage"
+      ? "manage"
+      : route.value === "#observe"
+        ? "observe"
+        : "collect",
 );
 function go(next: string) {
-  if (mode.value !== next) location.hash = next === "collect" ? "" : next;
+  if (mode.value !== next || next === "collect")
+    location.hash = next === "collect" ? "" : next;
 }
 const planning = ref<boolean | "datasets">(false);
 const code = ref(""),
@@ -145,7 +154,7 @@ function openRow(row: CatalogRow) {
     planRefresh.value++;
     planning.value = !!row.task_id;
     manager.value = undefined;
-    if (row.station_id) location.hash = "station/" + row.station_id;
+    location.hash = row.station_id ? "station/" + row.station_id : "";
   });
 }
 const currentJob = computed(() =>
@@ -324,11 +333,17 @@ function addPerson() {
       <Activity /> CSI <strong>Lab</strong></button
     ><span class="divider"></span>
     <div class="modeNav" v-if="who" aria-label="功能导航">
+      <button :aria-pressed="mode === 'overview'" @click="go('overview')">
+        <LayoutDashboard />总览
+      </button>
       <button :aria-pressed="mode === 'collect'" @click="go('collect')">
         <ScanLine />采集
       </button>
       <button :aria-pressed="mode === 'observe'" @click="go('observe')">
         <Activity />观测
+      </button>
+      <button @click="manager = 'projects'" aria-haspopup="dialog">
+        <Database />数据
       </button>
       <button :aria-pressed="mode === 'manage'" @click="go('manage')">
         <Settings2 />管理
@@ -338,7 +353,7 @@ function addPerson() {
     <span class="status"
       ><i /> PC-A · Hub{{ who?.open_access ? " · 免登录" : "" }}</span
     >
-    <ThemePicker/>
+    <ThemePicker />
     <button v-if="who" class="person" @click="account = true">
       <UserRound />{{ who.display_name }}
     </button>
@@ -421,6 +436,20 @@ function addPerson() {
   </main>
   <div v-else :inert="!!manager" style="display: contents">
     <Management v-if="mode === 'manage'" />
+    <Overview v-else-if="mode === 'overview'" />
+    <CoverageBoard
+      v-else-if="/^#coverage\/[\da-f-]{36}$/.test(route)"
+      :key="route"
+      :job-id="route.split('/')[1]"
+    />
+    <main v-else-if="/^#queue\/[\da-f-]{36}$/.test(route)" class="planning">
+      <VisitConsole
+        direct
+        :key="route"
+        :queue-id="route.split('/')[1]"
+        @exit="backFromField('overview')"
+      />
+    </main>
     <ConsolePage
       v-else-if="/^#(observe|station\/[\da-f-]{36})$/.test(route)"
       :key="mode"

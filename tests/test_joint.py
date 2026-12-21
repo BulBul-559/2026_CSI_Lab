@@ -17,7 +17,7 @@ def post(c, path, data, version=1):
     return c.post(path, headers=headers(uid(), version), json=data)
 
 
-def six(c, points=17, n=6):
+def six(c, points=17, n=6, settle_ms=0):
     root = "scenes/" + checked(scene(c))["scene_version_id"] + "/"
     tx = checked(
         post(
@@ -84,7 +84,7 @@ def six(c, points=17, n=6):
             }
             for x in loc[1:]
         ],
-        "capture": {"target_count": 100, "settle_ms": 0},
+        "capture": {"target_count": 100, "settle_ms": settle_ms},
     }
     data["preview_hash"] = checked(c.post(path + "task-preview", json=data))[
         "preview_hash"
@@ -300,3 +300,30 @@ def test_external_pending_and_restart(hub):
         assert hub.get(path + "/inspect").status_code == 409
         assert checked(hub.get(path))["pending"] == 1
         assert q["visits"][1]["lines"][0]["attempts"] == 0
+
+
+def test_joint_cancel_requires_current_holder(hub):
+    with simulate(hub.app.state.store):
+        ready(hub)
+        base, scope = six(hub, points=1, n=2, settle_ms=15000)
+        path = save(hub, base, scope)
+        token = begin(hub, path, checked(hub.get(path)))
+        deadline = time.monotonic() + 15
+        while not (s := checked(hub.get(path + "/status"))).get("run"):
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        run = s["run"]
+        assert run["state"] == "settling" and set(s["paths"]) == {"tx", "A", "B"}
+        url = "runs/" + run["run_id"] + "/cancel"
+        body = {"package_id": None, "reason": "现场位置变化"}
+        for other in [body, {**body, "token": uid()}]:
+            assert post(hub, url, other, run["version"]).status_code == 409
+        checked(post(hub, url, {**body, "token": token}, run["version"]))
+        deadline = time.monotonic() + 12
+        while (q := checked(hub.get(path)))["held"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        assert q["state"] == "faulted"
+        a, b = q["visits"][0]["lines"]
+        assert a["run_state"] == "cancelled" and not a["package_id"]
+        assert a["failure"] == "现场位置变化" and b["attempts"] == 0

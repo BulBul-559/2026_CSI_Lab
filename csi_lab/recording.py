@@ -49,6 +49,7 @@ class Admission(Body):
 class Cancellation(Body):
     package_id: Label | None
     reason: Label
+    token: Label | None = None
 
 
 def active_run(cx):
@@ -344,8 +345,13 @@ def history(
 
 @router.post("/runs/{key}/cancel")
 def cancel(request: Request, key: str, data: Cancellation):
-    def apply(cx, _):
+    def apply(cx, who):
+        from . import joint, queues
+
         run = run_info(cx, key)
+        active = joint.active(cx)
+        if active and active["run_id"] == key:
+            queues.owns(joint.get(cx, active["queue_id"]), who, data.token or "")
         match(request, run)
         require(
             data.package_id == run["package_id"],

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted, shallowRef } from "vue";
+import { computed, ref, onMounted, onUnmounted, shallowRef, watch } from "vue";
 import {
   ArrowLeft,
   ArrowDown,
@@ -27,12 +27,30 @@ import {
 import type { Group, Decision, Run } from "./useFieldConsole";
 import Quality, { type Report } from "./Quality.vue";
 import CaptureReview from "./CaptureReview.vue";
-import TransferProgress from "./TransferProgress.vue";
+import CaptureProgress from "./CaptureProgress.vue";
+import FieldSettings from "./FieldSettings.vue";
+import MoveGuide from "./MoveGuide.vue";
+import { fieldMode } from "./useFieldPrompts";
+import { origin, type Origin } from "./movement";
+import { useQueueOptions } from "./stationQueue";
 import Waves from "./Waves.vue";
-const props = defineProps<{ queueId: string }>(),
+const props = defineProps<{ queueId: string; direct?: boolean }>(),
   emit = defineEmits<{ exit: [] }>();
 const root = "queues/" + props.queueId,
   token = requestId();
+const simple = fieldMode(),
+  settings = ref<InstanceType<typeof FieldSettings>>();
+const { advance, onlyNew } = useQueueOptions(() => props.queueId);
+const placed = shallowRef<Origin>(),
+  previous = shallowRef<Origin>();
+const activeLine = ref(""),
+  paths = ref<Record<string, { path: string; port: string }>>({});
+const lostConnection = () => {
+  placed.value = previous.value = undefined;
+};
+function invalidate() {
+  if (document.hidden) lostConnection();
+}
 type Check = {
   visit_id: string;
   can_start: boolean;
@@ -69,11 +87,43 @@ const records = shallowRef<Record<string, RecordView>>({}),
 const visit = computed(() =>
   q.value?.visits.find((v) => v.visit_id === visitId.value),
 );
+const activeIndex = computed(
+  () =>
+    visit.value?.lines.findIndex((l) => l.line_id === activeLine.value) ?? -1,
+);
+const active = computed(() => visit.value?.lines[activeIndex.value]);
+const cached = computed(() =>
+  Object.keys(paths.value).filter((k) => paths.value[k].path === "cache"),
+);
+const finished = computed(() =>
+  visit.value?.lines.every((l) => l.state === "accepted"),
+);
+const next = computed(() =>
+  q.value?.visits.find((v) => v.visit_id === q.value?.next_visit_id),
+);
+function forward() {
+  const v = next.value,
+    p = placed.value;
+  if (!v || q.value?.held || busy.value || lost.value) return;
+  previous.value =
+    finished.value &&
+    p &&
+    p.id === visitId.value &&
+    p.ordinal + 1 === v.ordinal &&
+    p.day === new Date().toDateString()
+      ? p
+      : undefined;
+  placed.value = undefined;
+  action(() => choose(v.visit_id));
+}
 const current = computed(() => records.value[show.value]);
-const editable = computed(() => q.value && !q.value.held && !busy.value);
+const editable = computed(
+  () => q.value && !q.value.held && !busy.value && !lost.value,
+);
 const canReview = computed(
   () =>
     !!q.value &&
+    !lost.value &&
     (!q.value.held ||
       (mine.value && q.value.state === "review" && !q.value.stop_requested)),
 );
@@ -134,14 +184,19 @@ async function refresh(focus = false) {
   const seq = ++sequence;
   const data = await api<Queue>(root);
   if (!alive || seq !== sequence) return;
+  if (data.fault && mine.value)
+    settings.value?.signal("fault", data.queue_id + data.version);
+  if (data.fault || (data.held && !mine.value)) lostConnection();
   q.value = data;
   if (!data.held) mine.value = false;
   const id =
+    (data.held ? data.active_visit : null) ||
     (focus ? data.next_visit_id : null) ||
     visitId.value ||
     data.active_visit ||
     data.next_visit_id ||
     data.visits[0].visit_id;
+  if (id !== visitId.value) previous.value = undefined;
   await choose(id);
 }
 async function tick() {
@@ -152,10 +207,15 @@ async function tick() {
     }
     const state = await api(root + "/status");
     if (!alive) return;
+    activeLine.value = state.active_line || "";
+    paths.value = state.paths || {};
     run.value = state.run;
     if (!busy.value && q.value?.version !== state.version) await refresh();
     lost.value = "";
   } catch (e) {
+    lostConnection();
+    if (!lost.value && mine.value)
+      settings.value?.signal("fault", run.value?.run_id || visitId.value);
     lost.value = (e as Error).message;
     if (mine.value && Date.now() - last > 17000) mine.value = false;
   } finally {
@@ -163,6 +223,7 @@ async function tick() {
   }
 }
 onMounted(async () => {
+  document.addEventListener("visibilitychange", invalidate);
   try {
     await refresh(true);
   } catch (e) {
@@ -171,6 +232,7 @@ onMounted(async () => {
   if (alive) void tick();
 });
 onUnmounted(() => {
+  document.removeEventListener("visibilitychange", invalidate);
   alive = false;
   sequence++;
   clearTimeout(timer);
@@ -180,7 +242,13 @@ function inspect() {
     confirm.value = false;
     accept.value = false;
     scan.value = undefined;
-    scan.value = await api(root + "/inspect");
+    const result = await api<Check>(root + "/inspect");
+    if (result.visit_id !== visitId.value) {
+      await refresh(true);
+      throw Error("待采站已变化，请重新核验。");
+    }
+    scan.value = result;
+    if (!result.can_start) settings.value?.signal("fault", result.fingerprint);
   });
 }
 function arrival(p: Point) {
@@ -197,6 +265,17 @@ function begin() {
       ck = scan.value!;
     if (!confirm.value || v.visit_id !== ck.visit_id) return;
     const [tx, ...rx] = v.setup.points;
+    const snapshot = origin(
+      v.visit_id,
+      props.queueId,
+      v.ordinal,
+      v.setup.points,
+      Object.fromEntries(
+        v.setup.points
+          .filter((p) => override.value[p.role])
+          .map((p) => [p.role, positions.value[p.role]]),
+      ),
+    );
     await api(
       root + "/start",
       {
@@ -214,13 +293,31 @@ function begin() {
       q.value!.version,
     );
     mine.value = true;
+    placed.value = document.hidden ? undefined : snapshot;
+    previous.value = undefined;
     last = Date.now();
     await refresh();
   });
 }
 function pause() {
   action(async () => {
+    lostConnection();
     await api(root + "/pause", { token });
+    await refresh();
+  });
+}
+function cancel(reason: string) {
+  action(async () => {
+    const r = run.value;
+    if (!r || !mine.value || lost.value || active.value?.run_id !== r.run_id)
+      return;
+    lostConnection();
+    run.value = await api(
+      "runs/" + r.run_id + "/cancel",
+      { package_id: r.package_id, reason, token },
+      "POST",
+      r.version,
+    );
     await refresh();
   });
 }
@@ -261,7 +358,28 @@ function submit(ids: string[], decision?: Decision) {
       "POST",
       q.value!.version,
     );
+    const currentVisit = visitId.value;
     await refresh();
+    if (
+      !alive ||
+      !finished.value ||
+      visitId.value !== currentVisit ||
+      q.value?.held
+    )
+      return;
+    settings.value?.signal("done", currentVisit);
+    if (advance.value && next.value) {
+      const p = placed.value;
+      previous.value =
+        p &&
+        p.id === currentVisit &&
+        p.ordinal + 1 === next.value.ordinal &&
+        p.day === new Date().toDateString()
+          ? p
+          : undefined;
+      placed.value = undefined;
+      await choose(next.value.visit_id);
+    }
   });
 }
 function metric(r: Report) {
@@ -301,6 +419,7 @@ function move(id: string, from: number, to: number) {
     if (id) shift(target as string[]);
     else shift(list);
     await api(root + "/reorder", { visits: list }, "POST", q.value!.version);
+    lostConnection();
     await refresh();
   });
 }
@@ -321,11 +440,29 @@ function discard() {
   });
 }
 const page = ref(0);
-const route = computed(
-  () => q.value?.visits.slice(page.value * 12, page.value * 12 + 12) || [],
+const visibleVisits = computed(
+  () =>
+    q.value?.visits.filter(
+      (v) => !onlyNew.value || v.lines.some((l) => l.state !== "accepted"),
+    ) || [],
+);
+watch(onlyNew, () => (page.value = 0));
+watch(
+  visibleVisits,
+  (list) =>
+    (page.value = Math.max(
+      0,
+      Math.min(page.value, Math.ceil(list.length / 12) - 1),
+    )),
+);
+const route = computed(() =>
+  visibleVisits.value.slice(page.value * 12, page.value * 12 + 12),
 );
 const frozen = (v: Visit) =>
-  !editable.value || v.lines.some((l) => l.attempts > 0);
+  simple.value ||
+  onlyNew.value ||
+  !editable.value ||
+  v.lines.some((l) => l.attempts > 0);
 function groupStatus(l: Line) {
   const state =
     l.run_id && l.run_id === run.value?.run_id ? run.value?.state : l.state;
@@ -333,26 +470,43 @@ function groupStatus(l: Line) {
 }
 </script>
 <template>
-  <div v-if="q && visit" class="stack console">
+  <div v-if="q && visit" class="stack console" :class="{ simple }">
     <div class="flow">
       <button class="outline" @click="emit('exit')" :disabled="mine || busy">
-        <ArrowLeft />队列列表
+        <ArrowLeft />{{ direct ? "返回" : "队列列表" }}
       </button>
       <h2>
-        {{ titles[q.state] }} ·
+        {{ q.job_name }} · {{ titles[q.state] }} ·
         {{ q.review === "each" ? "逐组审核" : "本站集中复核" }}
       </h2>
       <span class="grow" /><span>{{ q.accepted }} / {{ q.groups }} 组通过</span
-      ><progress :value="q.accepted" :max="q.groups" />
+      ><progress
+        aria-label="队列已通过组数"
+        :value="q.accepted"
+        :max="q.groups"
+      />
       <button
         v-if="mine"
         class="outline"
-        :disabled="busy || !!q.stop_requested"
+        :disabled="busy || !!q.stop_requested || !!lost"
         @click="pause"
       >
         <Pause />{{ q.stop_requested ? "正在暂停" : "暂停交接" }}
       </button>
     </div>
+    <FieldSettings
+      ref="settings"
+      v-model:simple="simple"
+      v-model:advance="advance"
+      v-model:only-new="onlyNew"
+      :run="run"
+      :owned="mine"
+      :lost="!!lost"
+      :scope="visitId"
+    />
+    <small v-if="mine"
+      >暂停交接会等待当前组结束。中止本组请展开录制进度里的“取消本次”。</small
+    >
     <p v-if="lost" role="alert" class="fault">
       状态更新中断 · {{ lost }}。正在重新读取 Hub，未重新发起录制。
     </p>
@@ -366,52 +520,128 @@ function groupStatus(l: Line) {
           <MapPin />第 {{ visit.ordinal }} / {{ q.visits.length }} 次到访
         </h2>
         <small
-          >{{
-            visit.move.length ? "移动 " + visit.move.join("、") : "保持原位"
-          }}
-          · {{ visit.lines.length }} 组配置</small
+          >{{ visit.lines.length }} 组配置 · 已通过
+          {{ visit.lines.filter((l) => l.state === "accepted").length }}
+          组</small
         >
         <span class="grow" />
         <button
           v-if="!q.held && q.next_visit_id && q.next_visit_id !== visitId"
           class="primary"
-          @click="action(() => choose(q!.next_visit_id!))"
+          @click="forward"
+          :disabled="busy || !!lost"
         >
           前往待采站<ChevronRight />
         </button>
       </div>
-      <div class="points">
-        <div v-for="p in visit.setup.points" :key="p.role" class="point">
-          <strong>{{ p.role }} · {{ p.code }}</strong
-          ><small>{{ p.label }} · {{ p.reference }}</small>
-          <span>{{ p.xyz_m.join(" / ") }} m</span>
-          <small>{{ p.orientation || "朝向待现场核对" }}</small>
-          <template v-if="!q.held && q.next_visit_id === visitId">
-            <label class="row"
-              ><input
-                type="checkbox"
-                v-model="override[p.role]"
-              />填写实测位置</label
-            >
-            <div class="xyz" v-if="override[p.role]">
-              <input
-                v-for="(k, i) in ['X', 'Y', 'Z']"
-                :aria-label="p.role + ' ' + k"
-                :key="k"
-                type="number"
-                step="any"
-                v-model.number="positions[p.role][i]"
-              />
-            </div>
-          </template>
-        </div>
+      <div v-if="finished && !q.held" class="notice">
+        <strong>{{
+          q.state === "completed" ? "队列已完成" : "本站配置全部通过"
+        }}</strong>
+        <span v-if="next"
+          >待采 · 第 {{ next.ordinal }} 站　{{ label(next) }}</span
+        >
+        <span v-else
+          >实际到访
+          {{ q.visits.filter((v) => v.lines.some((l) => l.attempts)).length }}
+          站 · 通过 {{ q.accepted }} 组 · 待审 {{ q.pending }} 组 · 队列剩余
+          {{ q.groups - q.accepted }} 组</span
+        >
+        <a v-if="!next" :href="'#coverage/' + q.job_id"
+          >查看 Job 覆盖与补采清单</a
+        >
       </div>
+      <div v-if="q.held && active" role="status" class="notice">
+        <strong
+          >第 {{ activeIndex + 1 }} / {{ visit.lines.length }} 组　{{
+            radio(q.plans[active.task_id])
+          }}
+          · {{ groupStatus(active) }}</strong
+        >
+        <span
+          >目标 {{ q.plans[active.task_id].capture.target_count }}
+          {{ visit.setup.points.length > 2 ? "对" : "包" }} ·
+          请保持设备供电和位置不变</span
+        >
+        <span v-for="(device, role) in paths" :key="role"
+          >{{ role }} · {{ device.port }} ·
+          {{
+            device.path === "cache"
+              ? "无线缓存"
+              : device.path === "air"
+                ? "无线控制"
+                : "有线"
+          }}</span
+        >
+      </div>
+      <CaptureProgress
+        v-if="
+          q.held &&
+          active &&
+          run &&
+          run.run_id === active.run_id &&
+          [
+            'settling',
+            'arming',
+            'recording',
+            'draining',
+            'finalizing',
+          ].includes(run.state)
+        "
+        :key="run.run_id"
+        :run="run"
+        :cached="cached"
+        :read-only="!mine || !!lost"
+        @cancel="cancel"
+      />
+      <MoveGuide
+        v-if="!q.held && !pending.length && !finished"
+        :points="visit.setup.points"
+        :previous="previous"
+      />
+      <details
+        :key="visitId + String(simple)"
+        :open="!simple"
+        class="placements"
+      >
+        <summary>设备与实测位置</summary>
+        <div class="points">
+          <div v-for="p in visit.setup.points" :key="p.role" class="point">
+            <strong>{{ p.role }} · {{ p.code }}</strong
+            ><small>{{ p.label }} · {{ p.reference }}</small>
+            <span>{{ p.xyz_m.join(" / ") }} m</span>
+            <small>{{ p.orientation || "朝向待现场核对" }}</small>
+            <template v-if="!q.held && q.next_visit_id === visitId">
+              <label class="row"
+                ><input
+                  type="checkbox"
+                  v-model="override[p.role]"
+                />填写实测位置</label
+              >
+              <div class="xyz" v-if="override[p.role]">
+                <input
+                  v-for="(k, i) in ['X', 'Y', 'Z']"
+                  :aria-label="p.role + ' ' + k"
+                  :key="k"
+                  type="number"
+                  step="any"
+                  v-model.number="positions[p.role][i]"
+                />
+              </div>
+            </template>
+          </div>
+        </div>
+      </details>
       <div
         v-if="!q.held && q.next_visit_id === visitId && !q.pending"
         class="stack"
       >
         <div class="flow">
-          <button class="outline" :disabled="busy" @click="inspect">
+          <button
+            :class="simple && !scan?.can_start ? 'primary' : 'outline'"
+            :disabled="busy || !!lost"
+            @click="inspect"
+          >
             <RefreshCw />核验本站设备</button
           ><small>{{ pathSummary || "开始前检查设备、接法与存储" }}</small>
         </div>
@@ -427,7 +657,7 @@ function groupStatus(l: Line) {
                   .filter((i) =>
                     ["warning", "unknown", "fail"].includes(i.state),
                   )
-                  .map((i) => i.reason)
+                  .map((i) => i.name + " · " + i.reason)
                   .join(" · ")
               }}
             </div>
@@ -442,7 +672,7 @@ function groupStatus(l: Line) {
               >
             </div>
             <input placeholder="本站摆位备注（可选）" v-model.trim="reason" />
-            <div class="flow">
+            <div class="flow startAction">
               <label class="row"
                 ><input
                   type="checkbox"
@@ -462,25 +692,19 @@ function groupStatus(l: Line) {
           </template>
         </template>
       </div>
-      <TransferProgress
-        v-if="
-          run?.transfer && visit.lines.some((l) => l.run_id === run?.run_id)
-        "
-        :run="run"
-      />
       <div class="configuration">
         <article
           v-for="(l, index) in visit.lines"
           :key="l.line_id"
           class="slot"
           :class="l.state"
-          :draggable="editable && !l.attempts"
+          :draggable="!simple && editable && !l.attempts"
           @dragstart="dragging = { id: visitId, index }"
           @dragover.prevent
           @drop.prevent="drop(visitId, index)"
         >
           <div class="flow">
-            <div v-if="editable && !l.attempts" class="row controls">
+            <div v-if="!simple && editable && !l.attempts" class="row controls">
               <GripVertical /><button
                 class="icon"
                 aria-label="配置上移"
@@ -623,8 +847,13 @@ function groupStatus(l: Line) {
         </div>
         <button
           class="link"
-          :disabled="q.held"
-          @click="action(() => choose(v.visit_id))"
+          :disabled="q.held || busy || !!lost"
+          @click="
+            action(() => {
+              lostConnection();
+              return choose(v.visit_id);
+            })
+          "
         >
           #{{ v.ordinal }}　{{ label(v) }}
         </button>
@@ -633,13 +862,14 @@ function groupStatus(l: Line) {
           {{ v.lines.length }}</small
         >
       </div>
+      <small v-if="!visibleVisits.length">当前筛选已无待采站。</small>
       <div class="flow lined">
         <button class="outline" :disabled="page === 0" @click="page--">
           上一页</button
-        >{{ page + 1 }} / {{ Math.ceil(q.visits.length / 12)
+        >{{ page + 1 }} / {{ Math.max(1, Math.ceil(visibleVisits.length / 12))
         }}<button
           class="outline"
-          :disabled="(page + 1) * 12 >= q.visits.length"
+          :disabled="(page + 1) * 12 >= visibleVisits.length"
           @click="page++"
         >
           下一页</button
@@ -659,6 +889,45 @@ function groupStatus(l: Line) {
 .console {
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.placements summary {
+  padding-block: 10px;
+  color: var(--secondary);
+}
+.simple {
+  max-width: 970px;
+  margin-inline: auto;
+}
+.simple .slot {
+  padding-block: 9px;
+}
+.simple .startAction {
+  background: var(--panel);
+  padding-block: 8px;
+  border-block: 1px solid var(--line);
+}
+.simple .paper {
+  min-width: 0;
+}
+.simple .primary {
+  min-height: 48px;
+}
+.simple .notice strong {
+  color: var(--action);
+  font-size: 17px;
+}
+.console :deep(.panelBox) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+.console :deep(.line) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 .points {
   display: grid;
@@ -737,6 +1006,26 @@ summary {
   margin: 12px 0;
 }
 @media (max-width: 640px) {
+  .console :deep(button),
+  .console :deep(summary),
+  .console :deep(label),
+  .controls button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .simple .primary {
+    width: 100%;
+  }
+  .console .paper {
+    padding: 12px;
+  }
+  .console .stack {
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .console .row {
+    white-space: normal;
+  }
   .slot {
     padding: 12px;
   }

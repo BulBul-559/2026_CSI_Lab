@@ -5,9 +5,17 @@ import { busy } from "./api";
 import { labels, type Run } from "./useFieldConsole";
 import TransferProgress from "./TransferProgress.vue";
 
-const props = defineProps<{ run: Run; cached: string[] }>();
+const props = defineProps<{ run: Run; cached: string[]; readOnly?: boolean }>();
 const emit = defineEmits<{ cancel: [reason: string] }>();
 const cancelReason = ref("");
+function stopGroup() {
+  if (
+    !props.readOnly &&
+    cancelReason.value.trim() &&
+    window.confirm("确认中止当前录制？已触发的数据将保留为不完整记录。")
+  )
+    emit("cancel", cancelReason.value.trim());
+}
 const stages = ["settling", "arming", "recording", "draining", "finalizing"];
 const phase = computed(() => stages.indexOf(props.run.state));
 const ratio = computed(() => {
@@ -46,7 +54,12 @@ const ratio = computed(() => {
           >目标 {{ run.target_count }}
           {{ run.count_unit === "pair" ? "对" : "包" }}</strong
         >
-        <span v-if="run.count_unit === 'pair' && run.package_id"
+        <span
+          v-if="
+            run.count_unit === 'pair' &&
+            run.package_id &&
+            (!cached.length || run.matched)
+          "
           >已配对 {{ run.matched || 0 }} 对</span
         >
         <span v-for="i in run.transfer ? [] : run.items" :key="i.role"
@@ -54,7 +67,7 @@ const ratio = computed(() => {
         >
       </template>
       <span class="grow" />
-      <details v-if="!run.intent && run.state !== 'finalizing'">
+      <details v-if="!readOnly && !run.intent && run.state !== 'finalizing'">
         <summary>取消本次</summary>
         <div class="line">
           <input
@@ -65,7 +78,7 @@ const ratio = computed(() => {
           <button
             class="outline"
             :disabled="busy || !cancelReason.trim()"
-            @click="emit('cancel', cancelReason)"
+            @click="stopGroup"
           >
             <X />取消录制
           </button>

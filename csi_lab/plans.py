@@ -832,7 +832,13 @@ def view_station(request: Request, key: str):
         s = station_info(cx, key)
         task = detail_task(cx, s["task_id"])
         tx = find(cx, "tx_site", task["tx_site_id"])
-        s["tx"] = {"code": tx["code"], "xyz_m": [tx[k] for k in "xyz"]}
+        s["tx"] = {
+            "code": tx["code"],
+            "xyz_m": [tx[k] for k in "xyz"],
+            "orientation": json.loads(tx["orientation"] or "null"),
+            "reference": tx["reference"],
+        }
+        s["job_name"] = find(cx, "job", task["job_id"])["name"]
         s["task"] = task
         return s
 
@@ -893,27 +899,6 @@ def coverage(
             "BAD_INPUT",
             "请指定一个任务或项目",
         )
-        values = one(
-            cx,
-            """WITH visits AS (SELECT s.skip_reason,s.first_triggered_at,
-            EXISTS(SELECT 1 FROM run r JOIN package g USING(run_id) WHERE r.station_id=s.station_id AND g.status='accepted') AS done,
-            EXISTS(SELECT 1 FROM run r JOIN package g USING(run_id) WHERE r.station_id=s.station_id AND g.status='pending_review') AS pending
-            FROM plan_station p JOIN task t ON t.active_plan_version_id=p.plan_version_id
-            JOIN station s ON p.station_id=s.station_id JOIN job j ON j.job_id=t.job_id
-            JOIN scene_version v ON v.scene_version_id=j.scene_version_id
-            WHERE p.required AND (? IS NULL OR t.task_id=?) AND (? IS NULL OR j.job_id=?)
-            AND (? IS NULL OR v.project_id=?))
-            SELECT count(*) AS required, count(*) FILTER(WHERE done) AS completed,
-            count(*) FILTER(WHERE NOT done AND pending) AS pending_review,
-            count(*) FILTER(WHERE NOT done AND NOT pending AND skip_reason IS NOT NULL) AS skipped,
-            count(*) FILTER(WHERE NOT done AND NOT pending AND skip_reason IS NULL AND first_triggered_at IS NULL) AS unvisited,
-            count(*) FILTER(WHERE NOT done AND NOT pending AND skip_reason IS NULL AND first_triggered_at IS NOT NULL) AS retry
-            FROM visits""",
-            task_id,
-            task_id,
-            job_id,
-            job_id,
-            project_id,
-            project_id,
-        )
-        return values
+        from .coverage import totals
+
+        return totals(cx, task_id=task_id, job_id=job_id, project_id=project_id)
