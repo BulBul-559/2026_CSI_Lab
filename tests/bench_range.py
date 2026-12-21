@@ -6,13 +6,16 @@ The default action is read-only inspection. --trial and --capture drive real RF.
 
 import argparse
 import json
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
@@ -26,6 +29,7 @@ from csi_lab.agent import Agent
 from csi_lab.app import create_app
 from csi_lab.board import discover
 from csi_lab.frames import index_events
+from csi_lab.listeners import listener
 from csi_lab.nodes import node_app
 from csi_lab.presence import poll
 from csi_lab.store import one, uid
@@ -81,14 +85,106 @@ def inject_loss(stack, fault, out):
     )
 
 
-def start(stack, hub, opts):
+def pair_node(hub, node, name):
+    code = write(hub, "access/invitations", {"name": name, "kind": "node"})["code"]
+    return checked(node.post("pair", json={"code": code, "name": name, "protocol": 1}))
+
+
+def remote_link(stack, hub, node, port):
+    """One isolated node listener. Forward only the loopback port over SSH."""
+    temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="csi-link-")))
+    cert, key, config = temp / "hub.pem", temp / "key.pem", temp / "openssl.cnf"
+    config.write_text("[req]\ndistinguished_name=dn\n[dn]\n", encoding="ascii")
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-config",
+            str(config),
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-days",
+            "1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    stack.enter_context(
+        listener(node_app(hub.app.state.store), "127.0.0.1", port, cert, key)
+    )
+    name = "MiniHost"
+    credentials = pair_node(hub, node, name)
+    node_id = credentials["node_id"]
+
+    def disconnect():
+        record = next(
+            r for r in checked(hub.get("nodes"))["items"] if r["node_id"] == node_id
+        )
+        if not record["revoked_at"]:
+            write(
+                hub,
+                f"nodes/{node_id}/revoke",
+                {"interrupt": True, "reason": "双机隔离验证结束"},
+                record["version"],
+            )
+            # Allow the remote process to see the revocation and close its
+            # heartbeat connection before shutting down the TLS listener.
+            if record["online"]:
+                time.sleep(1)
+
+    stack.callback(disconnect)
+    credentials.update(name=name, url=f"https://127.0.0.1:{port}")
+    handoff = temp / "link.zip"
+    with ZipFile(handoff, "x") as bundle:
+        bundle.write(cert, "hub.pem")
+        bundle.writestr("node.json", json.dumps(credentials))
+    print("MiniHost link (private, valid for this process only):", handoff, flush=True)
+    return node_id
+
+
+def verify_locations(devices, local_node, remote_node, remote_rx):
+    expected = {0: "A", 1: "B", 2: "tx"}
+    result = {}
+    for board in devices:
+        fid = board["firmware_id"]
+        links = [link for link in board["links"] if link["available"]]
+        if (
+            fid not in expected
+            or expected[fid] in result
+            or len(links) != 1
+            or links[0]["node_id"] != (remote_node if fid == remote_rx else local_node)
+            or (fid != 2 and links[0]["path"] != "usb")
+        ):
+            raise RuntimeError("实板分配与指定接法不符，未试发")
+        link = links[0]
+        result[expected[fid]] = {
+            "host": link["node_name"],
+            "port": link["port"],
+            "firmware_id": fid,
+        }
+    if set(result) != set(expected.values()):
+        raise RuntimeError("缺少收发板，未试发")
+    return result
+
+
+def start(stack, hub, opts, out):
     node = stack.enter_context(
         TestClient(node_app(hub.app.state.store), base_url="https://localhost/node/v1/")
     )
-    code = write(hub, "access/invitations", {"name": "PC-A", "kind": "node"})["code"]
-    cred = checked(
-        node.post("pair", json={"code": code, "name": "PC-A", "protocol": 1})
-    )
+    remote_node = None
+    if opts.remote_rx is not None:
+        remote_node = remote_link(stack, hub, node, opts.node_port)
+    cred = pair_node(hub, node, "PC-A")
     node.headers["Authorization"] = "Bearer " + cred["token"]
 
     def call(path, data, headers=None, method="POST"):
@@ -99,7 +195,9 @@ def start(stack, hub, opts):
         cache = {"double": (0, 1), "mixed": (0,), "single": (0,), "wired": ()}[opts.rx]
         return {
             "devices": discover(
-                [0, 2] if opts.rx == "single" else [0, 1, 2],
+                [0, 2]
+                if opts.rx == "single"
+                else [fid for fid in (0, 1, 2) if fid != opts.remote_rx],
                 ethernet=opts.path == "ethernet",
                 cache=cache,
                 air=2 if opts.path == "air" else None,
@@ -120,8 +218,14 @@ def start(stack, hub, opts):
             for d in inv["devices"]
             if d["firmware_id"] != 1 or opts.rx != "single"
         ),
+        seconds=300 if remote_node else 18,
     )["devices"]
-    return [b["device_id"] for b in boards]
+    if remote_node:
+        out["locations"] = verify_locations(
+            boards, cred["node_id"], remote_node, opts.remote_rx
+        )
+        print(out["locations"], flush=True)
+    return [b["device_id"] for b in sorted(boards, key=lambda b: b["firmware_id"])]
 
 
 def config(opts, ids):
@@ -434,6 +538,13 @@ def visit(hub, opts, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hardware", action="store_true", required=True)
+    parser.add_argument(
+        "--remote-rx",
+        type=int,
+        choices=(0, 1),
+        help="MiniHost 接收板固件 ID，使用独立 HTTPS 回环端口",
+    )
+    parser.add_argument("--node-port", type=int, default=19871)
     parser.add_argument("--path", choices=["usb", "ethernet", "air"], default="usb")
     parser.add_argument(
         "--rx", choices=["wired", "double", "mixed", "single"], default="wired"
@@ -456,6 +567,14 @@ def main():
     parser.add_argument("--series", help="本机实验分组，仅写入隔离报告")
     parser.add_argument("--warmup", action="store_true", help="将该轮标记为预热")
     opts = parser.parse_args()
+    if opts.remote_rx is not None and (
+        opts.path == "air"
+        or opts.rx != "wired"
+        or opts.visit
+        or opts.warmup
+        or not 1024 <= opts.node_port <= 65535
+    ):
+        parser.error("双机联调需要有线发射板、两个 USB 接收板和独立的非特权节点端口")
     if opts.fault and (
         not opts.capture
         or opts.trial
@@ -492,7 +611,7 @@ def main():
             code = uid()
             hub = stack.enter_context(client(create_app(root, code)))
             auth(hub, code)
-            ids = start(stack, hub, opts)
+            ids = start(stack, hub, opts, out)
             if opts.visit:
                 visit(hub, opts, out)
             else:
