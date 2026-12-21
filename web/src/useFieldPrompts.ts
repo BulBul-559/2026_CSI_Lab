@@ -46,20 +46,39 @@ export function useFieldPrompts() {
     serial = 0,
     alive = true,
     requested = false;
+  function stopVibration() {
+    if (!canVibrate) return;
+    try {
+      navigator.vibrate(0);
+    } catch {
+      vibrationNote.value = "振动不可用";
+    }
+  }
+  async function closeAudio() {
+    const old = context;
+    context = undefined;
+    try {
+      await old?.close();
+    } catch {
+      // A revoked or already closed context needs no further cleanup.
+    }
+  }
   async function enableAudio() {
     if (!tone.value) {
-      void context?.close();
-      context = undefined;
+      void closeAudio();
       audioNote.value = "";
       return;
     }
+    let current: AudioContext | undefined;
     try {
-      context ??= new AudioContext();
-      await context.resume();
+      current = context ??= new AudioContext();
+      await current.resume();
+      if (!alive || context !== current || !tone.value) return;
       audioNote.value =
-        context?.state === "running" ? "声音已启用" : "声音受到浏览器限制";
+        current.state === "running" ? "声音已启用" : "声音受到浏览器限制";
     } catch {
-      audioNote.value = "浏览器未允许声音，将使用文字提示";
+      if (alive && context === current && tone.value)
+        audioNote.value = "浏览器未允许声音，将使用文字提示";
     }
   }
   async function updatePower() {
@@ -67,7 +86,13 @@ export function useFieldPrompts() {
     const number = ++serial;
     const old = lock;
     lock = undefined;
-    if (old) await old.release().catch(() => {});
+    if (old) {
+      try {
+        await old.release();
+      } catch {
+        // Some hosts revoke a screen lock during a visibility transition.
+      }
+    }
     if (number !== serial || !alive) return;
     powerNote.value = "";
     if (!awake.value || !canWake) return;
@@ -79,6 +104,10 @@ export function useFieldPrompts() {
       const grant = await navigator.wakeLock.request("screen");
       if (!alive || number !== serial || document.hidden || !awake.value) {
         await grant.release();
+        return;
+      }
+      if (grant.released) {
+        powerNote.value = "系统已释放常亮，可重新申请";
         return;
       }
       lock = grant;
@@ -97,15 +126,22 @@ export function useFieldPrompts() {
         powerNote.value = "系统未允许常亮，请检查权限和省电设置";
     }
   }
-  function visibility() {
-    if (document.hidden) {
-      if (canVibrate && vibration.value) navigator.vibrate(0);
-      void context?.suspend().catch(() => {});
-    }
+  async function visibility() {
     if (requested) void updatePower();
+    if (document.hidden) {
+      if (vibration.value) stopVibration();
+      const current = context;
+      try {
+        await current?.suspend();
+      } catch {
+        if (document.hidden && context === current) void closeAudio();
+      }
+    } else if (context && tone.value) {
+      void enableAudio();
+    }
   }
   function silence() {
-    if (!vibration.value && canVibrate) navigator.vibrate(0);
+    if (!vibration.value) stopVibration();
   }
   function activate() {
     if (tone.value && context?.state !== "running") void enableAudio();
@@ -120,8 +156,8 @@ export function useFieldPrompts() {
   onUnmounted(() => {
     alive = false;
     void updatePower();
-    void context?.close();
-    if (vibration.value && canVibrate) navigator.vibrate(0);
+    void closeAudio();
+    if (vibration.value) stopVibration();
     document.removeEventListener("visibilitychange", visibility);
     window.removeEventListener("pointerup", activate);
     window.removeEventListener("keydown", activate);
@@ -148,33 +184,49 @@ export function useFieldPrompts() {
       }
     }
     if (tone.value && context?.state === "running") {
-      const osc = context.createOscillator(),
-        gain = context.createGain(),
-        now = context.currentTime;
-      osc.frequency.value = key === "fault" ? 330 : key === "done" ? 940 : 660;
-      gain.gain.setValueAtTime(0, now);
-      gain.gain.linearRampToValueAtTime(0.06, now + 0.01);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
-      osc.connect(gain).connect(context.destination);
-      osc.start(now);
-      osc.stop(now + 0.17);
+      try {
+        const osc = context.createOscillator(),
+          gain = context.createGain(),
+          now = context.currentTime;
+        osc.frequency.value =
+          key === "fault" ? 330 : key === "done" ? 940 : 660;
+        gain.gain.setValueAtTime(0, now);
+        gain.gain.linearRampToValueAtTime(0.06, now + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+        osc.connect(gain).connect(context.destination);
+        osc.start(now);
+        osc.stop(now + 0.17);
+      } catch {
+        audioNote.value = "声音不可用，将保留文字提示";
+      }
     }
   }
+  function sealed(id: string, quiet = false) {
+    // RANGE counters cover only cached lanes. Wait for the Hub's successful
+    // seal to announce transfer, including wired lanes and their end records.
+    signal("stop", id, quiet);
+    signal("transfer", id, quiet);
+  }
   function stage(r: Run, quiet: boolean) {
+    if (r.state === "failed" || r.state === "interrupted") {
+      signal("fault", r.run_id, quiet);
+      return;
+    }
     if (r.intent) return;
+    if (r.state === "completed" && r.package_id) {
+      sealed(r.run_id, quiet);
+      return;
+    }
     const n = [
       "settling",
       "arming",
       "recording",
       "draining",
       "finalizing",
-      "completed",
     ].indexOf(r.state);
     if (n >= 1 && r.settle_ms > 0) signal("settled", r.run_id, quiet || n > 2);
     if (n >= 2) signal("start", r.run_id, quiet || n > 2);
     if (n >= 3) signal("stop", r.run_id, quiet);
-    if (r.transfer?.total && r.transfer.verified === r.transfer.total)
-      signal("transfer", r.run_id, quiet);
   }
   return {
     tone,
@@ -191,6 +243,7 @@ export function useFieldPrompts() {
     updatePower,
     silence,
     stage,
+    sealed,
     signal,
   };
 }

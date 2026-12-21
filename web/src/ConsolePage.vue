@@ -53,12 +53,14 @@ const {
   online,
   run,
   here,
+  promptRun,
   ready,
   history,
   group,
   note,
   arrival,
   stateMessage,
+  isFault,
   actual,
   log,
   notes,
@@ -82,9 +84,6 @@ const simple = fieldMode(),
   settings = ref<InstanceType<typeof FieldSettings>>();
 const previous = ref<Origin>(),
   nextId = ref("");
-const owned = computed(
-  () => !!recorded.value && here.value?.run_id === recorded.value.id,
-);
 function forget() {
   arrival.value = false;
   previous.value = undefined;
@@ -166,11 +165,6 @@ async function accepted() {
   if (next) proceed(next);
   else queueNote.value = "已接受，后续没有待采站次。";
 }
-const isFault = computed(
-  () =>
-    !online.value ||
-    (!!stateMessage.value && stateMessage.value !== "设备已停发"),
-);
 const jumpInput = ref<number>(),
   jumping = ref(false);
 const tab = ref<"map" | "csi" | "report">("map"),
@@ -468,8 +462,8 @@ function back() {
         v-model:advance="advance"
         v-model:only-new="onlyNew"
         :scope="station.station_id"
-        :owned="owned"
-        :run="here"
+        :owned="!!promptRun"
+        :run="promptRun"
         :lost="!online"
         :fault="isFault ? stateMessage : undefined"
       />

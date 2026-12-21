@@ -214,8 +214,40 @@ async function refresh(focus = false) {
   const seq = ++sequence;
   const data = await api<Queue>(root);
   if (!alive || seq !== sequence) return;
-  if (data.fault && mine.value)
-    settings.value?.signal("fault", data.queue_id + data.version);
+  const after = data.visits.find((v) => v.visit_id === data.active_visit);
+  if (data.state === "faulted" && data.fault && mine.value) {
+    const failed = after?.lines.find((l) => l.state === "failed");
+    if (failed?.run_state !== "cancelled")
+      settings.value?.signal(
+        "fault",
+        failed?.run_id || data.queue_id + data.version,
+      );
+  }
+  // /status only includes an active attempt. A completed attempt that fell
+  // between polls is still visible on its original line in the new snapshot.
+  if (
+    mine.value &&
+    !lost.value &&
+    data.held &&
+    data.active_visit === placed.value?.id
+  ) {
+    const before = visit.value;
+    if (before && before.visit_id === after?.visit_id) {
+      const previous = new Map(before.lines.map((l) => [l.line_id, l]));
+      for (const line of after.lines) {
+        const old = previous.get(line.line_id);
+        if (
+          old &&
+          line.state === "review" &&
+          line.run_state === "completed" &&
+          line.package_id &&
+          line.run_id &&
+          (old.state !== "review" || old.run_id !== line.run_id)
+        )
+          settings.value?.sealed(line.run_id);
+      }
+    }
+  }
   if (data.fault || (data.held && !mine.value)) lostConnection();
   q.value = data;
   if (!data.held) mine.value = false;
@@ -548,7 +580,7 @@ function groupStatus(l: Line) {
       v-model:advance="advance"
       v-model:only-new="onlyNew"
       :run="run"
-      :owned="mine"
+      :owned="mine && placed?.id === visitId"
       :lost="!!lost"
       :scope="visitId"
     />

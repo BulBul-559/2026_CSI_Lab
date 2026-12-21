@@ -29,12 +29,13 @@ const {
   updatePower,
   silence,
   stage,
+  sealed,
   signal,
 } = useFieldPrompts();
 watch(
   () => [props.run, props.lost, props.owned] as const,
   ([run, lost, owned], old) => {
-    if (run) stage(run, lost || !owned || !!old?.[1]);
+    if (run && owned) stage(run, lost || !!old?.[1]);
   },
   { immediate: true },
 );
@@ -49,7 +50,7 @@ watch(
   () => props.scope,
   () => (lastMessage.value = ""),
 );
-defineExpose({ signal });
+defineExpose({ signal, sealed });
 </script>
 <template>
   <div class="fieldSettings">

@@ -185,6 +185,19 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     note = ref(""),
     arrival = ref(false);
   const recorded = ref<Origin>();
+  const terminal = ref<Run>();
+  // A short recording may already be sealed when /snapshot is read again.
+  // Only the run started in this page can supply a terminal notification.
+  const promptRun = computed(() => {
+    const candidate = here.value ?? terminal.value;
+    return candidate &&
+      candidate.station_id === stationId.value &&
+      candidate.run_id === recorded.value?.id &&
+      !managed.value &&
+      !otherTerminal.value
+      ? candidate
+      : undefined;
+  });
   const targets = computed<Target[]>(() => {
     const s = station.value;
     if (!s) return [];
@@ -198,7 +211,9 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       })),
     ];
   });
-  const stateMessage = ref(""),
+  const notice = ref<{ text: string; fault: boolean }>();
+  const stateMessage = computed(() => notice.value?.text || ""),
+    isFault = computed(() => !online.value || !!notice.value?.fault),
     actual = ref<Record<string, string>>({}),
     log = ref<Review[]>([]),
     notes = ref<Note[]>([]),
@@ -280,7 +295,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
         s = snap.session,
         r = snap.active_run;
       const was = run.value;
-      if (!online.value) stateMessage.value = "";
+      if (!online.value) notice.value = undefined;
       view.value = snap;
       if (
         old?.session_id !== s?.session_id ||
@@ -318,9 +333,9 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
         session.value = undefined;
         const closed = await api("sessions/" + old.session_id);
         if (!current()) return;
-        stateMessage.value = closed.fault
-          ? "会话异常 · " + closed.fault
-          : "设备已停发";
+        notice.value = closed.fault
+          ? { text: "会话异常 · " + closed.fault, fault: true }
+          : { text: "设备已停发", fault: false };
       }
       const waiting = snap.pending_review[0]?.package_id;
       if (waiting !== pending.value?.package_id) {
@@ -332,13 +347,22 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       if (!id) return;
       if (r?.station_id === id && was?.run_id !== r.run_id) {
         arrival.value = false;
-        stateMessage.value = "";
+        notice.value = undefined;
         await selectGroup();
       }
       if (!changing.value && r?.station_id === id) return;
       const root = "stations/" + id;
-      const last = (await api(root + "/history?limit=1")).items[0];
+      const last = (
+        await api<{ items: (Run & { status?: string; failure?: string })[] }>(
+          root + "/history?limit=1",
+        )
+      ).items[0];
       if (!current()) return;
+      terminal.value =
+        last &&
+        ["completed", "failed", "interrupted", "cancelled"].includes(last.state)
+          ? last
+          : undefined;
       const key = [
         last?.run_id,
         last?.state,
@@ -361,8 +385,10 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
         (p: Group) => p.status !== "collecting",
       );
       if (last && !last.package_id && r?.station_id !== id)
-        stateMessage.value =
-          labels[last.state] + (last.failure ? " · " + last.failure : "");
+        notice.value = {
+          text: labels[last.state] + (last.failure ? " · " + last.failure : ""),
+          fault: last.state !== "cancelled",
+        };
       if (r?.station_id !== id) await selectGroup(focusId ?? latest.value);
       if (!current()) return;
       changing.value = false;
@@ -370,7 +396,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     } catch (e) {
       if (!current()) return;
       online.value = false;
-      stateMessage.value = (e as Error).message;
+      notice.value = { text: (e as Error).message, fault: true };
     }
   }
   async function poll() {
@@ -388,12 +414,13 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
   }
   watch(stationId, () => {
     request++;
+    terminal.value = undefined;
     changing.value = true;
     seen = "";
     actual.value = {};
     note.value = "";
     arrival.value = false;
-    stateMessage.value = "";
+    notice.value = undefined;
     selectGroup();
     poll();
   });
@@ -419,7 +446,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       arrival.value = false;
       const id = stationId.value;
       request++;
-      stateMessage.value = "";
+      notice.value = undefined;
       try {
         await api("sessions/preflight", data);
         if (!alive || id !== stationId.value) return;
@@ -427,7 +454,10 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       } catch (e) {
         if (!id) throw e;
         if (alive && id === stationId.value)
-          stateMessage.value = "连接失败 · " + (e as Error).message;
+          notice.value = {
+            text: "连接失败 · " + (e as Error).message,
+            fault: true,
+          };
         return;
       }
       await refresh();
@@ -539,11 +569,14 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       } catch (e) {
         if (alive && stationId.value === v.station_id) {
           arrival.value = false;
-          stateMessage.value = "录制启动失败 · " + (e as Error).message;
+          notice.value = {
+            text: "录制启动失败 · " + (e as Error).message,
+            fault: true,
+          };
         }
         return;
       }
-      stateMessage.value = "";
+      notice.value = undefined;
       await selectGroup();
       arrival.value = false;
       await refresh();
@@ -623,12 +656,14 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     online,
     run,
     here,
+    promptRun,
     ready,
     history,
     group,
     note,
     arrival,
     stateMessage,
+    isFault,
     actual,
     log,
     notes,
