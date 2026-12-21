@@ -1,14 +1,12 @@
 """Browsable collection hierarchy, descriptive edits and confirmed removals."""
 
-import hmac
 import json
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import Field
 
-from . import removal
-from .http import Body, Change, Label, command, csrf, find, match, read, require
+from .http import Body, Change, Label, command, find, match, read, require
 from .store import encode, now, rows
 
 router = APIRouter(prefix="/manage")
@@ -16,19 +14,19 @@ Kind = Literal["projects", "jobs", "tasks", "packages", "items"]
 LEVELS = ("projects", "jobs", "tasks", "packages", "items")
 ALIASES = ("p", "j", "t", "g", "i")
 JOINS = (
-    "project p",
-    "JOIN scene_version v ON v.project_id=p.project_id JOIN job j USING(scene_version_id)",
-    "JOIN task t USING(job_id) JOIN tx_site x ON x.tx_site_id=t.tx_site_id",
-    """JOIN station s ON s.task_id=t.task_id JOIN run r ON r.station_id=s.station_id
+    "visible_project p",
+    "JOIN visible_scene_version v ON v.project_id=p.project_id JOIN visible_job j USING(scene_version_id)",
+    "JOIN visible_task t USING(job_id) JOIN visible_tx_site x ON x.tx_site_id=t.tx_site_id",
+    """JOIN visible_station s ON s.task_id=t.task_id JOIN visible_run r ON r.station_id=s.station_id
        JOIN plan_station ps ON ps.station_id=r.station_id AND ps.plan_version_id=r.plan_version_id
-       JOIN package g ON g.run_id=r.run_id""",
-    "JOIN item i ON i.package_id=g.package_id JOIN location l ON l.location_id=i.location_id JOIN device d ON d.device_id=i.device_id",
+       JOIN visible_package g ON g.run_id=r.run_id""",
+    "JOIN visible_item i ON i.package_id=g.package_id JOIN visible_location l ON l.location_id=i.location_id JOIN device d ON d.device_id=i.device_id",
 )
 FIELDS = (
     "p.project_id, p.name project_name",
     "j.job_id,j.name job_name,j.scene_version_id,v.revision_no scene_revision",
     "t.task_id,t.name task_name,t.channel,t.mode_id,x.code tx_code,t.tx_site_id",
-    "r.station_id,r.target_count,r.plan_version_id,ps.ordinal,g.package_id,g.status,g.matched,g.triggered_at",
+    "r.station_id,r.target_count,r.plan_version_id,ps.ordinal, (SELECT revision_no FROM plan_version pv WHERE pv.plan_version_id=r.plan_version_id) plan_revision,g.package_id,g.status,g.matched,g.triggered_at",
     "l.code location_code,d.label device_label",
 )
 SEARCH = (
@@ -60,18 +58,18 @@ def counts(level):
     root = ["v2.project_id=p.project_id", "j2.job_id=j.job_id", "t2.task_id=t.task_id"][
         level
     ]
-    joins = "scene_version v2 JOIN job j2 USING(scene_version_id)"
+    joins = "scene_version v2 JOIN visible_job j2 USING(scene_version_id)"
     fields = ""
     if level == 0:
         fields += f", (SELECT count(*) FROM {joins} WHERE {root}) job_count"
-    joins += " JOIN task t2 USING(job_id)"
+    joins += " JOIN visible_task t2 USING(job_id)"
     if level < 2:
         fields += f", (SELECT count(*) FROM {joins} WHERE {root}) task_count"
-    joins += " JOIN station USING(task_id) JOIN run USING(station_id) JOIN package USING(run_id)"
+    joins += " JOIN visible_station USING(task_id) JOIN visible_run USING(station_id) JOIN visible_package USING(run_id)"
     return (
         fields
         + f""", (SELECT count(*) FROM {joins} WHERE {root}) package_count,
-        (SELECT count(*) FROM {joins} JOIN item USING(package_id) WHERE {root}) item_count"""
+        (SELECT count(*) FROM {joins} JOIN visible_item USING(package_id) WHERE {root}) item_count"""
     )
 
 
@@ -118,7 +116,8 @@ def browse(
         total = cx.execute(f"SELECT count(*) FROM {source}", params).fetchone()[0]
         items = rows(
             cx,
-            f"""SELECT {ALIASES[level]}.*, {key} id, {columns}{counts(level)}
+            f"""SELECT {ALIASES[level]}.*, {key} id, {columns}{counts(level)},
+                  (SELECT reason FROM data_protection WHERE kind='{("package" if level == 4 else kind[:-1])}' AND entity_id={("g.package_id" if level == 4 else key)}) protected
                   FROM {source} ORDER BY {key} DESC LIMIT ? OFFSET ?""",
             *params,
             limit,
@@ -181,39 +180,3 @@ def edit(
         return Change(f"{table}.changed", key, unpack(find(cx, table, key)))
 
     return command(request, data, apply)
-
-
-def confirmed(request, who, plan):
-    return csrf(request, encode([who["client_id"], who["operator_id"], plan.signature]))
-
-
-@router.get("/{kind}/{key}/impact")
-def inspect(request: Request, kind: Kind, key: str):
-    with read(request) as (cx, who):
-        plan = removal.Plan(cx, kind, key)
-        return {**plan.summary, "token": confirmed(request, who, plan)}
-
-
-class Confirm(Body):
-    token: Label
-
-
-@router.delete("/{kind}/{key}")
-def delete(request: Request, kind: Kind, key: str, data: Confirm):
-    def apply(cx, who):
-        plan = removal.Plan(cx, kind, key)
-        require(not plan.blocked, 409, "IN_USE", plan.blocked)
-        require(
-            hmac.compare_digest(
-                data.token.encode(), confirmed(request, who, plan).encode()
-            ),
-            409,
-            "IMPACT_CHANGED",
-            "数据或删除范围已改变，请重新核对并确认",
-        )
-        plan.execute(cx)
-        return Change(kind[:-1] + ".deleted", key, plan.summary)
-
-    result = command(request, data, apply)
-    removal.cleanup(request.app.state.store, request.app.state.library)
-    return result

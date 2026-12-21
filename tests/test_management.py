@@ -29,13 +29,32 @@ def impact(hub, path):
     return checked(hub.get("manage/" + path + "/impact"))
 
 
-def remove(hub, path, plan, key=None):
-    return hub.request(
-        "DELETE",
-        "manage/" + path,
-        json={"token": plan["token"]},
-        headers=headers(key or uid()),
+def recycle(hub, path, plan, key=None):
+    return hub.post(
+        "manage/" + path + "/recycle",
+        json={"token": plan["token"], "reason": "实验室整理"},
+        headers=headers(key or uid(), plan.get("version", 1)),
     )
+
+
+def expire(hub, batch):
+    with hub.app.state.store.transaction(True) as cx:
+        cx.execute("UPDATE recycle SET expires_at=1 WHERE recycle_id=?", (batch,))
+    path = "recycle/" + batch
+    check = checked(hub.get(path + "/impact"))
+    return hub.post(
+        path + "/purge",
+        json={"token": check["token"], "confirm": "永久清除"},
+        headers=headers(uid(), 1),
+    )
+
+
+def remove(hub, path, plan, key=None):
+    # Exercise real cleanup only after a distinct, manually confirmed due-date preview.
+    result = recycle(hub, path, plan, key)
+    if result.is_success and not result.headers.get("Idempotency-Replayed"):
+        checked(expire(hub, checked(result)["recycle_id"]))
+    return result
 
 
 def stop(b):
@@ -155,7 +174,7 @@ def test_cascade_keeps_unrelated_and_rejects_stale_previews(hub, kind):
         )
     )
     assert remove(hub, path, first).status_code == 409
-    assert remove(hub, path, {"token": "不正确"}).status_code == 409
+    assert remove(hub, path, {**first, "token": "不正确"}).status_code == 409
     assert checked(hub.get("packages/" + b.pid))["status"] == "accepted"
     final = impact(hub, path)
     key = uid()
@@ -257,15 +276,14 @@ def test_dataset_files_and_unchanged_release(hub):
     route = "packages/" + b.pid
     plan = impact(hub, route)
     assert plan["counts"]["releases"] == 1 and plan["counts"]["updated_datasets"] == 1
-    checked(remove(hub, route, plan))
-    assert not output.exists()
-    assert hub.get("views/" + view["view_id"]).status_code == 404
-    assert hub.get("releases/" + rid).status_code == 404
-    assert checked(hub.get(path + "/selection"))["rounds"] == {}
+    assert "已发布" in plan["blocked"]
+    assert remove(hub, route, plan).status_code == 409
+    assert output.exists()
+    assert hub.get("views/" + view["view_id"]).status_code == 200
+    assert hub.get("releases/" + rid).status_code == 200
+    assert checked(hub.get(path + "/selection"))["rounds"] == {b.pid: 1}
     route = "tasks/" + b.task
-    assert impact(hub, route)["counts"]["datasets"] == 1
-    checked(remove(hub, route, impact(hub, route)))
-    assert hub.get(path).status_code == 404
+    assert remove(hub, route, impact(hub, route)).status_code == 409
     verify(hub)
 
 
@@ -399,8 +417,8 @@ def test_running_release_blocks_delete_and_uses_frozen_notes(hub, monkeypatch):
         assert (
             json.loads(group["capture/sources"][0, 0, 0])["item"]["note"] == "初次审核"
         )
-    checked(remove(hub, route, impact(hub, route)))
-    assert not file.exists()
+    assert remove(hub, route, impact(hub, route)).status_code == 409
+    assert file.exists()
     verify(hub)
 
 

@@ -39,8 +39,30 @@ def require(condition, status, code, message, **details):
         raise Problem(status, code, message, **details)
 
 
+_VISIBLE = frozenset(
+    [
+        "project",
+        "scene_version",
+        "job",
+        "task",
+        "plan_version",
+        "station",
+        "run",
+        "package",
+        "item",
+        "location",
+        "tx_site",
+        "dataset",
+        "queue",
+        "quality",
+        "release",
+    ]
+)
+
+
 def find(cx, table, identifier):
-    row = one(cx, f"SELECT * FROM {table} WHERE {table}_id=?", identifier)
+    name = "visible_" + table if table in _VISIBLE else table
+    row = one(cx, f"SELECT * FROM {name} WHERE {table}_id=?", identifier)
     require(row, 404, "NOT_FOUND", "找不到对应记录", entity=table)
     return row
 

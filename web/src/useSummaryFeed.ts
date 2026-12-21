@@ -45,8 +45,10 @@ export function useSummaryFeed<T extends Snapshot>(
       "run.interrupted",
       "run.cancelled",
       "run.failed",
-      "trash.moved",
-      "trash.restored",
+      "data.recycled",
+      "catalog.recycle",
+      "recycle.restored",
+      "recycle.purged",
       "dataset.published",
     ]) {
       source.addEventListener(name, reload);

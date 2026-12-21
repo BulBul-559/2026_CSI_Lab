@@ -4,7 +4,7 @@ import json
 import logging
 import re
 
-from .http import find
+from .http import require
 from .store import digest, encode, now, one
 
 # Each list is one SQLite parameter, even for a plan with 10,000 stations.
@@ -31,6 +31,13 @@ def remaining_scope(cx, original, plans):
         if not targets:
             return None
     return {**original, "plan_version_ids": kept, "location_ids": targets}
+
+
+def find(cx, table, key):
+    # Impact and restore always traverse the physical graph, including hidden rows.
+    row = one(cx, f"SELECT * FROM {table} WHERE {table}_id=?", key)
+    require(row, 404, "NOT_FOUND", "原有记录已不存在")
+    return row
 
 
 class Plan:
@@ -81,8 +88,24 @@ class Plan:
         # Sessions and node command numbers are protocol cursors. Preserve them
         # even when a task is gone, but never detach an active session.
         tasks = self.ids["task"] if parent else [self.station["task_id"]]
-        if one(cx, f"SELECT 1 FROM queue_line WHERE task_id IN {IDS}", encode(tasks)):
-            self.blocked = "联合采集队列仍引用该任务，请先处理队列"
+        queues = list(
+            cx.execute(
+                f"""SELECT DISTINCT q.queue_id,q.version,q.owner,
+            EXISTS(SELECT 1 FROM queue_line x WHERE x.queue_id=q.queue_id AND x.state='review') pending
+            FROM queue q JOIN queue_line l USING(queue_id)
+            WHERE l.task_id IN {IDS} OR l.station_id IN {IDS} OR q.job_id IN {IDS}
+            ORDER BY q.queue_id""",
+                (
+                    encode(self.ids["task"]),
+                    encode([] if parent else [self.station["station_id"]]),
+                    encode(self.ids["job"]),
+                ),
+            )
+        )
+        self.ids["queue"] = [q["queue_id"] for q in queues]
+        self.fingerprints["queue"] = [(q["queue_id"], q["version"]) for q in queues]
+        if any(q["owner"] or q["pending"] for q in queues):
+            self.blocked = "联合队列正在执行或待审核，请先结束并审核队列"
         if one(
             cx,
             f"""SELECT 1 FROM session WHERE task_id IN {IDS} AND state IN ('ready','configuring','stopping')
@@ -108,6 +131,8 @@ class Plan:
                         "item",
                         "dataset",
                         "release",
+                        "queue",
+                        "plan_version",
                     )
                 },
                 "updated_datasets": len(self.updated),
@@ -193,6 +218,8 @@ class Plan:
                 ):
                     if r["state"] in ("queued", "running"):
                         self.blocked = "关联数据集正在发布，请等待发布完成或先取消发布"
+                    elif r["state"] == "ready":
+                        self.blocked = f"已发布数据集 {d['name']} / {r['release_id']} 依赖此记录，请保留原始数据"
                     self.ids["release"].append(r["release_id"])
                     self.fingerprints["releases"].append((r["release_id"], r["state"]))
                 else:
@@ -215,6 +242,7 @@ class Plan:
             self.fingerprints["datasets"].append((did, d["version"]))
 
     def execute(self, cx):
+        require(not self.blocked, 409, "IN_USE", self.blocked)
         sets = {k: encode(v) for k, v in self.ids.items()}
 
         def drop(table, owner=None):
@@ -237,6 +265,7 @@ class Plan:
             SELECT 'exports/' || release_id || '.h5' FROM release WHERE release_id IN {IDS}""",
             (sets["release"],),
         )
+        drop("queue")
         drop("release")
         drop("selection", "dataset")
         drop("selection", "package")

@@ -99,7 +99,7 @@ def detail(cx, key):
         (SELECT count(*) FROM queue_attempt WHERE line_id=l.line_id) AS attempts
         FROM queue_line l LEFT JOIN queue_attempt a ON a.attempt_id=(
         SELECT max(attempt_id) FROM queue_attempt WHERE line_id=l.line_id)
-        LEFT JOIN run r ON r.run_id=a.run_id LEFT JOIN package p ON p.run_id=a.run_id
+        LEFT JOIN visible_run r ON r.run_id=a.run_id LEFT JOIN visible_package p ON p.run_id=a.run_id
         WHERE l.queue_id=? ORDER BY l.ordinal""",
         key,
     ):
@@ -153,48 +153,52 @@ def save(request: Request, job: str, data: Save):
             "计划、布置或站次状态已变，请重新预览",
         )
         require(result["groups"], 409, "NO_VISITS", "没有符合条件的站次")
-        key = uid()
-        cx.execute(
-            """INSERT INTO queue(queue_id,job_id,operator_id,scope,preview_hash,plans,created_at,updated_at,state)
-            VALUES(?,?,?,?,?,?,?,?,'planned')""",
-            (
-                key,
-                job,
-                who["operator_id"],
-                encode(result["scope"]),
-                data.preview_hash,
-                encode(result["plans"]),
-                now(),
-                now(),
-            ),
-        )
-        for v in result["visits"]:
-            vid = uid()
-            cx.execute(
-                "INSERT INTO queue_visit VALUES(?,?,?,?)",
-                (vid, key, v["ordinal"], encode(v["setup"])),
-            )
-            cx.executemany(
-                """INSERT INTO queue_line VALUES(?,?,?,?,?,?,?,?,?,?,'waiting')""",
-                [
-                    (
-                        uid(),
-                        vid,
-                        key,
-                        i,
-                        l["station_id"],
-                        l["plan_version_id"],
-                        l["task_id"],
-                        l["station_no"],
-                        l["original_version"],
-                        l["baseline_package"],
-                    )
-                    for i, l in enumerate(v["lines"], 1)
-                ],
-            )
-        return Change("queue.created", key, summary(cx, key), 201)
+        return create(cx, who, job, result)
 
     return command(request, data, apply)
+
+
+def create(cx, who, job, result):
+    key = uid()
+    cx.execute(
+        """INSERT INTO queue(queue_id,job_id,operator_id,scope,preview_hash,plans,created_at,updated_at,state)
+        VALUES(?,?,?,?,?,?,?,?,'planned')""",
+        (
+            key,
+            job,
+            who["operator_id"],
+            encode(result["scope"]),
+            result["preview_hash"],
+            encode(result["plans"]),
+            now(),
+            now(),
+        ),
+    )
+    for v in result["visits"]:
+        vid = uid()
+        cx.execute(
+            "INSERT INTO queue_visit VALUES(?,?,?,?)",
+            (vid, key, v["ordinal"], encode(v["setup"])),
+        )
+        cx.executemany(
+            """INSERT INTO queue_line VALUES(?,?,?,?,?,?,?,?,?,?,'waiting')""",
+            [
+                (
+                    uid(),
+                    vid,
+                    key,
+                    i,
+                    l["station_id"],
+                    l["plan_version_id"],
+                    l["task_id"],
+                    l["station_no"],
+                    l["original_version"],
+                    l["baseline_package"],
+                )
+                for i, l in enumerate(v["lines"], 1)
+            ],
+        )
+    return Change("queue.created", key, summary(cx, key), 201)
 
 
 @router.get("/jobs/{job}/queues")
@@ -204,7 +208,7 @@ def index(request: Request, job: str):
             "items": [
                 summary(cx, r[0])
                 for r in cx.execute(
-                    "SELECT queue_id FROM queue WHERE job_id=? ORDER BY updated_at DESC",
+                    "SELECT queue_id FROM visible_queue WHERE job_id=? ORDER BY updated_at DESC",
                     (job,),
                 )
             ]
@@ -225,7 +229,7 @@ def history(request: Request, key: str):
             "items": rows(
                 cx,
                 """SELECT a.*,l.station_id,l.visit_id,p.package_id,t.trace_id FROM queue_line l
-            JOIN queue_attempt a USING(line_id) LEFT JOIN package p ON p.run_id=a.run_id
+            JOIN queue_attempt a USING(line_id) LEFT JOIN visible_package p ON p.run_id=a.run_id
             LEFT JOIN run_trace t ON t.run_id=a.run_id WHERE queue_id=? ORDER BY attempt_id""",
                 key,
             )
@@ -237,7 +241,7 @@ def status(request: Request, key: str):
     with read(request) as (cx, _):
         q = one(
             cx,
-            "SELECT version,state,lease_until,stop_requested FROM queue WHERE queue_id=?",
+            "SELECT version,state,lease_until,stop_requested FROM visible_queue WHERE queue_id=?",
             key,
         )
         require(q, 404, "NOT_FOUND", "该队列不存在")
@@ -431,7 +435,7 @@ def reviews(request: Request, key: str, data: Batch):
         current = rows(
             cx,
             """SELECT p.package_id,p.version FROM queue_line l JOIN queue_attempt a USING(line_id)
-            JOIN package p ON p.run_id=a.run_id WHERE l.queue_id=? AND l.visit_id=? AND l.state='review'
+            JOIN visible_package p ON p.run_id=a.run_id WHERE l.queue_id=? AND l.visit_id=? AND l.state='review'
             AND a.ended_at IS NOT NULL AND p.status='pending_review'""",
             key,
             data.visit_id,

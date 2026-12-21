@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
-test("统一建档、锁定、追加 Tx、管理任务与整组删除预检", async ({
+test("统一建档、锁定、追加 Tx、管理任务与整组回收预检", async ({
   page,
 }, info) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
@@ -105,10 +105,36 @@ test("统一建档、锁定、追加 Tx、管理任务与整组删除预检", as
   await click("打开", record.filter({ hasText: "近端复测" }));
   await expect(planning.locator("button.task.on")).toContainText("近端复测");
   await click("管理任务与记录");
-  await click("删除", record.filter({ hasText: "T002" }));
+  await click("回收", record.filter({ hasText: "T002" }));
   await expect(warning).toContainText("1 个 Task");
-  await click("确认删除", warning);
+  await warning.getByLabel("回收原因").fill("计划调整");
+  await click("确认回收", warning);
   await expect(record).toHaveCount(1);
+  await click("完整页面", drawer);
+  await click("回收站", drawer);
+  const batch = drawer
+    .locator(".bin article")
+    .filter({ hasText: "计划调整" })
+    .first();
+  await expect(batch).toContainText("T002");
+  await click("长期保留", batch);
+  await expect(batch).toContainText("取消长期保留");
+  await click("恢复整批", batch);
+  await expect(batch).toHaveCount(0);
+  await click("层级", drawer);
+  await expect(record).toHaveCount(2);
+  const restored = record.filter({ hasText: "T002" });
+  await click("保护", restored);
+  await page.getByLabel("保护原因").fill("研究留存");
+  await click("确认保护");
+  await expect(restored).toContainText("研究留存");
+  await click("回收", restored);
+  await expect(warning).toContainText("研究留存");
+  await expect(button("确认回收", warning)).toBeDisabled();
+  await click("取消", warning);
+  await click("解除保护", restored);
+  await click("确认解除");
+  await expect(restored).not.toContainText("研究留存");
   await click("关闭管理");
   await expect(planning).toContainText("近端复测");
   await click("点位规划");
@@ -122,7 +148,7 @@ test("统一建档、锁定、追加 Tx、管理任务与整组删除预检", as
   await click("1 Job", record);
   await expect(record).toContainText("三点对照");
   await page.setViewportSize({ width: 375, height: 812 });
-  await click("删除", record);
+  await click("回收", record);
   await expect(warning).toContainText("7 个接收点");
   await expect(warning).toContainText("3 个发射点");
   await expect(button("取消", warning)).toBeFocused();
@@ -131,14 +157,23 @@ test("统一建档、锁定、追加 Tx、管理任务与整组删除预检", as
   expect(
     await drawer.evaluate((n) => n.scrollWidth - n.clientWidth),
   ).toBeLessThanOrEqual(1);
-  await click("删除", record);
-  await click("确认删除", warning);
+  await click("回收", record);
+  await warning.getByLabel("回收原因").fill("计划调整");
+  await click("确认回收", warning);
   await expect(record).toHaveCount(0);
+  await click("完整页面", drawer);
+  await click("回收站", drawer);
+  await click("恢复整批", drawer.locator(".bin article").first());
+  await expect(
+    drawer.locator(".bin article").filter({ hasText: "三点对照" }),
+  ).toHaveCount(0);
+  await click("层级", drawer);
   await click("项目", drawer);
   await drawer.getByLabel("搜索记录").fill(project);
   await expect(record).toHaveCount(1);
-  await click("删除", record);
-  await click("确认删除", warning);
+  await click("回收", record);
+  await warning.getByLabel("回收原因").fill("计划调整");
+  await click("确认回收", warning);
   await expect(record).toHaveCount(0);
   await click("关闭管理");
   await page.setViewportSize({ width: 345, height: 780 });

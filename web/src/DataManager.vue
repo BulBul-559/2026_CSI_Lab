@@ -2,6 +2,8 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from "vue";
 import {
   ChevronRight,
+  Maximize2,
+  Shield,
   X,
   Search,
   Pencil,
@@ -22,12 +24,16 @@ import {
   titleFor,
   affected,
   statuses,
+  bytesText,
 } from "./catalog";
 import { sealedCounts, type SealedCounts } from "./captureCounts";
 import type { Job } from "./planning";
 import Waves from "./Waves.vue";
 import PacketSummary from "./PacketSummary.vue";
+import RecycleBin from "./RecycleBin.vue";
+import CatalogExplorer from "./CatalogExplorer.vue";
 const props = defineProps<{
+  expanded?: boolean;
   initial: CatalogMode;
   project?: Project;
   scene?: Scene;
@@ -35,6 +41,25 @@ const props = defineProps<{
   refresh: () => Promise<void>;
 }>();
 const emit = defineEmits<{ close: []; open: [row: CatalogRow] }>();
+const full = ref(props.expanded);
+const sections = ["层级", "表格", "空间", "回收站"] as const;
+const section = ref<(typeof sections)[number]>("层级");
+const reason = ref("");
+const context = ref<Record<string, string>>({});
+function navigate(name: (typeof sections)[number]) {
+  if (section.value === "层级" && name !== "层级") {
+    const f: Record<string, string> = { q: q.value, status: status.value };
+    for (const p of parents.value) f[p.level.slice(0, -1) + "_id"] = p.id!;
+    if (scope.value.scene_version_id && index.value > 0)
+      f.scene_version_id = scope.value.scene_version_id;
+    context.value = f;
+  }
+  section.value = name;
+}
+function locate(row: CatalogRow) {
+  section.value = "层级";
+  jump("items", row);
+}
 const kind = ref(props.initial);
 const scope = ref<Partial<CatalogRow>>({
   ...(props.project
@@ -86,7 +111,7 @@ const loading = ref(false),
 const limit = 30;
 const focus = ref<HTMLButtonElement>(),
   pane = ref<HTMLElement>();
-const modal = ref<"edit" | "delete" | "preview">();
+const modal = ref<"edit" | "delete" | "preview" | "protect">();
 const current = ref<CatalogRow>();
 const form = ref({ name: "", place: "", owner: "", description: "", note: "" });
 const impact = ref<Impact>(),
@@ -214,7 +239,26 @@ function save() {
     await reload();
   });
 }
+function protect(r: CatalogRow) {
+  current.value = r;
+  reason.value = r.protected || "";
+  modal.value = "protect";
+}
+function saveProtection() {
+  action(async () => {
+    const row = current.value!;
+    await api(
+      path(row) + "/protection",
+      { reason: row.protected ? "" : reason.value },
+      "POST",
+      row.version,
+    );
+    modal.value = undefined;
+    await load();
+  });
+}
 function confirmDelete(r: CatalogRow) {
+  reason.value = "";
   action(async () => {
     impact.value = await api<Impact>(path(r) + "/impact");
     current.value = r;
@@ -228,7 +272,12 @@ function remove() {
     const row = current.value!;
     const token = impact.value!.token;
     try {
-      await api(path(row), { token }, "DELETE");
+      await api(
+        path(row) + "/recycle",
+        { token, reason: reason.value },
+        "POST",
+        impact.value!.version,
+      );
     } catch (e) {
       modal.value = undefined;
       await load();
@@ -274,6 +323,7 @@ function info(r: CatalogRow) {
       return [
         r.job_name,
         r.task_name || r.tx_code,
+        "计划 V" + r.plan_revision,
         "第 " + r.ordinal + " 站",
         new Date(r.triggered_at).toLocaleString("zh-CN", { hour12: false }),
       ].join(" · ");
@@ -284,6 +334,7 @@ function info(r: CatalogRow) {
   <div class="overlay drawer-shade" @click.self="close">
     <aside
       class="drawer"
+      :class="{ full }"
       role="dialog"
       aria-modal="true"
       aria-label="数据管理"
@@ -291,7 +342,18 @@ function info(r: CatalogRow) {
     >
       <div class="row top">
         <ListTree />
-        <h2>数据管理</h2>
+        <h2>{{ full ? "数据中心" : "数据管理" }}</h2>
+        <button v-if="!full" @click="full = true"><Maximize2 />完整页面</button>
+        <div class="row sections" v-else>
+          <button
+            v-for="name in sections"
+            :key="name"
+            :aria-pressed="section === name"
+            @click="navigate(name)"
+          >
+            {{ name }}
+          </button>
+        </div>
         <span class="grow" /><button
           aria-label="关闭管理"
           ref="focus"
@@ -300,146 +362,164 @@ function info(r: CatalogRow) {
           <X />
         </button>
       </div>
-      <div class="tabs">
-        <button
-          v-for="k in levels"
-          :key="k"
-          :class="{ on: k === kind }"
-          :aria-pressed="k === kind"
-          @click="jump(k)"
-        >
-          {{ labels[k] }}
-        </button>
-      </div>
-      <div class="row filters">
-        <div class="crumbs" v-if="parents.length">
+      <RecycleBin v-if="section === '回收站'" @changed="reload" />
+      <CatalogExplorer
+        v-if="full && (section === '表格' || section === '空间')"
+        :filters="context"
+        :spatial="section === '空间'"
+        @switch="navigate"
+        @locate="locate"
+        @play="play"
+        @changed="reload"
+      />
+      <template v-if="section === '层级'">
+        <div class="tabs">
           <button
-            class="link"
-            v-for="p in parents"
-            :key="p.id"
-            @click="jump(p.level)"
+            v-for="k in levels"
+            :key="k"
+            :class="{ on: k === kind }"
+            :aria-pressed="k === kind"
+            @click="jump(k)"
           >
-            <span :title="p.name">{{ p.name }}</span><ChevronRight />
+            {{ labels[k] }}
           </button>
         </div>
-        <b>{{ labels[kind] }} · {{ loadedKind === kind ? total : "…" }}</b
-        ><span class="grow" />
-        <select v-if="noteMode" aria-label="审核状态" v-model="status">
-          <option value="">全部状态</option>
-          <option v-for="(s, k) in statuses" :key="k" :value="k">
-            {{ s }}
-          </option>
-        </select>
-        <label class="search"
-          ><Search /><input
-            type="search"
-            aria-label="搜索记录"
-            placeholder="搜索名称、点号或 ID"
-            v-model="q"
-        /></label>
-      </div>
-      <div ref="pane" class="rows" :aria-busy="loading">
-        <p v-if="!list.length" class="empty">
-          {{
-            loading
-              ? "正在读取…"
-              : q || status
-                ? "没有匹配的记录"
-                : "暂无" + labels[kind] + " 记录"
-          }}
-        </p>
-        <article
-          v-for="r in list"
-          :key="loadedKind + r.id"
-          class="record"
-          :inert="loading"
-        >
-          <div class="summary">
-            <strong :title="r.id">{{ title(r) }}</strong>
-            <span v-if="rowNotes" class="badge" :class="r.status">{{
-              statuses[r.status] || r.status
-            }}</span>
-            <p>{{ info(r) }}</p>
-            <p v-if="r.note" class="memo">{{ r.note }}</p>
-          </div>
-          <div class="numbers">
-            <template v-if="!rowNotes">
-              <button v-if="!rowIndex" @click="jump('jobs', r)">
-                {{ r.job_count }} Job
-              </button>
-              <button v-if="rowIndex < 2" @click="jump('tasks', r)">
-                {{ r.task_count }} Task
-              </button>
-              <button @click="jump('packages', r)">
-                {{ r.package_count }} Package
-              </button>
-              <button @click="jump('items', r)">{{ r.item_count }} Item</button>
-            </template>
-            <template v-else-if="loadedKind === 'packages'">
-              <small>有效 {{ r.matched }} / 目标 {{ r.target_count }}</small>
-              <button @click="jump('items', r)">
-                查看 Item <ChevronRight />
-              </button>
-            </template>
-            <template v-else
-              ><small
-                >实收 {{ r.record_count }} · 有效 {{ r.valid_count ?? "—" }} ·
-                未配对 {{ r.unmatched_count ?? "—" }}</small
-              ></template
-            >
-          </div>
-          <div class="actions">
-            <button
-              v-if="rowNotes && r.status !== 'collecting'"
-              class="link"
-              @click="play(r)"
-              :disabled="busy"
-            >
-              <Radio />回放
-            </button>
+        <div class="row filters">
+          <div class="crumbs" v-if="parents.length">
             <button
               class="link"
-              @click="emit('open', r)"
-              :disabled="busy || !!r.archived"
+              v-for="p in parents"
+              :key="p.id"
+              @click="jump(p.level)"
             >
-              <ArrowUpRight />{{ rowNotes ? "到站" : "打开" }}
-            </button>
-            <button @click="openEditor(r)" :disabled="busy || !!r.archived">
-              <Pencil />{{ rowNotes ? "备注" : "编辑" }}
-            </button>
-            <button class="danger" @click="confirmDelete(r)" :disabled="busy">
-              <Trash2 />删除
+              <span :title="p.name">{{ p.name }}</span><ChevronRight />
             </button>
           </div>
-        </article>
-      </div>
-      <div class="row foot">
-        <small>{{
-          noteMode
-            ? "复采保留独立记录。同一 Package 内的接收数据整组管理。"
-            : "点击数量可继续查看下一级记录。"
-        }}</small><span class="grow" />
-        <button
-          aria-label="上一页"
-          class="outline"
-          :disabled="!offset"
-          @click="offset -= limit"
-        >
-          <ChevronLeft />
-        </button>
-        <span
-          >{{ 1 + offset / limit }} /
-          {{ Math.max(1, Math.ceil(total / limit)) }}</span
-        >
-        <button
-          aria-label="下一页"
-          class="outline"
-          :disabled="offset + limit >= total"
-          @click="offset += limit"
-        >
-          <ChevronRight />
-        </button>
-      </div>
+          <b>{{ labels[kind] }} · {{ loadedKind === kind ? total : "…" }}</b
+          ><span class="grow" />
+          <select v-if="noteMode" aria-label="审核状态" v-model="status">
+            <option value="">全部状态</option>
+            <option v-for="(s, k) in statuses" :key="k" :value="k">
+              {{ s }}
+            </option>
+          </select>
+          <label class="search"
+            ><Search /><input
+              type="search"
+              aria-label="搜索记录"
+              placeholder="搜索名称、点号或 ID"
+              v-model="q"
+          /></label>
+        </div>
+        <div ref="pane" class="rows" :aria-busy="loading">
+          <p v-if="!list.length" class="empty">
+            {{
+              loading
+                ? "正在读取…"
+                : q || status
+                  ? "没有匹配的记录"
+                  : "暂无" + labels[kind] + " 记录"
+            }}
+          </p>
+          <article
+            v-for="r in list"
+            :key="loadedKind + r.id"
+            class="record"
+            :inert="loading"
+          >
+            <div class="summary">
+              <strong :title="r.id">{{ title(r) }}</strong>
+              <span v-if="rowNotes" class="badge" :class="r.status">{{
+                statuses[r.status] || r.status
+              }}</span>
+              <p>{{ info(r) }}</p>
+              <p v-if="r.protected" class="memo">已保护 · {{ r.protected }}</p>
+              <p v-if="r.note" class="memo">{{ r.note }}</p>
+            </div>
+            <div class="numbers">
+              <template v-if="!rowNotes">
+                <button v-if="!rowIndex" @click="jump('jobs', r)">
+                  {{ r.job_count }} Job
+                </button>
+                <button v-if="rowIndex < 2" @click="jump('tasks', r)">
+                  {{ r.task_count }} Task
+                </button>
+                <button @click="jump('packages', r)">
+                  {{ r.package_count }} Package
+                </button>
+                <button @click="jump('items', r)">
+                  {{ r.item_count }} Item
+                </button>
+              </template>
+              <template v-else-if="loadedKind === 'packages'">
+                <small>有效 {{ r.matched }} / 目标 {{ r.target_count }}</small>
+                <button @click="jump('items', r)">
+                  查看 Item <ChevronRight />
+                </button>
+              </template>
+              <template v-else
+                ><small
+                  >实收 {{ r.record_count }} · 有效 {{ r.valid_count ?? "—" }} ·
+                  未配对 {{ r.unmatched_count ?? "—" }}</small
+                ></template
+              >
+            </div>
+            <div class="actions">
+              <button
+                v-if="rowNotes && r.status !== 'collecting'"
+                class="link"
+                @click="play(r)"
+                :disabled="busy"
+              >
+                <Radio />回放
+              </button>
+              <button
+                class="link"
+                @click="emit('open', r)"
+                :disabled="busy || !!r.archived"
+              >
+                <ArrowUpRight />{{ rowNotes ? "到站" : "打开" }}
+              </button>
+              <button @click="openEditor(r)" :disabled="busy || !!r.archived">
+                <Pencil />{{ rowNotes ? "备注" : "编辑" }}
+              </button>
+              <button v-if="full" @click="protect(r)" :disabled="busy">
+                <Shield />{{ r.protected ? "解除保护" : "保护" }}
+              </button>
+              <button class="danger" @click="confirmDelete(r)" :disabled="busy">
+                <Trash2 />回收
+              </button>
+            </div>
+          </article>
+        </div>
+        <div class="row foot">
+          <small>{{
+            noteMode
+              ? "复采保留独立记录。同一 Package 内的接收数据整组管理。"
+              : "点击数量可继续查看下一级记录。"
+          }}</small><span class="grow" />
+          <button
+            aria-label="上一页"
+            class="outline"
+            :disabled="!offset"
+            @click="offset -= limit"
+          >
+            <ChevronLeft />
+          </button>
+          <span
+            >{{ 1 + offset / limit }} /
+            {{ Math.max(1, Math.ceil(total / limit)) }}</span
+          >
+          <button
+            aria-label="下一页"
+            class="outline"
+            :disabled="offset + limit >= total"
+            @click="offset += limit"
+          >
+            <ChevronRight />
+          </button>
+        </div>
+      </template>
     </aside>
     <div v-if="modal && current" class="overlay" @click.self="close">
       <form
@@ -481,20 +561,49 @@ function info(r: CatalogRow) {
           </button>
         </div>
       </form>
+      <form
+        v-if="modal === 'protect'"
+        class="dialog stack"
+        role="dialog"
+        aria-label="记录保护"
+        @submit.prevent="saveProtection"
+      >
+        <h2>
+          {{ current.protected ? "解除保护" : "保护记录" }} ·
+          {{ title(current) }}
+        </h2>
+        <p>
+          保护范围包括全部子记录。Item 按整组 Package
+          保护。已发布版本的依赖始终受保护。
+        </p>
+        <label
+          >保护原因<input
+            v-model.trim="reason"
+            :disabled="!!current.protected"
+            maxlength="160"
+            required
+        /></label>
+        <div class="row">
+          <button type="button" class="outline" @click="close">取消</button
+          ><button class="primary" :disabled="busy || !reason">
+            {{ current.protected ? "确认解除" : "确认保护" }}
+          </button>
+        </div>
+      </form>
       <section
         v-if="modal === 'delete' && impact"
         role="alertdialog"
-        aria-label="核对删除范围"
+        aria-label="核对回收范围"
         class="dialog stack"
       >
         <h2 class="row danger">
-          <AlertTriangle />删除{{ labels[kind] }}「{{ title(current) }}」？
+          <AlertTriangle />回收{{ labels[kind] }}「{{ title(current) }}」？
         </h2>
         <strong v-if="kind === 'items'"
-          >删除此 Item 将一并删除同一 Package 内所有接收机的数据。</strong
+          >回收此 Item 将一并回收同一 Package 内所有接收机的数据。</strong
         >
         <strong v-if="impact.counts.packages"
-          >存在采集数据。确认删除将一并清除以下记录及其关联的原始采集数据。</strong
+          >存在采集数据。原始文件和复测关系会保留，覆盖进度将重新计算。</strong
         >
         <div class="tokens">
           <span v-for="[k, unit] in removing" :key="k"
@@ -503,18 +612,32 @@ function info(r: CatalogRow) {
         </div>
         <p v-if="impact.counts.updated_datasets">
           另外有
-          {{ impact.counts.updated_datasets }} 份数据集草稿会移除相关选择。
+          {{ impact.counts.updated_datasets }} 份数据集草稿需要重新核对来源。
         </p>
         <p class="danger" v-if="impact.blocked">{{ impact.blocked }}</p>
-        <p v-else>此操作无法撤销，请核对后确认。</p>
+        <template v-else>
+          <p>
+            独占 {{ bytesText(impact.exclusive_bytes) }} · 共享
+            {{ impact.shared_files }} 个文件。移入后保留 30 天，到期需人工清理。
+          </p>
+          <p v-if="impact.counts.queues">
+            关联队列将一同回收。恢复后请重新核对站次与计划。
+          </p>
+          <label
+            >回收原因<input
+              maxlength="160"
+              v-model.trim="reason"
+              placeholder="例如重复采集"
+          /></label>
+        </template>
         <div class="row">
           <button class="outline safe-cancel" @click="close">取消</button
           ><span class="grow" /><button
-            :disabled="busy || !!impact.blocked"
+            :disabled="busy || !!impact.blocked || !reason"
             class="primary destructive"
             @click="remove"
           >
-            确认删除
+            确认回收
           </button>
         </div>
       </section>
@@ -525,7 +648,12 @@ function info(r: CatalogRow) {
         aria-label="查看实采数据"
       >
         <div class="row">
-          <h2>{{ title(current) }} · 同包回放</h2>
+          <h2>
+            {{
+              section === "层级" ? title(current) : titleFor("items", current)
+            }}
+            · 同包回放
+          </h2>
           <span class="grow" /><button aria-label="关闭回放" @click="close">
             <X />
           </button>
@@ -544,6 +672,29 @@ function info(r: CatalogRow) {
   </div>
 </template>
 <style scoped>
+.drawer.full {
+  width: 100vw;
+}
+.sections {
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.sections button[aria-pressed="true"] {
+  color: var(--on-action);
+  background: var(--nav-highlight);
+  border-color: var(--nav-line);
+}
+@media (max-width: 600px) {
+  .top .sections {
+    order: 3;
+    width: 100%;
+    justify-content: space-between;
+  }
+  .sections button {
+    padding-inline: 9px;
+  }
+}
+
 .drawer-shade {
   z-index: 7;
   justify-items: end;

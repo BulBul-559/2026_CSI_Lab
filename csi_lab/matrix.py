@@ -95,8 +95,8 @@ def scope(cx, spec):
         for row in rows(
             cx,
             """SELECT p.station_id,p.ordinal,p.required,s.skip_reason,l.* FROM plan_station p
-            JOIN station s USING(station_id) JOIN station_rx r USING(plan_version_id,station_id)
-            JOIN location l USING(location_id) WHERE p.plan_version_id=? AND r.role=? ORDER BY p.ordinal""",
+            JOIN visible_station s USING(station_id) JOIN station_rx r USING(plan_version_id,station_id)
+            JOIN visible_location l USING(location_id) WHERE p.plan_version_id=? AND r.role=? ORDER BY p.ordinal""",
             plan,
             spec.target_role,
         ):
@@ -138,11 +138,11 @@ def candidates(cx, base):
     records = rows(
         cx,
         """SELECT p.package_id,p.status,p.triggered_at,p.version,r.station_id,r.target_count,
-        p.note package_note, (SELECT json_group_object(role,note) FROM item i WHERE i.package_id=p.package_id) item_notes,
+        p.note package_note, (SELECT json_group_object(role,note) FROM visible_item i WHERE i.package_id=p.package_id) item_notes,
         v.review_id,a.sha256 AS manifest_sha256,
         (SELECT max(annotation_id) FROM annotation WHERE package_id=p.package_id) annotation_id
-        FROM package p JOIN run r USING(run_id)
-        JOIN station s USING(station_id) JOIN task t USING(task_id) JOIN job j USING(job_id)
+        FROM visible_package p JOIN visible_run r USING(run_id)
+        JOIN visible_station s USING(station_id) JOIN visible_task t USING(task_id) JOIN visible_job j USING(job_id)
         LEFT JOIN review v ON v.package_id=p.package_id AND v.revision_no=(SELECT max(revision_no) FROM review WHERE package_id=p.package_id)
         LEFT JOIN asset a ON a.asset_id=p.manifest_asset_id
         WHERE j.scene_version_id=? ORDER BY p.package_id DESC""",
@@ -198,7 +198,7 @@ def saved(cx, key):
     return {
         r[0]: (r[1], r[2])
         for r in cx.execute(
-            "SELECT package_id,review_id,round_no FROM selection WHERE dataset_id=? ORDER BY package_id",
+            "SELECT package_id,review_id,round_no FROM selection JOIN visible_package USING(package_id) WHERE dataset_id=? ORDER BY package_id",
             (key,),
         )
     }

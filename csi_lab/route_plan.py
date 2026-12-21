@@ -38,8 +38,8 @@ def station_status(cx, job_id):
         max(p.status='accepted') AS accepted,max(p.status='pending_review') AS pending,
         max(r.state IN ('settling','arming','recording','draining','finalizing')) AS busy,
         max(p.package_id) AS latest
-        FROM task t JOIN station s USING(task_id) JOIN run r USING(station_id)
-        LEFT JOIN package p USING(run_id) WHERE t.job_id=? GROUP BY r.station_id""",
+        FROM visible_task t JOIN visible_station s USING(task_id) JOIN visible_run r USING(station_id)
+        LEFT JOIN visible_package p USING(run_id) WHERE t.job_id=? GROUP BY r.station_id""",
             job_id,
         )
     }

@@ -11,6 +11,8 @@ export const levels = Object.keys(labels) as CatalogMode[];
 export type CatalogRow = {
   id: string;
   version: number;
+  protected?: string;
+  plan_revision?: number;
   project_id: string;
   project_name: string;
   place: string;
@@ -31,6 +33,7 @@ export type CatalogRow = {
   task_id: string;
   task_name: string;
   tx_code: string;
+  tx_site_id: string;
   radio: Task["radio"];
   capture: Task["capture"];
   active_plan_version_id: string | null;
@@ -49,7 +52,10 @@ export type CatalogRow = {
   unmatched_count: number | null;
 };
 export type Impact = {
+  version: number;
   token: string;
+  exclusive_bytes: number;
+  shared_files: number;
   blocked: string | null;
   counts: Record<string, number>;
 };
@@ -60,6 +66,8 @@ export const affected: Record<string, string> = {
   rx_points: "个接收点",
   tasks: "个 Task",
   stations: "站",
+  plan_versions: "个计划版本",
+  queues: "个队列快照",
   packages: "个 Package",
   items: "个 Item",
   datasets: "份数据集草稿",
@@ -85,4 +93,37 @@ export function titleFor(k: CatalogMode, r: CatalogRow): string {
   return k === "packages"
     ? "第 " + r.ordinal + " 站 · " + (r.package_id || r.id || "").slice(-8)
     : r.device_label + " · " + r.location_code;
+}
+
+export const bytesText = (b: number) =>
+  b < 1024
+    ? b + " B"
+    : b < 1048576
+      ? (b / 1024).toFixed(1) + " KiB"
+      : (b / 1048576).toFixed(1) + " MiB";
+
+export type RecordItem = CatalogRow & {
+  revision: number;
+  review_revision: number | null;
+  algorithm: string | null;
+  alias: string;
+  phy: string;
+  channel: number;
+  z: number;
+  rssi: number | null;
+  snr: number | null;
+  corr: number | null;
+  annotations: string | null;
+  template: "yes" | "no" | "unknown";
+  package_note: string;
+  location_id: string;
+  ltf: string;
+  session_id: string;
+  boot_id?: string;
+};
+export function stamp(ts: number) {
+  return new Date(ts).toLocaleString("zh-CN", { hour12: false });
+}
+export function numberText(v: number | null | undefined, decimals = 1) {
+  return v == null ? "未记录" : v.toFixed(decimals);
 }

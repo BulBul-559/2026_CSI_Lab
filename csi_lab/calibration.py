@@ -134,7 +134,10 @@ def inspect(request: Request, body: Inspect):
         if body.task_ids:
             for key in dict.fromkeys(body.task_ids):
                 task = find(cx, "task", key)
-                add(task["name"], *task_config(cx, task))
+                add(
+                    task["name"] or find(cx, "tx_site", task["tx_site_id"])["code"],
+                    *task_config(cx, task),
+                )
         else:
             sid = body.session_id
             if body.package_id:

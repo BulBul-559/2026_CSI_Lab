@@ -7,7 +7,7 @@ from .store import now, one
 
 
 def holder(cx):
-    return one(cx, "SELECT queue_id FROM queue WHERE owner IS NOT NULL")
+    return one(cx, "SELECT queue_id FROM visible_queue WHERE owner IS NOT NULL")
 
 
 def guard(cx, queue_id=None):
@@ -25,7 +25,7 @@ def association(cx, session):
         cx,
         """SELECT a.*,l.visit_id,l.station_id,l.plan_version_id,l.task_id,l.queue_id,
         q.active_visit,q.owner,q.stop_requested,q.lease_until,q.scope
-        FROM queue_attempt a JOIN queue_line l USING(line_id) JOIN queue q USING(queue_id)
+        FROM queue_attempt a JOIN queue_line l USING(line_id) JOIN visible_queue q USING(queue_id)
         WHERE a.session_id=?""",
         session,
     )
@@ -54,7 +54,7 @@ def allow(cx, session, station, plan, pending, attempt_id):
             # Only complete, earlier attempts in this very same visit.
             other = one(
                 cx,
-                """SELECT 1 FROM package p JOIN run r USING(run_id)
+                """SELECT 1 FROM visible_package p JOIN visible_run r USING(run_id)
                 LEFT JOIN queue_attempt a USING(run_id)
                 LEFT JOIN queue_line l USING(line_id)
                 WHERE p.status='pending_review' AND (l.visit_id IS NOT ? OR r.station_id=?

@@ -40,7 +40,7 @@ def committed(store, key):
         with store.transaction(True) as cx:
             cx.execute(
                 """UPDATE run_trace SET committed_ns=? WHERE run_id=? AND committed_ns IS NULL
-                AND EXISTS(SELECT 1 FROM run JOIN session USING(session_id)
+                AND EXISTS(SELECT 1 FROM visible_run JOIN session USING(session_id)
                 WHERE run_id=? AND hub_epoch=?)""",
                 (stamp, key, key, store.epoch),
             )
@@ -55,8 +55,8 @@ def report(cx, key):
         cx,
         """SELECT t.*,r.state,r.station_id,r.plan_version_id,r.failure,r.frame_epoch,
         r.session_id,r.target_count,s.generation,s.hub_epoch,s.config,p.package_id,p.matched
-        FROM run_trace t JOIN run r USING(run_id) JOIN session s USING(session_id)
-        LEFT JOIN package p USING(run_id) WHERE t.run_id=?""",
+        FROM run_trace t JOIN visible_run r USING(run_id) JOIN session s USING(session_id)
+        LEFT JOIN visible_package p USING(run_id) WHERE t.run_id=?""",
         key,
     )
     require(result, 404, "TRACE_UNAVAILABLE", "此轮录制没有计时记录")
@@ -78,7 +78,7 @@ def report(cx, key):
     result["lanes"] = rows(
         cx,
         """SELECT role,record_count,valid_count,missing_reason,chunk_count,first_ns,end_ns
-        FROM item LEFT JOIN item_trace USING(item_id) WHERE package_id=? ORDER BY role""",
+        FROM visible_item LEFT JOIN item_trace USING(item_id) WHERE package_id=? ORDER BY role""",
         result["package_id"],
     )
     result["agents"] = []

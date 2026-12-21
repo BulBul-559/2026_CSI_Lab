@@ -22,6 +22,17 @@ def inventory(cx, key):
 
 def snapshot(cx, key, choice=None):
     d, base, options = inventory(cx, key)
+    if choice is None:
+        require(
+            not one(
+                cx,
+                "SELECT 1 FROM selection s JOIN hidden h ON h.kind='package' AND h.entity_id=s.package_id WHERE s.dataset_id=?",
+                key,
+            ),
+            409,
+            "SOURCE_RECYCLED",
+            "有选样记录位于回收站，请恢复或重新选样",
+        )
     selected = mx.saved(cx, key) if choice is None else mx.pick(base, options, choice)
     snap = mx.build(base, options, selected)
     snap.update(
@@ -60,7 +71,7 @@ def datasets(request: Request, scene_version_id: str):
         return {
             "items": rows(
                 cx,
-                "SELECT dataset_id,name,version,updated_at FROM dataset WHERE scene_version_id=? ORDER BY updated_at DESC",
+                "SELECT dataset_id,name,version,updated_at FROM visible_dataset WHERE scene_version_id=? ORDER BY updated_at DESC",
                 scene_version_id,
             )
         }
@@ -371,7 +382,7 @@ def releases(request: Request, key: str):
             "items": [
                 info(cx, r[0])
                 for r in cx.execute(
-                    "SELECT release_id FROM release WHERE dataset_id=? ORDER BY revision_no DESC",
+                    "SELECT release_id FROM visible_release WHERE dataset_id=? ORDER BY revision_no DESC",
                     (key,),
                 )
             ]

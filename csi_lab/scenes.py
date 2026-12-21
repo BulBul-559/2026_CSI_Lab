@@ -203,7 +203,7 @@ def scenes(request: Request, project_id: str):
         find(cx, "project", project_id)
         values = rows(
             cx,
-            "SELECT * FROM scene_version WHERE project_id=? ORDER BY revision_no DESC",
+            "SELECT * FROM visible_scene_version WHERE project_id=? ORDER BY revision_no DESC",
             project_id,
         )
         return {"items": [unpack_scene(v) for v in values]}

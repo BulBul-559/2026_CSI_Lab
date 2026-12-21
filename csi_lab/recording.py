@@ -59,7 +59,7 @@ def active_run(cx):
 def pending(cx):
     return rows(
         cx,
-        "SELECT package_id,run_id,version FROM package WHERE status='pending_review' ORDER BY package_id",
+        "SELECT package_id,run_id,version FROM visible_package WHERE status='pending_review' ORDER BY package_id",
     )
 
 
@@ -161,7 +161,7 @@ def check(cx, key, data, attempt_id=None):
     )
     prev = one(
         cx,
-        "SELECT p.package_id FROM package p JOIN run r USING(run_id) WHERE station_id=? ORDER BY p.package_id DESC LIMIT 1",
+        "SELECT p.package_id FROM visible_package p JOIN run r USING(run_id) WHERE station_id=? ORDER BY p.package_id DESC LIMIT 1",
         key,
     )
     require(
@@ -225,7 +225,11 @@ def create_run(cx, who, key, data, result):
             encode(result["arrival"]),
             data.capture.settle_ms,
             data.capture.target_count,
-            data.previous_package_id,
+            # Admission uses the visible history. Preserve the physical retake chain too.
+            cx.execute(
+                "SELECT max(package_id) FROM package JOIN run USING(run_id) WHERE station_id=?",
+                (key,),
+            ).fetchone()[0],
             data.reason,
             stamp,
             stamp,
@@ -327,7 +331,7 @@ def history(
     with read(request) as (cx, _):
         data = rows(
             cx,
-            """SELECT run_id FROM run WHERE (? IS NULL OR station_id=?) AND (? IS NULL OR state=?)
+            """SELECT run_id FROM visible_run WHERE (? IS NULL OR station_id=?) AND (? IS NULL OR state=?)
             AND (? IS NULL OR run_id<?) ORDER BY run_id DESC LIMIT ?""",
             station_id,
             station_id,

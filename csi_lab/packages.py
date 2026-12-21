@@ -47,7 +47,7 @@ def package_info(cx, key):
     result["items"] = [
         item_info(cx, i[0])
         for i in cx.execute(
-            "SELECT item_id FROM item WHERE package_id=? ORDER BY role", (key,)
+            "SELECT item_id FROM visible_item WHERE package_id=? ORDER BY role", (key,)
         )
     ]
     return result
@@ -72,10 +72,10 @@ def packages(
     with read(request) as (cx, _):
         result = rows(
             cx,
-            """SELECT p.*,r.target_count,r.station_id,r.plan_version_id,r.operator_id FROM package p JOIN run r USING(run_id)
+            """SELECT p.*,r.target_count,r.station_id,r.plan_version_id,r.operator_id FROM visible_package p JOIN visible_run r USING(run_id)
             WHERE (? IS NULL OR station_id=?) AND (? IS NULL OR status=?) AND (? IS NULL OR package_id<?)
             AND (? IS NULL OR plan_version_id=?) AND (? IS NULL OR operator_id=?)
-            AND (? IS NULL OR EXISTS(SELECT 1 FROM item i WHERE i.package_id=p.package_id AND i.device_id=?))
+            AND (? IS NULL OR EXISTS(SELECT 1 FROM visible_item i WHERE i.package_id=p.package_id AND i.device_id=?))
             ORDER BY package_id DESC LIMIT 51""",
             station_id,
             station_id,
@@ -109,7 +109,7 @@ def history(
         result = rows(
             cx,
             """SELECT i.item_id,i.role,i.package_id,p.status,r.station_id,r.session_id,s.task_id,p.triggered_at
-        FROM item i JOIN package p USING(package_id) JOIN run r USING(run_id) JOIN session s USING(session_id)
+        FROM visible_item i JOIN visible_package p USING(package_id) JOIN visible_run r USING(run_id) JOIN session s USING(session_id)
         WHERE i.location_id=? AND (? IS NULL OR role=?) AND (? IS NULL OR status=?) AND (? IS NULL OR item_id<?)
         AND (? IS NULL OR task_id=?) ORDER BY item_id DESC LIMIT 51""",
             key,
@@ -215,7 +215,7 @@ def quality(request: Request, key: str, history: bool = False):
         index = index_for(request.app.state.store, cx, key)
         reports = rows(
             cx,
-            """SELECT q.*,i.role FROM item i JOIN quality q USING(item_id)
+            """SELECT q.*,i.role FROM visible_item i JOIN visible_quality q USING(item_id)
           WHERE i.package_id=? ORDER BY q.quality_id DESC""",
             key,
         )
@@ -314,7 +314,7 @@ def decide(cx, who, key, data, pkg):
     )
     quality_ids = dict(
         cx.execute(
-            """SELECT q.item_id,q.quality_id FROM quality q JOIN item i USING(item_id)
+            """SELECT q.item_id,q.quality_id FROM visible_quality q JOIN visible_item i USING(item_id)
     WHERE i.package_id=? ORDER BY q.quality_id""",
             (key,),
         )
@@ -352,8 +352,8 @@ def review(request: Request, key: str, data: Decision):
 
         owning = one(
             cx,
-            """SELECT q.* FROM queue q JOIN queue_line l USING(queue_id)
-            JOIN queue_attempt a USING(line_id) JOIN package p USING(run_id)
+            """SELECT q.* FROM visible_queue q JOIN queue_line l USING(queue_id)
+            JOIN queue_attempt a USING(line_id) JOIN visible_package p USING(run_id)
             WHERE p.package_id=? AND q.owner IS NOT NULL""",
             key,
         )

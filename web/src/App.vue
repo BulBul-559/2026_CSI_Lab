@@ -78,7 +78,7 @@ const loading = ref(true),
 const isLocal = local.value;
 const jobs = ref<Job[]>([]);
 const selectedJob = ref("");
-const manager = ref<CatalogMode>();
+const manager = ref<CatalogMode | "center">();
 const taskChoice = ref("");
 const planRefresh = ref(0);
 type LayoutSnapshot = {
@@ -342,7 +342,7 @@ function addPerson() {
       <button :aria-pressed="mode === 'observe'" @click="go('observe')">
         <Activity />观测
       </button>
-      <button @click="manager = 'projects'" aria-haspopup="dialog">
+      <button @click="manager = 'center'" aria-haspopup="dialog">
         <Database />数据
       </button>
       <button :aria-pressed="mode === 'manage'" @click="go('manage')">
@@ -695,8 +695,9 @@ function addPerson() {
   </div>
   <DataManager
     v-if="manager"
-    :initial="manager"
-    :project="project"
+    :initial="manager === 'center' ? 'projects' : manager"
+    :expanded="manager === 'center'"
+    :project="manager === 'center' ? undefined : project"
     :scene="scene"
     :job="currentJob"
     :refresh="refreshCatalog"

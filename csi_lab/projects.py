@@ -64,7 +64,7 @@ def projects(
     with read(request) as (cx, _):
         items = rows(
             cx,
-            """SELECT * FROM project WHERE archived=? AND project_id<?
+            """SELECT * FROM visible_project WHERE archived=? AND project_id<?
                    AND (instr(name,?) OR instr(place,?)) ORDER BY project_id DESC LIMIT ?""",
             int(archived),
             cursor or "z",

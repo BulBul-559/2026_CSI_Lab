@@ -30,9 +30,9 @@ BASE = f"""
 WITH required AS (
  SELECT p.station_id,p.ordinal,p.plan_version_id,s.skip_reason,s.first_triggered_at,
         t.task_id,t.job_id,t.tx_site_id,t.tx_device_id,t.install,v.project_id
- FROM plan_station p JOIN task t ON t.active_plan_version_id=p.plan_version_id
- JOIN station s USING(station_id) JOIN job j ON j.job_id=t.job_id
- JOIN scene_version v ON v.scene_version_id=j.scene_version_id
+ FROM plan_station p JOIN visible_task t ON t.active_plan_version_id=p.plan_version_id
+ JOIN visible_station s USING(station_id) JOIN visible_job j ON j.job_id=t.job_id
+ JOIN visible_scene_version v ON v.scene_version_id=j.scene_version_id
  WHERE p.required {{where}}
 ), activity AS (
  SELECT r.station_id,count(g.package_id) recordings,
@@ -40,7 +40,7 @@ WITH required AS (
         count(*) FILTER(WHERE g.status='pending_review') reviews,
         max(r.state IN {ACTIVE}) busy,
         max(g.package_id) latest_id,max(r.created_at) last_at
- FROM required d JOIN run r USING(station_id) LEFT JOIN package g USING(run_id)
+ FROM required d JOIN visible_run r USING(station_id) LEFT JOIN visible_package g USING(run_id)
  GROUP BY r.station_id
 ), cells AS (
  SELECT d.*, coalesce(a.recordings,0) recordings,coalesce(a.passed,0) passed,
@@ -50,7 +50,7 @@ WITH required AS (
              WHEN d.skip_reason IS NOT NULL THEN 'skipped'
              WHEN d.first_triggered_at IS NULL THEN 'unvisited' ELSE 'retry' END state
  FROM required d LEFT JOIN activity a USING(station_id)
- LEFT JOIN package g ON g.package_id=a.latest_id
+ LEFT JOIN visible_package g ON g.package_id=a.latest_id
 )
 """
 COUNTS = """
@@ -101,7 +101,7 @@ def matrix(
             cx,
             """SELECT t.task_id,t.name,t.tx_site_id,x.code tx_code,t.channel,
              json_extract(t.radio,'$.phy') phy,t.active_plan_version_id plan_version_id
-             FROM task t JOIN tx_site x USING(tx_site_id)
+             FROM visible_task t JOIN visible_tx_site x USING(tx_site_id)
              WHERE t.job_id=? AND t.active_plan_version_id IS NOT NULL
              ORDER BY x.code,t.channel,t.mode_id,t.task_id""",
             key,
@@ -136,7 +136,7 @@ def matrix(
           SELECT c.*,json_array(c.tx_site_id,c.tx_device_id,c.install,
               (SELECT json_group_array(json_array(s.role,b.device_id,s.location_id,
                  coalesce(s.orientation,l.orientation)) ORDER BY s.role)
-               FROM station_rx s JOIN location l USING(location_id)
+               FROM station_rx s JOIN visible_location l USING(location_id)
                JOIN task_rx b ON b.task_id=c.task_id AND b.role=s.role
                WHERE s.station_id=c.station_id AND s.plan_version_id=c.plan_version_id)
              ) placement
@@ -167,7 +167,7 @@ def matrix(
             c.passed,c.reviews,c.busy,c.recordings,c.state,c.latest_id,c.latest_status,c.matched,c.last_at,c.skip_reason,
             x.role,l.code,l.x,l.y,l.z
         FROM (SELECT 1) LEFT JOIN page c ON 1 LEFT JOIN station_rx x USING(station_id,plan_version_id)
-        LEFT JOIN location l USING(location_id)
+        LEFT JOIN visible_location l USING(location_id)
         ORDER BY c.row_no,c.placement,c.occurrence,c.task_id,x.role"""
         )
         result = rows(
@@ -235,28 +235,28 @@ def reminder(cx, operator_id):
         cx,
         f"""
       WITH recent AS (
-        SELECT r.updated_at stamp,r.station_id,r.plan_version_id,s.task_id,l.queue_id,
+        SELECT r.updated_at stamp,r.station_id,r.plan_version_id,s.task_id,live_queue.queue_id,
           r.state IN {ACTIVE} live,p.status='pending_review' pending
-        FROM run r JOIN station s USING(station_id)
-        LEFT JOIN package p USING(run_id) LEFT JOIN queue_attempt a USING(run_id)
-        LEFT JOIN queue_line l USING(line_id) WHERE r.operator_id=?
+        FROM visible_run r JOIN visible_station s USING(station_id)
+        LEFT JOIN visible_package p USING(run_id) LEFT JOIN queue_attempt a USING(run_id)
+        LEFT JOIN queue_line l USING(line_id) LEFT JOIN visible_queue live_queue USING(queue_id) WHERE r.operator_id=?
         UNION ALL
         SELECT q.updated_at,l.station_id,l.plan_version_id,l.task_id,q.queue_id,
                q.owner IS NOT NULL,l.state='review'
-        FROM queue q JOIN queue_line l ON l.line_id=(
+        FROM visible_queue q JOIN queue_line l ON l.line_id=(
            SELECT x.line_id FROM queue_line x JOIN queue_visit v USING(visit_id)
            WHERE x.queue_id=q.queue_id ORDER BY x.state='review' DESC,
            x.state IN ('recording','connecting') DESC,x.state!='accepted' DESC,v.ordinal,x.ordinal LIMIT 1)
         WHERE q.operator_id=? OR q.actor=?
         UNION ALL
         SELECT a.at,NULL,t.active_plan_version_id,t.task_id,NULL,0,0
-        FROM audit a JOIN task t ON t.task_id=a.entity_id WHERE a.operator_id=? AND a.action='plan.published'
+        FROM audit a JOIN visible_task t ON t.task_id=a.entity_id WHERE a.operator_id=? AND a.action='plan.published'
       )
       SELECT recent.*,t.name task_name,t.job_id,t.active_plan_version_id,j.name job_name,
         j.scene_version_id,v.project_id,p.name project_name,q.state queue_state,p.archived
-      FROM recent JOIN task t USING(task_id) JOIN job j USING(job_id)
-      JOIN scene_version v USING(scene_version_id) JOIN project p USING(project_id)
-      LEFT JOIN queue q USING(queue_id)
+      FROM recent JOIN visible_task t USING(task_id) JOIN visible_job j USING(job_id)
+      JOIN visible_scene_version v USING(scene_version_id) JOIN visible_project p USING(project_id)
+      LEFT JOIN visible_queue q USING(queue_id)
       ORDER BY live DESC,pending DESC,stamp DESC LIMIT 1""",
         *(operator_id,) * 4,
     )
@@ -273,7 +273,7 @@ def reminder(cx, operator_id):
             hint["queue_id"]
             and one(
                 cx,
-                """SELECT 1 FROM queue_line l JOIN task t USING(task_id)
+                """SELECT 1 FROM queue_line l JOIN visible_task t USING(task_id)
         WHERE l.queue_id=? AND l.plan_version_id IS NOT t.active_plan_version_id LIMIT 1""",
                 hint["queue_id"],
             )
@@ -355,14 +355,14 @@ def overview(request: Request):
     store = request.app.state.store
     with read(request) as (cx, who):
         base = BASE.format(
-            where="AND v.project_id IN (SELECT project_id FROM project WHERE archived=0)"
+            where="AND v.project_id IN (SELECT project_id FROM visible_project WHERE archived=0)"
         )
         jobs = rows(
             cx,
             base
             + """ SELECT j.job_id,j.name,v.project_id,p.name project_name,j.scene_version_id,
           coalesce(stats.required,0) units,stats.completed,stats.pending_packages,stats.gaps,stats.skipped
-          FROM job j JOIN scene_version v USING(scene_version_id) JOIN project p USING(project_id)
+          FROM visible_job j JOIN visible_scene_version v USING(scene_version_id) JOIN visible_project p USING(project_id)
           LEFT JOIN (SELECT job_id,"""
             + COUNTS
             + EXTRA
@@ -377,10 +377,10 @@ def overview(request: Request):
         today = one(
             cx,
             """SELECT count(*) groups,
-            coalesce(sum(r.target_count) FILTER(WHERE (SELECT count(*) FROM item i WHERE i.package_id=p.package_id)=2),0) pairs,
-            coalesce(sum(r.target_count) FILTER(WHERE (SELECT count(*) FROM item i WHERE i.package_id=p.package_id)=1),0) packets,
+            coalesce(sum(r.target_count) FILTER(WHERE (SELECT count(*) FROM visible_item i WHERE i.package_id=p.package_id)=2),0) pairs,
+            coalesce(sum(r.target_count) FILTER(WHERE (SELECT count(*) FROM visible_item i WHERE i.package_id=p.package_id)=1),0) packets,
             coalesce(sum(p.ended_at-p.triggered_at),0) duration_ms
-            FROM package p JOIN run r USING(run_id) WHERE r.state='completed' AND p.ended_at>=? AND p.ended_at<?""",
+            FROM visible_package p JOIN visible_run r USING(run_id) WHERE r.state='completed' AND p.ended_at>=? AND p.ended_at<?""",
             begin,
             begin + 86400000,
         )
@@ -388,8 +388,8 @@ def overview(request: Request):
         storage = one(
             cx,
             """SELECT coalesce(sum(size_bytes),0) bytes,
-            (SELECT count(*) FROM release WHERE sha256 IS NOT NULL) releases,
-            (SELECT coalesce(sum(size_bytes),0) FROM release WHERE sha256 IS NOT NULL) release_bytes FROM asset""",
+            (SELECT count(*) FROM visible_release WHERE sha256 IS NOT NULL) releases,
+            (SELECT coalesce(sum(size_bytes),0) FROM visible_release WHERE sha256 IS NOT NULL) release_bytes FROM asset""",
         )
         storage["free"] = shutil.disk_usage(store.root).free
         storage["bytes"] += storage["release_bytes"]
@@ -397,17 +397,17 @@ def overview(request: Request):
         active = one(
             cx,
             f"""SELECT r.run_id,r.station_id,r.state,r.target_count,l.queue_id,
-            r.created_at,t.job_id,t.name task_name FROM run r JOIN station s USING(station_id)
-            JOIN task t USING(task_id) LEFT JOIN queue_attempt a USING(run_id)
+            r.created_at,t.job_id,t.name task_name FROM visible_run r JOIN visible_station s USING(station_id)
+            JOIN visible_task t USING(task_id) LEFT JOIN queue_attempt a USING(run_id)
             LEFT JOIN queue_line l USING(line_id) WHERE r.state IN {ACTIVE}""",
         )
         recent = rows(
             cx,
             """SELECT r.station_id,r.state,t.name task_name,j.name job_name,t.job_id,
             r.updated_at,p.status,p.matched,r.target_count,ps.ordinal,t.channel,json_extract(t.radio,'$.phy') phy
-            FROM run r JOIN station s USING(station_id) JOIN task t USING(task_id) JOIN job j USING(job_id)
+            FROM visible_run r JOIN visible_station s USING(station_id) JOIN visible_task t USING(task_id) JOIN visible_job j USING(job_id)
             JOIN plan_station ps ON ps.station_id=r.station_id AND ps.plan_version_id=r.plan_version_id
-            LEFT JOIN package p USING(run_id) ORDER BY r.updated_at DESC LIMIT 8""",
+            LEFT JOIN visible_package p USING(run_id) ORDER BY r.updated_at DESC LIMIT 8""",
         )
         return {
             **cursor(cx, store),

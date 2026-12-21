@@ -208,7 +208,7 @@ def jobs(request: Request, scene_id: str):
                 decode(r, "scope")
                 for r in rows(
                     cx,
-                    "SELECT * FROM job WHERE scene_version_id=? ORDER BY job_id",
+                    "SELECT * FROM visible_job WHERE scene_version_id=? ORDER BY job_id",
                     scene_id,
                 )
             ]
@@ -522,7 +522,9 @@ def tasks(request: Request, job_id: str):
             "items": [
                 decode(r, "radio", "capture", "quality_policy", "install")
                 for r in rows(
-                    cx, "SELECT * FROM task WHERE job_id=? ORDER BY task_id", job_id
+                    cx,
+                    "SELECT * FROM visible_task WHERE job_id=? ORDER BY task_id",
+                    job_id,
                 )
             ]
         }
@@ -640,7 +642,7 @@ def plans(request: Request, task_id: str):
                 decode(r, "inputs")
                 for r in rows(
                     cx,
-                    "SELECT * FROM plan_version WHERE task_id=? ORDER BY revision_no DESC",
+                    "SELECT * FROM visible_plan_version WHERE task_id=? ORDER BY revision_no DESC",
                     task_id,
                 )
             ]

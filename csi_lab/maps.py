@@ -18,7 +18,7 @@ def _layout(cx, plan_id, task):
         """SELECT p.ordinal,p.station_id,p.required,r.role,l.location_id,
                   l.code,l.x,l.y,l.z,l.reference
            FROM plan_station p JOIN station_rx r USING(plan_version_id,station_id)
-           JOIN location l USING(location_id)
+           JOIN visible_location l USING(location_id)
            WHERE p.plan_version_id=? ORDER BY p.ordinal,r.role""",
         (plan_id,),
     ):
@@ -51,8 +51,8 @@ def _progress(cx, plan_id):
                   max(r.state IN ('settling','arming','recording','draining','finalizing')) AS running,
                   max(g.status='accepted') AS done,
                   max(g.status='pending_review') AS pending
-           FROM plan_station p JOIN station s USING(station_id)
-           LEFT JOIN run r USING(station_id) LEFT JOIN package g USING(run_id)
+           FROM plan_station p JOIN visible_station s USING(station_id)
+           LEFT JOIN visible_run r USING(station_id) LEFT JOIN visible_package g USING(run_id)
            WHERE p.plan_version_id=? GROUP BY p.ordinal""",
         (plan_id,),
     ):

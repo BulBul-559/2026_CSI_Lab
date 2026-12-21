@@ -88,7 +88,7 @@ def validate_plan(cx, q):
 def latest(cx, station):
     return one(
         cx,
-        """SELECT package_id FROM package JOIN run USING(run_id) WHERE station_id=?
+        """SELECT package_id FROM visible_package JOIN visible_run USING(run_id) WHERE station_id=?
            ORDER BY package_id DESC LIMIT 1""",
         station,
     )
@@ -100,7 +100,7 @@ def check_line(cx, store, q, line):
     last = latest(cx, line["station_id"])
     prev = one(
         cx,
-        """SELECT p.package_id FROM queue_attempt a JOIN package p USING(run_id)
+        """SELECT p.package_id FROM queue_attempt a JOIN visible_package p USING(run_id)
         WHERE a.line_id=? ORDER BY a.attempt_id DESC LIMIT 1""",
         line["line_id"],
     )
@@ -239,7 +239,7 @@ def active(cx):
 def finish(cx, q, a, why=None):
     r = one(
         cx,
-        """SELECT r.state,r.failure,p.status FROM run r LEFT JOIN package p USING(run_id) WHERE r.run_id=?""",
+        """SELECT r.state,r.failure,p.status FROM visible_run r LEFT JOIN visible_package p USING(run_id) WHERE r.run_id=?""",
         a["run_id"],
     )
     done = r and r["state"] == "completed"
@@ -293,7 +293,7 @@ def reviewed(cx, key, decision):
     line = one(
         cx,
         """SELECT l.* FROM queue_line l JOIN queue_attempt a USING(line_id)
-        JOIN package p USING(run_id) WHERE p.package_id=? AND a.ended_at IS NOT NULL AND
+        JOIN visible_package p USING(run_id) WHERE p.package_id=? AND a.ended_at IS NOT NULL AND
         a.attempt_id=(SELECT max(attempt_id) FROM queue_attempt WHERE line_id=l.line_id)""",
         key,
     )
@@ -396,7 +396,7 @@ def drive(cx, store, key):
 
 
 def recover(cx):
-    for row in rows(cx, "SELECT queue_id FROM queue WHERE owner IS NOT NULL"):
+    for row in rows(cx, "SELECT queue_id FROM visible_queue WHERE owner IS NOT NULL"):
         q = get(cx, row["queue_id"])
         a = active(cx)
         if a:
