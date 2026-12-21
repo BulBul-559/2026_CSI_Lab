@@ -248,100 +248,130 @@ def reviews(request: Request, key: str):
         return {"items": items}
 
 
+def verify_package(cx, store, key):
+    pkg = package_info(cx, key)
+    require(pkg["manifest_asset_id"], 409, "NOT_SEALED", "尚未封存")
+    try:
+        load(store, find(cx, "asset", pkg["manifest_asset_id"]))
+        index_for(store, cx, key)
+        for item in pkg["items"]:
+            require(
+                len(read_lane(store, chunks(cx, item["item_id"])))
+                == item["record_count"],
+                409,
+                "CORRUPT",
+                "归档计数不符",
+            )
+    except (ValueError, OSError) as exc:
+        raise Problem(409, "CORRUPT", "原始档案校验失败，无法通过审核") from exc
+
+
+def decide(cx, who, key, data, pkg):
+    require(
+        pkg["status"] in ("pending_review", "accepted", "rejected"),
+        409,
+        "NOT_REVIEWABLE",
+        "只有完整封存的组可复核",
+    )
+    prior = one(
+        cx,
+        "SELECT * FROM review WHERE package_id=? ORDER BY revision_no DESC LIMIT 1",
+        key,
+    )
+    require(
+        (prior and prior["review_id"]) == data.prior_review_id,
+        409,
+        "REVIEW_CHANGED",
+        "请引用最新审核记录",
+    )
+    require(
+        data.reason.strip() or (not prior and data.decision == "accepted"),
+        422,
+        "MISSING_REASON",
+        "拒收和修订须说明原因",
+    )
+    require(
+        {i["item_id"] for i in pkg["items"]} == set(data.evidence),
+        422,
+        "BAD_EVIDENCE",
+        "请为组内每路提供判断依据",
+    )
+    rid = uid()
+    cx.execute(
+        "INSERT INTO review VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            rid,
+            key,
+            prior["revision_no"] + 1 if prior else 1,
+            data.prior_review_id,
+            who["operator_id"],
+            who["client_id"],
+            data.decision,
+            data.reason,
+            encode(data.evidence),
+            now(),
+        ),
+    )
+    quality_ids = dict(
+        cx.execute(
+            """SELECT q.item_id,q.quality_id FROM quality q JOIN item i USING(item_id)
+    WHERE i.package_id=? ORDER BY q.quality_id""",
+            (key,),
+        )
+    )
+    require(
+        data.quality_ids is None or quality_ids == data.quality_ids,
+        409,
+        "QUALITY_CHANGED",
+        "请刷新核对质检结果",
+    )
+    for item_id, qid in quality_ids.items():
+        cx.execute("INSERT INTO review_quality VALUES(?,?,?)", (rid, item_id, qid))
+    cx.execute(
+        "UPDATE station SET version=version+1,updated_at=? WHERE station_id=?",
+        (now(), pkg["station_id"]),
+    )
+    cx.execute(
+        "UPDATE package SET status=?,version=version+1 WHERE package_id=?",
+        (data.decision, key),
+    )
+    return Change("package.reviewed", key, {"review_id": rid, **package_info(cx, key)})
+
+
 @router.post("/packages/{key}/reviews")
 def review(request: Request, key: str, data: Decision):
     if data.decision == "accepted":
         store = request.app.state.store
         with read(request) as (cx, _):
-            pkg = package_info(cx, key)
-            require(pkg["manifest_asset_id"], 409, "NOT_SEALED", "尚未封存")
-            try:
-                load(store, find(cx, "asset", pkg["manifest_asset_id"]))
-                index_for(store, cx, key)
-                for item in pkg["items"]:
-                    require(
-                        len(read_lane(store, chunks(cx, item["item_id"])))
-                        == item["record_count"],
-                        409,
-                        "CORRUPT",
-                        "归档计数不符",
-                    )
-            except (ValueError, OSError) as exc:
-                raise Problem(409, "CORRUPT", "原始档案校验失败，无法通过审核") from exc
+            verify_package(cx, store, key)
 
     def apply(cx, who):
         pkg = package_info(cx, key)
         match(request, pkg)
-        require(
-            pkg["status"] in ("pending_review", "accepted", "rejected"),
-            409,
-            "NOT_REVIEWABLE",
-            "只有完整封存的组可复核",
-        )
-        prior = one(
+        from . import joint
+
+        owning = one(
             cx,
-            "SELECT * FROM review WHERE package_id=? ORDER BY revision_no DESC LIMIT 1",
+            """SELECT q.* FROM queue q JOIN queue_line l USING(queue_id)
+            JOIN queue_attempt a USING(line_id) JOIN package p USING(run_id)
+            WHERE p.package_id=? AND q.owner IS NOT NULL""",
             key,
         )
         require(
-            (prior and prior["review_id"]) == data.prior_review_id,
-            409,
-            "REVIEW_CHANGED",
-            "请引用最新审核记录",
-        )
-        require(
-            data.reason.strip() or (not prior and data.decision == "accepted"),
-            422,
-            "MISSING_REASON",
-            "拒收和修订须说明原因",
-        )
-        require(
-            {i["item_id"] for i in pkg["items"]} == set(data.evidence),
-            422,
-            "BAD_EVIDENCE",
-            "请为组内每路提供判断依据",
-        )
-        rid = uid()
-        cx.execute(
-            "INSERT INTO review VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (
-                rid,
-                key,
-                prior["revision_no"] + 1 if prior else 1,
-                data.prior_review_id,
-                who["operator_id"],
-                who["client_id"],
-                data.decision,
-                data.reason,
-                encode(data.evidence),
-                now(),
+            not owning
+            or (
+                owning["state"] == "review"
+                and owning["client_id"] == who["client_id"]
+                and owning["actor"] == who["operator_id"]
             ),
-        )
-        quality_ids = dict(
-            cx.execute(
-                """SELECT q.item_id,q.quality_id FROM quality q JOIN item i USING(item_id)
-        WHERE i.package_id=? ORDER BY q.quality_id""",
-                (key,),
-            )
-        )
-        require(
-            data.quality_ids is None or quality_ids == data.quality_ids,
             409,
-            "QUALITY_CHANGED",
-            "请刷新核对质检结果",
+            "QUEUE_BUSY",
+            "请在持有执行权的终端复核本站",
         )
-        for item_id, qid in quality_ids.items():
-            cx.execute("INSERT INTO review_quality VALUES(?,?,?)", (rid, item_id, qid))
-        cx.execute(
-            "UPDATE station SET version=version+1,updated_at=? WHERE station_id=?",
-            (now(), pkg["station_id"]),
-        )
-        cx.execute(
-            "UPDATE package SET status=?,version=version+1 WHERE package_id=?",
-            (data.decision, key),
-        )
-        return Change(
-            "package.reviewed", key, {"review_id": rid, **package_info(cx, key)}
-        )
+        result = decide(cx, who, key, data, pkg)
+        queued = joint.reviewed(cx, key, data.decision)
+        if queued:
+            joint.after_review(cx, queued)
+        return result
 
     return command(request, data, apply)

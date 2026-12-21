@@ -19,6 +19,7 @@ from . import (
     checks,
     control,
     datasets,
+    joint,
     management,
     nodes,
     packages,
@@ -26,6 +27,7 @@ from . import (
     plots,
     projects,
     publisher,
+    queues,
     radio,
     recording,
     removal,
@@ -89,6 +91,8 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
         try:
             radio.seed(store)
             archive.recover(store)
+            with store.transaction(True) as cx:
+                joint.recover(cx)
             removal.cleanup(store)
             manager = Coordinator(store)
             exports = publisher.Publisher(store)
@@ -218,6 +222,7 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
         management,
         scenes,
         plans,
+        queues,
         radio,
         recording,
         revisions,

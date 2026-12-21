@@ -81,6 +81,8 @@ class Plan:
         # Sessions and node command numbers are protocol cursors. Preserve them
         # even when a task is gone, but never detach an active session.
         tasks = self.ids["task"] if parent else [self.station["task_id"]]
+        if one(cx, f"SELECT 1 FROM queue_line WHERE task_id IN {IDS}", encode(tasks)):
+            self.blocked = "联合采集队列仍引用该任务，请先处理队列"
         if one(
             cx,
             f"""SELECT 1 FROM session WHERE task_id IN {IDS} AND state IN ('ready','configuring','stopping')

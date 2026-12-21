@@ -83,6 +83,7 @@ class Presence(Body):
 
 
 class Scan(Body):
+    queue_protocol: Literal[1] | None = None
     trial_protocol: Literal[1] | None = None
     presence: list[Presence] | None = Field(default=None, max_length=3)
     refresh_id: Label | None = None
@@ -278,6 +279,7 @@ def hello(request: Request, data: Hello):
             "accept_scan": True,
             "accept_presence": True,
             "board_info": 1,
+            "queue_protocol": 1,
             "heartbeat_ms": 1000,
             "lease_ms": LEASE,
             "protocol": 1,
@@ -307,6 +309,7 @@ def exchange(request: Request, data: Ping):
             latest = [b.model_dump() for b in boards]
             register_identities(cx, latest)
             caps["trial_protocol"] = data.scan.trial_protocol
+            caps["queue_protocol"] = data.scan.queue_protocol
             if stable_links(latest) != stable_links(caps["devices"]):
                 caps["route_revision"] = caps.get("route_revision", 0) + 1
                 caps.pop("checks", None)

@@ -371,7 +371,7 @@ class Agent:
             self.upload = None
             self.active_run = c["run_id"]
             evidence["boards"] = self.driver.configure(
-                p, observation=kind == "configure"
+                p, observation=kind == "configure" and not p.get("queue_line_id")
             )
             self.preview = Preview(self, c)
             evidence["state"] = "configured" if kind == "configure" else "prepared"
@@ -429,7 +429,10 @@ class Agent:
             self.preview = None
             self.upload = None
             self.active_run = None
-            self.driver.close()
+            if p.get("queue_line_id"):
+                self.driver.release_trial(p)
+            else:
+                self.driver.close()
             evidence["state"] = "drained" if kind == "drain" else "aborted"
         elif kind == "stop":
             self.close()
@@ -514,6 +517,8 @@ class Agent:
                             if info.get("board_info") == 1 and not self.allowed:
                                 self.describe(latest)
                                 latest["trial_protocol"] = 1
+                                if info.get("queue_protocol") == 1:
+                                    latest["queue_protocol"] = 1
                             self.driver.set_inventory(latest["devices"])
                             self.scan = latest
                             next_scan = time.monotonic() + 2

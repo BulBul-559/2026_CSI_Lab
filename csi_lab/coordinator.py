@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 
-from . import checks, control
+from . import checks, control, joint, joint_lock
 from .archive import seal
 from .capacity import CACHE_TARGET, cache_duration_ms, cache_slots, drain_timeout_ms
 from .http import Problem
@@ -160,6 +160,12 @@ class Coordinator:
         self.marker = None
 
     def tick(self):
+        with self.store.transaction() as cx:
+            owner = joint_lock.holder(cx)
+        if owner:
+            with self.store.transaction(True) as cx:
+                if joint_lock.holder(cx) == owner:
+                    joint.drive(cx, self.store, owner["queue_id"])
         with self.store.transaction() as cx:
             s = control.current(cx)
             unfinished = one(cx, "SELECT run_id FROM run WHERE state='finalizing'")

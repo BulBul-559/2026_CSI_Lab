@@ -300,6 +300,65 @@ def verify(hub, result, opts):
     }
 
 
+def visit(hub, opts, out):
+    """Use the joint workflow with planned test coordinates, without issuing reviews."""
+    from test_joint import save, six
+
+    base, scope = six(hub, points=1)
+    path = save(hub, base, {**scope, "review": "visit"})
+    q = checked(hub.get(path))
+    ro = checked(hub.get(path + "/inspect"))
+    if not ro["can_start"]:
+        raise RuntimeError(ro["lines"][0]["items"])
+    token = uid()
+    write(
+        hub,
+        path + "/start",
+        {
+            "token": token,
+            "visit_id": ro["visit_id"],
+            "fingerprint": ro["fingerprint"],
+            "arrival": {
+                "confirmed": True,
+                "tx": {"source": "planned"},
+                "rx": [{"role": r, "source": "planned"} for r in ("A", "B")],
+            },
+        },
+        q["version"],
+    )
+    start = last = time.monotonic()
+    while time.monotonic() - start < 210:
+        q = checked(hub.get(path))
+        if q["state"] != "running":
+            break
+        if time.monotonic() - last > 3:
+            write(hub, path + "/lease", {"token": token})
+            last = time.monotonic()
+        time.sleep(0.25)
+    out["attempts"] = checked(hub.get(path + "/attempts"))["items"]
+    if q["state"] != "review" or q["pending"] != 6:
+        raise RuntimeError((q["state"], q["fault"]))
+    write(hub, path + "/pause", {"token": token})
+    wait(hub, path, lambda x: not x["held"])
+    result = out["verified"] = []
+    for l in q["visits"][0]["lines"]:
+        rec = checked(hub.get("runs/" + l["run_id"]))
+        trace = checked(hub.get("runs/" + l["run_id"] + "/trace"))
+        if (
+            trace["station_id"] != l["station_id"]
+            or trace["queue"]["line_id"] != l["line_id"]
+        ):
+            raise RuntimeError("队列明细归属不符")
+        result.append(
+            {
+                **verify(hub, rec, opts),
+                "trace": trace["trace_id"],
+                "channel": trace["config"]["channel"],
+                "mode": trace["config"]["mode_id"],
+            }
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hardware", action="store_true", required=True)
@@ -313,7 +372,18 @@ def main():
     parser.add_argument("--count", type=int, choices=[100, 1024], default=100)
     parser.add_argument("--trial", action="store_true")
     parser.add_argument("--capture", action="store_true")
+    parser.add_argument(
+        "--visit", action="store_true", help="一次到访，六个配置各录 100 对，集中待审"
+    )
     opts = parser.parse_args()
+    if opts.visit and (
+        opts.rx == "single"
+        or opts.count != 100
+        or opts.period != 10
+        or opts.trial
+        or opts.capture
+    ):
+        parser.error("--visit 使用双接收、100 对、10 ms 的独立队列")
     if opts.path == "air" and opts.rx != "wired":
         parser.error("无线发射必须走 USB 接收桥")
     root = Path(__file__).resolve().parents[1] / "lab-backups" / "bench" / uid()
@@ -326,7 +396,10 @@ def main():
             hub = stack.enter_context(client(create_app(root, code)))
             auth(hub, code)
             ids = start(stack, hub, opts)
-            run(hub, config(opts, ids), opts, out)
+            if opts.visit:
+                visit(hub, opts, out)
+            else:
+                run(hub, config(opts, ids), opts, out)
         print(
             out.get("boards"),
             out.get("verified"),

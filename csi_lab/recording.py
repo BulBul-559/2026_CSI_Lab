@@ -6,7 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Query, Request
 from pydantic import Field
 
-from . import tracing
+from . import joint_lock, tracing
 from .geometry import XYZ
 from .http import Body, Change, Label, command, find, match, read, require
 from .inventory import compatible
@@ -108,7 +108,7 @@ def placement(actual, planned):
     }
 
 
-def checked_station(cx, key, plan_id, session_id, generation):
+def checked_station(cx, key, plan_id, session_id, generation, attempt_id=None):
     station = station_info(cx, key)
     require(
         station["plan_version_id"] == plan_id and not station["skip_reason"],
@@ -132,15 +132,13 @@ def checked_station(cx, key, plan_id, session_id, generation):
         "SESSION_CHANGED",
         "请核对当前会话、设备与任务",
     )
-    require(
-        not pending(cx), 409, "REVIEW_REQUIRED", "请先复核上一组", packages=pending(cx)
-    )
+    joint_lock.allow(cx, session_id, key, plan_id, pending(cx), attempt_id)
     return station, task, session
 
 
-def check(cx, key, data):
+def check(cx, key, data, attempt_id=None):
     station, task, session = checked_station(
-        cx, key, data.plan_version_id, data.session_id, data.generation
+        cx, key, data.plan_version_id, data.session_id, data.generation, attempt_id
     )
     current = active_run(cx)
     require(
@@ -206,37 +204,42 @@ def preflight(request: Request, key: str, data: Admission):
         return check(cx, key, data)
 
 
+def create_run(cx, who, key, data, result):
+    run = uid()
+    stamp = now()
+    cx.execute(
+        """INSERT INTO run(run_id,session_id,plan_version_id,station_id,operator_id,client_id,state,arrival,
+        settle_ms,target_count,previous_package_id,reason,created_at,updated_at) VALUES (?,?,?,?,?,?,'settling',?,?,?,?,?,?,?)""",
+        (
+            run,
+            data.session_id,
+            data.plan_version_id,
+            key,
+            who["operator_id"],
+            who["client_id"],
+            encode(result["arrival"]),
+            data.capture.settle_ms,
+            data.capture.target_count,
+            data.previous_package_id,
+            data.reason,
+            stamp,
+            stamp,
+        ),
+    )
+    cx.execute(
+        "UPDATE station SET version=version+1,updated_at=? WHERE station_id=?",
+        (stamp, key),
+    )
+    tracing.start(cx, run)
+    return run
+
+
 @router.post("/stations/{key}/runs")
 def start(request: Request, key: str, data: Admission):
     def apply(cx, who):
         result = check(cx, key, data)
         match(request, result)
-        run = uid()
-        stamp = now()
-        cx.execute(
-            """INSERT INTO run(run_id,session_id,plan_version_id,station_id,operator_id,client_id,state,arrival,
-            settle_ms,target_count,previous_package_id,reason,created_at,updated_at) VALUES (?,?,?,?,?,?,'settling',?,?,?,?,?,?,?)""",
-            (
-                run,
-                data.session_id,
-                data.plan_version_id,
-                key,
-                who["operator_id"],
-                who["client_id"],
-                encode(result["arrival"]),
-                data.capture.settle_ms,
-                data.capture.target_count,
-                data.previous_package_id,
-                data.reason,
-                stamp,
-                stamp,
-            ),
-        )
-        cx.execute(
-            "UPDATE station SET version=version+1,updated_at=? WHERE station_id=?",
-            (stamp, key),
-        )
-        tracing.start(cx, run)
+        run = create_run(cx, who, key, data, result)
         return Change("run.created", run, run_info(cx, run), 202)
 
     return command(request, data, apply)
@@ -264,8 +267,14 @@ def progress(cx, key, expected, state, **values):
 def release(cx, key, generation):
     """Caller has verified all prepared replies. Outbound listen commands share this transaction."""
     run = find(cx, "run", key)
+    attempt = one(cx, "SELECT attempt_id FROM queue_attempt WHERE run_id=?", key)
     station, task, _ = checked_station(
-        cx, run["station_id"], run["plan_version_id"], run["session_id"], generation
+        cx,
+        run["station_id"],
+        run["plan_version_id"],
+        run["session_id"],
+        generation,
+        attempt and attempt["attempt_id"],
     )
     require(run["frame_epoch"], 409, "BAD_EPOCH", "缺少正式发射标识")
     progress(cx, key, {"arming"}, "recording")

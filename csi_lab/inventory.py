@@ -91,6 +91,7 @@ def directory(cx, epoch):
                 b["identity_conflict"] = True
         n["driver"] = caps.get("driver")
         n["trial_protocol"] = caps.get("trial_protocol")
+        n["queue_protocol"] = caps.get("queue_protocol")
         n["telemetry"] = caps.get("telemetry", {})
         n["scanned_at"] = caps.get("scanned_at")
         n["ethernet"] = caps.get("ethernet")
@@ -472,6 +473,7 @@ def resolve(cx, inventory, spec, preferred_nodes=()):
         "route_revision": n["route_revision"],
         "registration_id": n["registration_id"],
         "trial_protocol": n["trial_protocol"],
+        "queue_protocol": n["queue_protocol"],
         "device_id": dev["device_id"],
         "node_id": n["node_id"],
         "node_instance_id": n["node_instance_id"],

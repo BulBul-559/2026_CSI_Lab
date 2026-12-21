@@ -60,6 +60,12 @@ def report(cx, key):
         key,
     )
     require(result, 404, "TRACE_UNAVAILABLE", "此轮录制没有计时记录")
+    result["queue"] = one(
+        cx,
+        """SELECT queue_id,visit_id,line_id,attempt_id FROM queue_attempt
+        JOIN queue_line USING(line_id) WHERE run_id=?""",
+        key,
+    )
     result["config"] = json.loads(result["config"])
     result["devices"] = {
         d["role"]: json.loads(d["mapping"])

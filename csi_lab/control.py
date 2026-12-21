@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Request
 
-from . import wiring
+from . import joint_lock, wiring
 from .http import Body, Change, Label, command, find, match, read, require
 from .inventory import LEASE, bind_paths, owners, stable_links
 from .plans import detail_task, editable
@@ -162,6 +162,7 @@ def queue(cx, s, kind, run=None, stage="", ttl=15000, required_slots=None):
     mapping = devices(cx, s)
     radio = json.loads(s["config"])
     view = run_info(cx, run["run_id"]) if run else None
+    item = joint_lock.association(cx, s["session_id"])
     check_count = (
         detail_task(cx, s["task_id"])["capture"]["target_count"]
         if kind == "configure" and s["task_id"]
@@ -188,6 +189,8 @@ def queue(cx, s, kind, run=None, stage="", ttl=15000, required_slots=None):
             "frame_epoch": view["frame_epoch"] if view else s["frame_epoch"],
             "generation": s["generation"],
         }
+        if item:
+            payload["queue_line_id"] = item["line_id"]
         if kind.startswith("trial_"):
             payload.update(
                 target_count=TARGET,
@@ -290,7 +293,8 @@ def preflight(request: Request, data: Open):
         return preset(cx, data, request.app.state.store.epoch)
 
 
-def reserve(cx, who, hub, data, profile, *, trial=False):
+def reserve(cx, who, hub, data, profile, *, trial=False, queue_id=None):
+    joint_lock.guard(cx, queue_id)
     require(
         not current(cx) and not active_run(cx), 409, "SESSION_BUSY", "请先停止当前会话"
     )
@@ -364,6 +368,12 @@ def info(request: Request, key: str):
 def update(request: Request, key: str, data: Lease):
     def apply(cx, who):
         s = find(cx, "session", key)
+        require(
+            not joint_lock.association(cx, key),
+            409,
+            "QUEUE_BUSY",
+            "联合采集会话由队列统一管理",
+        )
         require(
             not one(cx, "SELECT 1 FROM device_check WHERE session_id=?", key),
             409,
