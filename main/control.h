@@ -1,5 +1,6 @@
 // ESP-NOW encrypted unicast only. The broadcast probes carry no control data.
 #include "lab_keys.h"
+#include "frame_cache.h"
 typedef struct {
     uint32_t magic, op, epoch, ch, mode, period;
 } control_t;
@@ -11,16 +12,51 @@ typedef struct {
     frame_t frame;
 } cache_reply_t;
 static QueueHandle_t answers;
-static frame_t *cache[128];
-static unsigned capacity,used;
 static int recorder=-1;
 static int64_t deadline;
 static atomic_int asking=-1;
+static void touch_cache(void){
+    // Abandoned ARM still recovers quickly on CH11. Once recording starts,
+    // retain data while the relay finishes a 122.8 s burst or drains its peer.
+    deadline=esp_timer_get_time()+(used ? 180000000LL : 30000000LL);
+}
 static void release_cache(void){
-    while(capacity)free(cache[--capacity]);
-    used=0;recorder=-1;
+    recorder=-1;
+    release_frame_cache();
 }
 static const uint8_t *address(int n){return n==0?external0:macs[n];}
+
+// Independent of the measurement epoch. Never arm, drain or retune for presence.
+enum { ANNOUNCE=6, PRESENCE_QUERY=7, PRESENCE_REPLY=8 };
+static atomic_uint last_beat[3], echoed[3];
+static int64_t next_beat;
+static bool idle_radio(void){
+    return !ready && !until && source<0 && owner<0 && recorder<0 && target<0;
+}
+static void send_presence(int peer,unsigned op,unsigned nonce){
+    control_t m={0x354c5443,op,nonce,0,0,0};
+    esp_now_send(address(peer),(uint8_t*)&m,sizeof(m));
+}
+static esp_err_t presence(int peer,unsigned nonce,char *out){
+    if(peer<0||peer>2||peer==id)return ESP_ERR_INVALID_ARG;
+    if(!idle_radio())return ESP_ERR_INVALID_STATE;
+    unsigned ack=0;
+    if(nonce){
+        echoed[peer]=0;
+        for(int attempt=0;attempt<2&&!ack;attempt++){
+            send_presence(peer,PRESENCE_QUERY,nonce);
+            int64_t stop=esp_timer_get_time()+80000;
+            while(esp_timer_get_time()<stop){
+                if(echoed[peer]==nonce){ack=nonce;break;}
+                vTaskDelay(1);
+            }
+        }
+    }
+    unsigned beat=last_beat[peer];
+    unsigned age=(unsigned)(esp_timer_get_time()/1000)-beat;
+    sprintf(out,"@PRES %d %u %d",peer,ack,beat&&age<60000?(int)age:-1);
+    return ESP_OK;
+}
 
 static void on_control(const esp_now_recv_info_t *info,const uint8_t *data,int len){
     if(!info||memcmp(info->des_addr,address(id),6))return;
@@ -33,13 +69,16 @@ static void on_control(const esp_now_recv_info_t *info,const uint8_t *data,int l
         if(i==id||memcmp(info->src_addr,address(i),6))continue;
         control_t msg;
         memcpy(&msg,data,sizeof(msg));
-        if(msg.magic!=0x354c5443||msg.op>5||!msg.epoch)return;
+        if(msg.magic!=0x354c5443||msg.op>PRESENCE_REPLY||!msg.epoch)return;
+        if(msg.op==ANNOUNCE){last_beat[i]=(unsigned)(esp_timer_get_time()/1000);return;}
+        if(msg.op==PRESENCE_REPLY){echoed[i]=msg.epoch;return;}
         msg.op|=(uint32_t)i<<8;
         xQueueSend(controls,&msg,0);
         break;
     }
 }
 static void init_control(void){
+    init_frame_cache();
     answers=xQueueCreate(2,sizeof(cache_reply_t));assert(answers);
     controls=xQueueCreate(8,sizeof(control_t));assert(controls);
     ESP_ERROR_CHECK(esp_now_set_pmk(pmk));
@@ -53,6 +92,7 @@ static void init_control(void){
     ESP_ERROR_CHECK(esp_now_register_recv_cb(on_control));
 }
 static void home(void){
+    next_beat=esp_timer_get_time()+350000+id*290000;
     release_cache();
     until=0;ready=false;owner=-1;source=-1;
     if(esp_timer_is_active(timer))esp_timer_stop(timer);
@@ -69,23 +109,34 @@ static void service_control(void){
     if(recorder>=0&&esp_timer_get_time()>deadline)home();
     if(owner>=0&&!until)home();
     control_t m;
-    if(!xQueueReceive(controls,&m,0))return;
+    if(!xQueueReceive(controls,&m,0)){
+        int64_t now=esp_timer_get_time();
+        if(idle_radio()&&now>=next_beat){
+            next_beat=now+1900000+id*37000;
+            for(int i=0;i<3;i++)if(i!=id)send_presence(i,ANNOUNCE,(unsigned)now|1);
+        }
+        return;
+    }
     int sender=m.op>>8,op=m.op&255;
+    if(op==PRESENCE_QUERY){
+        if(idle_radio())send_presence(sender,PRESENCE_REPLY,m.epoch);
+        return;
+    }
     if(op==3&&id<2&&source<0&&m.mode<18&&m.period>=500&&m.period<=100000){
         if(setup(sender,m.ch&255,m.mode,(m.ch>>8)&1,m.period,m.epoch)){home();return;}
-        while(capacity<128&&esp_get_free_heap_size()>24576){
-            frame_t *slot=calloc(1,sizeof(frame_t));
-            if(!slot)break;
-            cache[capacity++]=slot;
-        }
-        recorder=sender;deadline=esp_timer_get_time()+30000000;
+        reserve_frame_cache();
+        recorder=sender;
+        touch_cache();
         return;
     }
     if(op==4&&sender==recorder&&m.epoch==gen){
-        if(m.ch==65534)used=0;
-        deadline=esp_timer_get_time()+30000000;
+        if(m.ch==CACHE_CLEAR)used=0;
+        touch_cache();
         cache_reply_t ans={.magic=0x35584951,.epoch=m.epoch,.index=m.ch,.count=used,.bytes=capacity};
-        if(m.ch<used)ans.frame=*cache[m.ch];
+        if(m.ch<used&&!read_frame(m.ch,&ans.frame)){
+            // Old and new relays both reject invalid lengths before encoding.
+            ans.frame.len=UINT16_MAX;
+        }
         esp_now_send(address(sender),(uint8_t*)&ans,sizeof(ans));
         return;
     }

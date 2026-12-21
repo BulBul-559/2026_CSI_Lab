@@ -54,6 +54,7 @@ static void receive(void *ctx,wifi_csi_info_t *c){
     }
 }
 static void sent(const esp_now_send_info_t *info,esp_now_send_status_t status){
+    if(!info||!info->des_addr||memcmp(info->des_addr,bc,6))return;
     if(status==ESP_NOW_SEND_SUCCESS)ok++;else fail++;
     busy=false;
 }
@@ -131,7 +132,9 @@ static void command(char *line){
     esp_err_t rc=ESP_OK;
     static char out[1250];
     out[0]=0;
-    if(sscanf(line,"ARM %d %d %d %d %d %u",&src,&ch,&mode,&force,&interval,&epoch)==6){
+    if(sscanf(line,"PRES %d %u",&src,&epoch)==2){
+        rc=presence(src,epoch,out);
+    }else if(sscanf(line,"ARM %d %d %d %d %d %u",&src,&ch,&mode,&force,&interval,&epoch)==6){
         rc=cache_control(src,(control_t){0,3,epoch,(unsigned)ch|((unsigned)force<<8),mode,interval},out);
     }else if(sscanf(line,"PULL %d %u %u",&src,&epoch,&ms)==3){
         rc=cache_control(src,(control_t){0,4,epoch,ms,0,0},out);
@@ -148,6 +151,8 @@ static void command(char *line){
     }else if(!strcmp(line,"HOME")){
         home();target=-1;
     }else if(sscanf(line,"CFG %d %d %d %d %d %u",&src,&ch,&mode,&force,&interval,&epoch)==6){
+        // A wired reconfiguration supersedes any previous wireless recording.
+        if(recorder>=0)home();
         until=0;ready=false;owner=-1;
         rc=setup(src,ch,mode,force,interval,epoch);
         ready=rc==ESP_OK;
@@ -211,7 +216,7 @@ void app_main(void){
         frame_t frame;
         if(xQueueReceive(queue,&frame,pdMS_TO_TICKS(2))){
             if(recorder>=0){
-                if(used<capacity&&frame.epoch==gen&&!frame.bad)*cache[used++]=frame;
+                if(frame.epoch==gen&&store_frame(&frame))touch_cache();
                 continue;
             }
             int n=offsetof(frame_t,buf)+frame.len;
