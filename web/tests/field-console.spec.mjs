@@ -356,6 +356,51 @@ test("弱网、后台与实测位置变化撤销未提交的到位确认", async
   expect(starts).toEqual([]);
 });
 
+test("手机集中复核区分全组并集和正式配对窗口的缺号", async ({ page }, info) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(60000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { queue } = await publish(page, 1, false, 0);
+  const { queue_id } = await queue({ review: "visit" });
+  // Reproduce the desk trial where B saw every sequence and A missed 72.
+  await page.route("**/api/v1/packages/*/quality", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.sequence_gaps = 0;
+    json.window_continuity = {
+      selected: 100,
+      first_seq: 5,
+      last_seq: 176,
+      missing: 72,
+      jumps: 37,
+      missing_only: { A: 72, B: 0 },
+      missing_all: 0,
+      max_gap_us: 70001,
+    };
+    await route.fulfill({ response, json });
+  });
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await page.goto("/#queue/" + queue_id);
+  await button("核验本站设备").click();
+  await page.getByLabel("已核对全部收发位置").check();
+  await button("确认并开始本站").click();
+  const line = page.locator(".details .continuity");
+  await expect(line).toContainText("缺 72 个序号", { timeout: 25000 });
+  await expect(line).toContainText("仅 A 缺 72");
+  await expect(line).toContainText("仅 B 缺 0");
+  await expect(line).toContainText("70.001 ms");
+  await expect(page.getByLabel("勾选通过")).not.toBeChecked();
+  await line.screenshot({ path: info.outputPath("continuity.png") });
+  await button("查看 Package").click();
+  await button("查看报告").click();
+  await expect(page.getByText(/全组有效序号并集缺口 0/)).toBeVisible();
+  await expect(page.getByText("序号 5 → 176")).toBeVisible();
+  await expect(page.getByLabel("勾选通过")).not.toBeChecked();
+  await page.getByLabel("勾选通过").check();
+  await page.getByRole("button", { name: /通过已选 1 组/ }).click();
+  await expect(page.getByText("1 / 1 组通过")).toBeVisible();
+});
+
 test("队列执行权失效时提示先复核后补采，不自动重启", async ({ page }) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
   await page.setViewportSize({ width: 390, height: 844 });

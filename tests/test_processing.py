@@ -88,6 +88,8 @@ def test_review_quality(hub):
     )
     q = checked(hub.get(path + "/quality"))
     assert q["selected"] == 100 and len(q["items"]) == 2
+    assert q["window_continuity"]["selected"] == 100
+    assert q["window_continuity"]["missing"] == 0
     for report in q["items"]:
         assert report["metrics"]["correlation"]["p05"] == pytest.approx(1)
     bad = hub.post(

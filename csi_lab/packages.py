@@ -6,7 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Query, Request
 
 from .archive import chunks, read_lane
-from .frames import unpack
+from .frames import unpack, window_continuity
 from .http import Body, Change, Label, Problem, command, find, match, read, require
 from .objects import load
 from .store import encode, now, one, rows, uid
@@ -226,6 +226,7 @@ def quality(request: Request, key: str, history: bool = False):
         return {
             "items": reports,
             "sequence_gaps": index["sequence_gaps"],
+            "window_continuity": window_continuity(index),
             "matched": pkg["matched"],
             "selected": index["selected"],
         }

@@ -5,12 +5,14 @@ import { busy } from "./api";
 import type { Group, Decision } from "./useFieldConsole";
 import type { Report } from "./Quality.vue";
 import PacketSummary from "./PacketSummary.vue";
+import WindowContinuity, { type Continuity } from "./WindowContinuity.vue";
 import { sealedCounts } from "./captureCounts";
 
 const props = defineProps<{
   group: Group;
   reports: Report[];
   gaps: number;
+  continuity?: Continuity | null;
   disabled: boolean;
 }>();
 const emit = defineEmits<{ decide: [decision: Decision]; detail: [] }>();
@@ -78,7 +80,10 @@ function decide(decision: Decision["decision"]) {
     </div>
     <PacketSummary :stats="counts" />
     <p v-if="group.failure" class="warning">{{ group.failure }}</p>
-    <p v-if="gaps" class="warning">全组序号缺口 {{ gaps }}，请核对报告。</p>
+    <WindowContinuity :summary="continuity" />
+    <p v-if="gaps" class="warning">
+      全组有效序号并集缺口 {{ gaps }}，请核对报告。
+    </p>
     <article v-for="i in lanes" :key="i.item_id" class="receipt">
       <strong>{{ i.role }} 路</strong>
       <span

@@ -10,6 +10,7 @@ import { api, action, busy, error, who, type Site, type XYZ } from "./api";
 import { origin, type Origin, type Target } from "./movement";
 import type { Task, Stop, Device, Mode, Capabilities } from "./planning";
 import type { Report } from "./Quality.vue";
+import type { Continuity } from "./WindowContinuity.vue";
 import type { Note } from "./ReviewTools.vue";
 import { sealedCounts, type ItemCounts } from "./captureCounts";
 
@@ -218,6 +219,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     log = ref<Review[]>([]),
     notes = ref<Note[]>([]),
     reports = ref<Report[]>([]),
+    continuity = ref<Continuity | null>(),
     gaps = ref(0);
   const activeForTask = computed(
     () =>
@@ -266,6 +268,8 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     if (!id) {
       group.value = undefined;
       reports.value = [];
+      continuity.value = undefined;
+      gaps.value = 0;
       log.value = [];
       notes.value = [];
       return;
@@ -281,6 +285,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     group.value = g;
     reports.value = q.items;
     gaps.value = q.sequence_gaps;
+    continuity.value = q.window_continuity;
     log.value = r.items;
     notes.value = a.items;
   }
@@ -668,6 +673,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     log,
     notes,
     reports,
+    continuity,
     gaps,
     activeForTask,
     latest,

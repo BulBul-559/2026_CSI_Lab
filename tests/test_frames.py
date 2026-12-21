@@ -63,11 +63,49 @@ def test_pairing():
     assert result["events"][2]["source_index"] == {"A": 2, "B": 1}
     assert result["excluded"]["A"] == [{"source_index": 3, "reason": "duplicate"}]
     assert result["sequence_gaps"] == 1
+    # 21 is present on A only. The missing union key 24 is outside the window.
+    assert frames.window_continuity(result) == {
+        "selected": 2,
+        "first_seq": 20,
+        "last_seq": 22,
+        "missing": 1,
+        "jumps": 1,
+        "missing_only": {"A": 0, "B": 1},
+        "missing_all": 0,
+        "max_gap_us": 20,
+    }
     lanes["B"][3] = replace(lanes["B"][3], invalid=1)
     assert match(lanes, 3)["matched"] == 2
     lanes["A"][1] = replace(lanes["A"][1], ch=6)
     assert match(lanes)["excluded"]["A"][0]["reason"] == "channel"
     assert match({"A": lanes["A"], "B": []})["matched"] == 0
+
+
+def test_window_continuity():
+    top = 2**32
+    lanes = {
+        r: [sample(i, seq % top, (seq * 10) % top) for i, seq in enumerate(values)]
+        for r, values in {
+            "A": [-3, -1, 2, 4, 10],
+            "B": [-4, -3, -2, -1, 0, 2, 4, 10],
+        }.items()
+    }
+    assert frames.window_continuity(match(lanes, 3)) == {
+        "selected": 3,
+        "first_seq": top - 3,
+        "last_seq": 2,
+        "missing": 3,
+        "jumps": 2,
+        "missing_only": {"A": 2, "B": 0},
+        "missing_all": 1,
+        "max_gap_us": 30,
+    }
+    assert frames.window_continuity(match({"A": lanes["A"]}))["missing_all"] == 1
+    assert frames.window_continuity(match(lanes, 1)) is None
+    assert frames.window_continuity(match({"A": [], "B": []})) is None
+    continuous = match({"B": [sample(0, 1), sample(1, 2), sample(2, 10)]})
+    assert continuous["sequence_gaps"] == 7
+    assert frames.window_continuity(continuous)["missing"] == 0
 
 
 def test_rollover():

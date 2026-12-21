@@ -2,6 +2,7 @@
 
 from base64 import b64decode, b64encode
 from dataclasses import dataclass
+from itertools import pairwise
 from struct import Struct
 
 HEADER = Struct("<4sHHI")
@@ -150,6 +151,39 @@ def unpack(data):
     if pos != len(data):
         raise ValueError("块尾多余字节")
     return frames
+
+
+def window_continuity(index):
+    """Count holes between selected endpoints, keeping the sealed index unchanged."""
+    events = index["events"]
+    selected = [i for i, e in enumerate(events) if e["window_no"]]
+    if len(selected) < 2:
+        return None
+    first, last = selected[0], selected[-1]
+    roles = list(events[first]["source_index"])
+    missing_only = {role: 0 for role in roles}
+    # The union is ordered and unique. Every absent union entry is missing
+    # from all receivers. No need to enumerate the uint32 sequence range.
+    span = ((events[last]["seq"] - events[first]["seq"]) & MASK) + 1
+    missing_all = span - (last - first + 1)
+    for event in events[first + 1 : last]:
+        absent = [role for role, i in event["source_index"].items() if i is None]
+        if len(absent) == 1:
+            missing_only[absent[0]] += 1
+    jumps = longest = 0
+    for a, b in pairwise(selected):
+        jumps += ((events[b]["seq"] - events[a]["seq"]) & MASK) > 1
+        longest = max(longest, (events[b]["tx_us"] - events[a]["tx_us"]) & MASK)
+    return {
+        "selected": len(selected),
+        "first_seq": events[first]["seq"],
+        "last_seq": events[last]["seq"],
+        "missing": span - len(selected),
+        "jumps": jumps,
+        "missing_only": missing_only,
+        "missing_all": missing_all,
+        "max_gap_us": longest,
+    }
 
 
 def index_events(

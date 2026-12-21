@@ -65,6 +65,7 @@ const {
   log,
   notes,
   reports,
+  continuity,
   gaps,
   activeForTask,
   latest,
@@ -590,7 +591,12 @@ function back() {
             class="panelBox report"
             :key="group.package_id"
           >
-            <Quality v-if="reports.length" :reports="reports" :gaps="gaps" />
+            <Quality
+              v-if="reports.length"
+              :reports="reports"
+              :gaps="gaps"
+              :continuity="continuity"
+            />
             <small v-if="counts?.extra"
               >按发射顺序取前 {{ counts.target }}
               {{
@@ -641,6 +647,7 @@ function back() {
             :group="group"
             :reports="reports"
             :gaps="gaps"
+            :continuity="continuity"
             @detail="
               simple = false;
               tabTo('report');

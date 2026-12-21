@@ -33,6 +33,7 @@ import {
 } from "./useFieldConsole";
 import Quality, { type Report } from "./Quality.vue";
 import CaptureReview from "./CaptureReview.vue";
+import WindowContinuity, { type Continuity } from "./WindowContinuity.vue";
 import CaptureProgress from "./CaptureProgress.vue";
 import FieldSettings from "./FieldSettings.vue";
 import MoveGuide from "./MoveGuide.vue";
@@ -72,7 +73,12 @@ type Check = {
     }[];
   }[];
 };
-type RecordView = { g: Group; reports: Report[]; gaps: number };
+type RecordView = {
+  g: Group;
+  reports: Report[];
+  gaps: number;
+  continuity?: Continuity | null;
+};
 const q = shallowRef<Queue>(),
   visitId = ref(""),
   scan = ref<Check>(),
@@ -180,7 +186,12 @@ async function loadRecords(ids: string[]) {
         api<Group>(url),
         api(url + "/quality"),
       ]);
-      fresh[id] = { g, reports: quality.items, gaps: quality.sequence_gaps };
+      fresh[id] = {
+        g,
+        reports: quality.items,
+        gaps: quality.sequence_gaps,
+        continuity: quality.window_continuity,
+      };
     }),
   );
   return fresh;
@@ -853,6 +864,10 @@ function groupStatus(l: Line) {
             v-if="l.package_id && l.state === 'review' && records[l.package_id]"
             class="flow details"
           >
+            <WindowContinuity
+              v-if="q.review === 'visit'"
+              :summary="records[l.package_id].continuity"
+            />
             <label v-if="q.review === 'visit' && canReview" class="row"
               ><input
                 type="checkbox"
@@ -897,6 +912,7 @@ function groupStatus(l: Line) {
         :group="current.g"
         :reports="current.reports"
         :gaps="current.gaps"
+        :continuity="current.continuity"
         :disabled="!canReview"
         @detail="report = !report"
         @decide="(d) => submit([show], d)"
@@ -905,6 +921,7 @@ function groupStatus(l: Line) {
         v-if="report || current.g.status !== 'pending_review'"
         :reports="current.reports"
         :gaps="current.gaps"
+        :continuity="current.continuity"
       />
       <Waves
         v-if="current.g.matched"

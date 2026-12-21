@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WindowContinuity, { type Continuity } from "./WindowContinuity.vue";
 type Stats = { median: number; p05: number; std: number };
 export type Report = {
   item_id: string;
@@ -22,7 +23,11 @@ export type Report = {
     end?: { crc_errors: number; drops: number };
   };
 };
-defineProps<{ reports: Report[]; gaps: number }>();
+defineProps<{
+  reports: Report[];
+  gaps: number;
+  continuity?: Continuity | null;
+}>();
 function points(values: number[]) {
   const floor = Math.min(0.99, ...values);
   return values
@@ -40,8 +45,12 @@ const show = (v?: number) => (v == null ? "未知" : v.toFixed(2));
   <div>
     <div class="line">
       <strong>原始频响稳定性</strong
-      ><small>正式窗口 · 未校准 · 全组实收序号缺口 {{ gaps }}</small>
+      ><small>未校准 · 全组有效序号并集缺口 {{ gaps }}</small>
     </div>
+    <WindowContinuity :summary="continuity" detail />
+    <small v-if="continuity"
+      >只统计正式窗口首尾之间的有效包。全组并集包含未配对和冗余数据。</small
+    >
     <div class="qualityGrid">
       <article v-for="{ metrics: m, role } in reports">
         <b>{{ role }} 路</b>
