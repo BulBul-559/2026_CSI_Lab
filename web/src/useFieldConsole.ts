@@ -79,9 +79,14 @@ type NodeInfo = {
   devices: { port: string }[];
 };
 type View = {
-  session: Session | null;
+  session:
+    | (Pick<Session, "session_id" | "state" | "version" | "generation"> & {
+        queue_id: string | null;
+        device_check_id: string | null;
+      })
+    | null;
   active_run: Run | null;
-  pending_review: Group[];
+  pending_review: (Pick<Group, "package_id"> & { queue_id: string | null })[];
   nodes: NodeInfo[];
 };
 export const labels: Record<string, string> = {
@@ -124,6 +129,13 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
   const view = ref<View>(),
     session = ref<Session>(),
     pending = ref<Group>(),
+    managed = computed(
+      () =>
+        !!(
+          view.value?.session?.queue_id || view.value?.session?.device_check_id
+        ),
+    ),
+    reviewQueue = computed(() => view.value?.pending_review[0]?.queue_id),
     online = ref(false),
     run = computed(() => view.value?.active_run),
     here = computed(() =>
@@ -162,6 +174,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
   const activeForTask = computed(
     () =>
       station.value &&
+      !managed.value &&
       session.value?.task_id === station.value.task.task_id &&
       session.value.state === "ready",
   );
@@ -181,6 +194,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     if (group.value)
       return counts.value?.replay ? "packages/" + group.value.package_id : "";
     if (
+      managed.value ||
       session.value?.state !== "ready" ||
       (stationId.value && !activeForTask.value)
     )
@@ -235,13 +249,29 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       const was = run.value;
       if (!online.value) stateMessage.value = "";
       view.value = snap;
+      if (
+        old?.session_id !== s?.session_id ||
+        old?.generation !== s?.generation ||
+        s?.state !== "ready" ||
+        managed.value
+      ) {
+        arrival.value = false;
+      }
       if (s) {
-        if (old?.session_id !== s.session_id || old?.version !== s.version) {
+        if (
+          old?.session_id !== s.session_id ||
+          old?.version !== s.version ||
+          old.generation !== s.generation
+        ) {
           const detail = await api<Session>("sessions/" + s.session_id);
           if (!current()) return;
           session.value = detail;
         }
-        if (s.state !== "stopping" && Date.now() - lastLease > 4500) {
+        if (
+          !managed.value &&
+          s.state !== "stopping" &&
+          Date.now() - lastLease > 4500
+        ) {
           await api("sessions/" + s.session_id + "/lease", {
             generation: s.generation,
           });
@@ -349,6 +379,8 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
   });
   function start(data: object) {
     action(async () => {
+      if (managed.value) return;
+      arrival.value = false;
       const id = stationId.value;
       request++;
       stateMessage.value = "";
@@ -367,6 +399,8 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
   }
   function stop() {
     action(async () => {
+      if (managed.value || !session.value) return;
+      arrival.value = false;
       request++;
       const s = session.value!;
       await api(
@@ -392,6 +426,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
         !ready.value ||
         !activeForTask.value ||
         !arrival.value ||
+        document.hidden ||
         run.value ||
         pending.value
       )
@@ -415,14 +450,23 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
       };
       try {
         await api(root + "/preflight", args);
-        if (!alive || stationId.value !== v.station_id) return;
+        if (
+          !alive ||
+          stationId.value !== v.station_id ||
+          !arrival.value ||
+          document.hidden
+        )
+          return;
         const result = await api<Run>(root + "/runs", args, "POST", v.version);
         const measured = Object.fromEntries(
           args.arrival.rx.map((r) => [r.role, r.xyz_m]),
         );
         measured.tx = args.arrival.tx.xyz_m;
         recorded.value =
-          alive && stationId.value === v.station_id && !document.hidden
+          alive &&
+          stationId.value === v.station_id &&
+          !document.hidden &&
+          arrival.value
             ? origin(
                 result.run_id,
                 v.plan_version_id,
@@ -432,8 +476,10 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
               )
             : undefined;
       } catch (e) {
-        if (alive && stationId.value === v.station_id)
+        if (alive && stationId.value === v.station_id) {
+          arrival.value = false;
           stateMessage.value = "录制启动失败 · " + (e as Error).message;
+        }
         return;
       }
       stateMessage.value = "";
@@ -445,6 +491,7 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
 
   function cancel(reason: string) {
     action(async () => {
+      if (managed.value || !here.value) return;
       request++;
       const r = here.value!;
       await api(
@@ -458,7 +505,14 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
   }
   function decide(data: Decision, accepted?: () => Promise<void>) {
     action(async () => {
-      if (!ready.value || run.value || !group.value) return;
+      if (
+        !ready.value ||
+        run.value ||
+        !group.value ||
+        managed.value ||
+        reviewQueue.value
+      )
+        return;
       request++;
       const g = group.value;
       const args = {
@@ -500,6 +554,8 @@ export function useFieldConsole(stationId: Ref<string | undefined>) {
     station,
     view,
     session,
+    managed,
+    reviewQueue,
     pending,
     online,
     run,

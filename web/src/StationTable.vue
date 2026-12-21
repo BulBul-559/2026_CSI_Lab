@@ -305,13 +305,15 @@ function revise() {
     </div>
     <p v-if="plan.reason !== 'initial'">{{ plan.reason }}</p>
     <div class="execution" v-if="active && count">
-      <div class="flow">
+      <div v-if="count.required" class="flow">
         <b>采样进度</b
         ><strong class="stamp"
           >{{ count.completed }} / {{ count.required }} 站</strong
         ><span class="grow" /><b>{{ progressPercent }}%</b>
       </div>
+      <strong v-else>无必采项</strong>
       <progress
+        v-if="count.required"
         aria-label="计划采样进度"
         :max="count.required || 1"
         :value="count.completed"
@@ -321,7 +323,7 @@ function revise() {
         {{ count.pending_review }}　待复采 {{ count.retry }}</small
       >
       <div class="flow options">
-        <label class="inline" title="保留未到访和待复采的站次"
+        <label class="inline" title="仅保留未到访和待复采的必采站次"
           ><input type="checkbox" v-model="onlyNew" />仅显示未采集<span
             v-if="onlyNew"
             >（{{ remaining.length }} 站）</span

@@ -24,7 +24,7 @@ import {
 import { action, busy, api, backFromField } from "./api";
 import { outstanding, useQueueOptions } from "./stationQueue";
 import { labels, useFieldConsole } from "./useFieldConsole";
-import { type MapStation, type Progress } from "./mapModel";
+import type { MapStation, PlanCoverage, Progress } from "./mapModel";
 import Waves from "./Waves.vue";
 import Quality from "./Quality.vue";
 import ReviewTools from "./ReviewTools.vue";
@@ -45,6 +45,8 @@ const {
   station,
   view,
   session,
+  managed,
+  reviewQueue,
   pending,
   online,
   run,
@@ -83,6 +85,7 @@ const owned = computed(
 );
 function forget() {
   if (document.hidden || !online.value) {
+    arrival.value = false;
     previous.value = undefined;
     recorded.value = undefined;
   }
@@ -123,7 +126,12 @@ const state = computed(() =>
     : labels[visitState.value] || "未采样",
 );
 const visits = shallowRef<MapStation[]>([]),
+  coverage = shallowRef<PlanCoverage>(),
   progress = shallowRef<Progress>({});
+function updateProgress(next: Progress, counts: PlanCoverage) {
+  progress.value = next;
+  coverage.value = counts;
+}
 const { onlyNew, advance } = useQueueOptions(() => station.value?.task.task_id);
 const queue = computed(() =>
   onlyNew.value ? outstanding(visits.value, progress.value) : visits.value,
@@ -147,7 +155,7 @@ async function accepted() {
     !patch.progress
   )
     return;
-  progress.value = patch.progress;
+  updateProgress(patch.progress, patch.coverage);
   const next = outstanding(visits.value, progress.value).find(
     (s) => s.ordinal > current.ordinal,
   );
@@ -158,9 +166,6 @@ const isFault = computed(
   () =>
     !online.value ||
     (!!stateMessage.value && stateMessage.value !== "设备已停发"),
-);
-const passed = computed(
-  () => Object.values(progress.value).filter((k) => k === "accepted").length,
 );
 const jumpInput = ref<number>(),
   jumping = ref(false);
@@ -220,6 +225,7 @@ watch(
   () => {
     visits.value = [];
     progress.value = {};
+    coverage.value = undefined;
   },
 );
 watch(
@@ -323,19 +329,26 @@ function back() {
         <span class="visitStatus" role="status" :class="visitState">{{
           state
         }}</span>
-        <div v-if="visits.length" class="coverage">
-          <span>已采样 {{ passed }} / {{ visits.length }} 站</span>
-          <progress
-            aria-label="全计划已采样站次"
-            :max="visits.length"
-            :value="passed"
-          />
+        <div v-if="coverage" class="coverage">
+          <template v-if="coverage.required">
+            <span
+              >已采样 {{ coverage.completed }} /
+              {{ coverage.required }} 站</span
+            >
+            <progress
+              aria-label="全计划已采样站次"
+              :max="coverage.required"
+              :value="coverage.completed"
+            />
+          </template>
+          <span v-else>无必采项</span>
         </div>
       </template>
       <span class="grow" />
       <template v-if="session">
         <span class="stationLink"><Radio />{{ labels[session.state] }}</span>
         <button
+          v-if="!managed"
           class="outline stop"
           :disabled="!!run || busy || session.state === 'stopping'"
           @click="stop"
@@ -355,10 +368,29 @@ function back() {
     >
       {{ stateMessage || "连接 Hub…" }}
     </p>
-    <div class="line warn" v-if="pending && pending.station_id !== stationId">
+    <div v-if="view?.session?.queue_id" class="line warn" role="status">
+      联合队列正在使用设备，当前页面只读。
+      <a :href="'#queue/' + view.session.queue_id">查看队列进度 →</a>
+    </div>
+    <div
+      v-else-if="view?.session?.device_check_id"
+      class="line warn"
+      role="status"
+    >
+      正在试发自检，设备将由自检流程释放。
+      <a href="#manage">查看设备 →</a>
+    </div>
+    <div v-else-if="reviewQueue" class="line warn" role="status">
+      联合队列有待复核的录制。
+      <a :href="'#queue/' + reviewQueue">前往队列复核 →</a>
+    </div>
+    <div
+      class="line warn"
+      v-else-if="pending && pending.station_id !== stationId"
+    >
       有一组录制待复核<a :href="'#station/' + pending.station_id">前往复核 →</a>
     </div>
-    <div v-if="run && !here" class="line warn">
+    <div v-if="run && !here && !managed" class="line warn">
       {{ labels[run.state]
       }}<a :href="'#station/' + run.station_id">进入正在采集的站次 →</a>
     </div>
@@ -378,13 +410,16 @@ function back() {
           >暂无在线节点，请在管理页检查采集节点</small
         >
       </div>
-      <div v-if="online && !session && !stationId" class="panelBox">
+      <div
+        v-if="online && !session && !reviewQueue && !stationId"
+        class="panelBox"
+      >
         <ObserveForm :devices="devices" :modes="modes" @start="start" /><small
           >观测不写入正式档案。接收板使用
           USB，离开页面且无其他终端续期时会自动停发。</small
         >
       </div>
-      <div v-if="session" class="line panelBox">
+      <div v-if="session && !managed" class="line panelBox">
         <Radio :size="18" /><strong>{{ labels[session.state] }}</strong>
         <span
           >CH {{ session.config.channel }} · {{ session.config.phy }} ·
@@ -471,6 +506,7 @@ function back() {
             :key="here.run_id"
             :run="here"
             :cached="cached"
+            :read-only="managed"
             @cancel="cancel"
           />
           <StationMap
@@ -483,7 +519,7 @@ function back() {
             :actual="actual"
             :revision="mapRevision"
             @layout="visits = $event"
-            @progress="progress = $event"
+            @progress="updateProgress"
           />
           <template v-if="tab === 'csi'">
             <div v-if="!visible" class="panelBox placeholder">
@@ -548,6 +584,7 @@ function back() {
               }}。冗余数据保留在原始记录中，质检与回放使用正式窗口。</small
             >
             <ReviewTools
+              v-if="!managed && !reviewQueue"
               :group="group"
               :notes="notes"
               :can-evaluate="group.status !== 'incomplete'"
@@ -586,7 +623,7 @@ function back() {
             v-if="group && !here"
             :key="group.package_id"
             class="panelBox"
-            :disabled="!ready || !!run"
+            :disabled="!ready || !!run || managed || !!reviewQueue"
             :group="group"
             :reports="reports"
             :gaps="gaps"
@@ -670,7 +707,15 @@ function back() {
             <div v-if="queueNote" role="status" class="deviceNotice">
               <CircleCheck />{{ queueNote }}
             </div>
-            <template v-if="!run && !station.skip_reason && online">
+            <template
+              v-if="
+                !run &&
+                !station.skip_reason &&
+                online &&
+                !managed &&
+                !reviewQueue
+              "
+            >
               <TaskConnect
                 v-if="!session"
                 :task="station.task"

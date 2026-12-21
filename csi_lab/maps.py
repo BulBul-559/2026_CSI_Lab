@@ -43,11 +43,11 @@ def _layout(cx, plan_id, task):
 
 
 def _progress(cx, plan_id):
-    # Same accepted/pending/skip precedence as coverage. A running repeat
-    # temporarily takes precedence on the map, even at an accepted station.
+    # A repeat may temporarily change the marker, never its passed credit.
     state = {}
+    required = completed = 0
     for visit in cx.execute(
-        """SELECT p.ordinal, s.skip_reason,s.first_triggered_at,
+        """SELECT p.ordinal,p.required,s.skip_reason,s.first_triggered_at,
                   max(r.state IN ('settling','arming','recording','draining','finalizing')) AS running,
                   max(g.status='accepted') AS done,
                   max(g.status='pending_review') AS pending
@@ -56,6 +56,9 @@ def _progress(cx, plan_id):
            WHERE p.plan_version_id=? GROUP BY p.ordinal""",
         (plan_id,),
     ):
+        if visit["required"]:
+            required += 1
+            completed += int(bool(visit["done"]))
         if visit["running"]:
             status = "running"
         elif visit["done"]:
@@ -69,7 +72,7 @@ def _progress(cx, plan_id):
         else:
             continue
         state[visit["ordinal"]] = status
-    return state
+    return state, {"required": required, "completed": completed}
 
 
 @router.get("/plans/{plan_id}/map")
@@ -83,9 +86,11 @@ def plan_map(request: Request, plan_id: str, after: int | None = Query(None, ge=
         if after == cursor:
             return {"cursor": cursor}
         task = find(cx, "task", plan["task_id"])
+        progress, coverage = _progress(cx, plan_id)
         return {
             "cursor": cursor,
             "active": task["active_plan_version_id"] == plan_id,
-            "progress": _progress(cx, plan_id),
+            "progress": progress,
+            "coverage": coverage,
             **(_layout(cx, plan_id, task) if after is None else {}),
         }

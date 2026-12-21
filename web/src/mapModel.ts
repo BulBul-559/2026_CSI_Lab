@@ -28,6 +28,7 @@ export function statusTextColor(state: StationState) {
   return statuses[state].color;
 }
 export type Progress = Record<number, StationState>;
+export type PlanCoverage = { required: number; completed: number };
 export type PlanMap = {
   scene: Scene;
   tx: Site;
@@ -35,6 +36,7 @@ export type PlanMap = {
   active: boolean;
   cursor: number;
   progress: Progress;
+  coverage: PlanCoverage;
 };
 export const txColor = "var(--map-tx)";
 export const focusColor = "var(--map-rx)";

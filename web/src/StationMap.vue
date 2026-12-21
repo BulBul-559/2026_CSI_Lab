@@ -41,7 +41,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   select: [station: MapStation];
-  progress: [progress: Progress];
+  progress: [progress: Progress, coverage: PlanMap["coverage"]];
   layout: [stations: MapStation[]];
   transmitter: [code: string];
 }>();
@@ -73,13 +73,15 @@ async function update() {
       if (
         previous &&
         patch.active === previous.active &&
+        patch.coverage.required === previous.coverage.required &&
+        patch.coverage.completed === previous.coverage.completed &&
         JSON.stringify(patch.progress) === JSON.stringify(previous.progress)
       ) {
         // Unrelated Hub events advance the cursor, not this plan's geometry.
         previous.cursor = patch.cursor;
       } else {
         plan.value = previous ? { ...previous, ...patch } : patch;
-        emit("progress", patch.progress);
+        emit("progress", patch.progress, patch.coverage);
       }
     }
     warning.value = "";
@@ -205,7 +207,12 @@ const labels = computed(() => {
       const actual = parseActual(p, measured?.[p.role]);
       return actual === p
         ? []
-        : [{ ...toSite(actual, p.role + " · 实测", "var(--map-measured)"), dot: true }];
+        : [
+            {
+              ...toSite(actual, p.role + " · 实测", "var(--map-measured)"),
+              dot: true,
+            },
+          ];
     }),
   ];
 });

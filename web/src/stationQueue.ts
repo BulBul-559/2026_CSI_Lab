@@ -5,7 +5,7 @@ import type { MapStation, Progress } from "./mapModel";
 export function outstanding(stations: MapStation[], progress: Progress) {
   return stations.filter((s) => {
     const state = progress[s.ordinal] || "unvisited";
-    return state === "unvisited" || state === "retry";
+    return s.required && (state === "unvisited" || state === "retry");
   });
 }
 export function useQueueOptions(id: () => string | undefined) {

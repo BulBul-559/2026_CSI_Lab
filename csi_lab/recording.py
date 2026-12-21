@@ -59,7 +59,12 @@ def active_run(cx):
 def pending(cx):
     return rows(
         cx,
-        "SELECT package_id,run_id,version FROM visible_package WHERE status='pending_review' ORDER BY package_id",
+        """SELECT p.package_id,p.run_id,p.version,q.queue_id
+           FROM visible_package p
+           LEFT JOIN queue_attempt a ON a.run_id=p.run_id
+           LEFT JOIN queue_line l ON l.line_id=a.line_id
+           LEFT JOIN visible_queue q ON q.queue_id=l.queue_id
+           WHERE p.status='pending_review' ORDER BY p.package_id""",
     )
 
 

@@ -194,7 +194,14 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
                 "identity": who,
                 "session": one(
                     cx,
-                    "SELECT session_id,task_id,state,generation,version FROM session WHERE state IN ('configuring','ready','stopping')",
+                    """SELECT s.session_id,s.task_id,s.state,s.generation,s.version,
+                              q.queue_id,d.device_check_id
+                       FROM session s
+                       LEFT JOIN queue_attempt a ON a.session_id=s.session_id
+                       LEFT JOIN queue_line l ON l.line_id=a.line_id
+                       LEFT JOIN visible_queue q ON q.queue_id=l.queue_id
+                       LEFT JOIN device_check d ON d.session_id=s.session_id
+                       WHERE s.state IN ('configuring','ready','stopping')""",
                 ),
                 "active_run": recording.run_info(cx, run["run_id"]) if run else None,
                 "pending_review": recording.pending(cx),

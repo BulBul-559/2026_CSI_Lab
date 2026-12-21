@@ -11,6 +11,7 @@ def test_station_map_and_incremental_status(hub):
     url = f"plans/{bench.plan}/map"
     layout = checked(hub.get(url))
     assert layout["active"] and layout["progress"] == {}
+    assert layout["coverage"] == {"required": 12, "completed": 0}
     assert layout["tx"]["xyz_m"] == [0, 1, 1]
     assert layout["scene"]["scene_version_id"]
     stations = layout["stations"]
@@ -25,6 +26,8 @@ def test_station_map_and_incremental_status(hub):
         patch = checked(hub.get(url, params={"after": cursor}))
         assert "stations" not in patch
         assert patch["cursor"] > cursor
+        stats = bench.stats()
+        assert patch["coverage"] == {k: stats[k] for k in ("required", "completed")}
         cursor = patch["cursor"]
         return patch["progress"]
 
@@ -52,3 +55,24 @@ def test_station_map_and_incremental_status(hub):
         )
         checked(bench.review(decision))
         assert status()["1"] == ("accepted" if bench.stats()["completed"] else "retry")
+
+
+def test_optional_acceptance_does_not_inflate_map_coverage(hub):
+    bench = Bench(hub)
+    with bench.store.transaction(True) as cx:
+        cx.execute(
+            "UPDATE plan_station SET required=0 WHERE plan_version_id=? AND ordinal=1",
+            (bench.plan,),
+        )
+    bench.start()
+    bench.trigger()
+    for role in "AB":
+        bench.push(role)
+        bench.end(role)
+    bench.drain()
+    checked(bench.review("accepted"))
+    plan = checked(hub.get(f"plans/{bench.plan}/map"))
+    assert not plan["stations"][0]["required"]
+    assert plan["progress"]["1"] == "accepted"
+    assert plan["coverage"] == {"required": 11, "completed": 0}
+    assert bench.stats()["completed"] == 0

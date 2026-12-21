@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from threading import Barrier
+from threading import Barrier, Event
 
 from test_hub import auth, client, headers
 from test_hub import hub as hub_fixture
@@ -11,7 +11,7 @@ from test_plans import checked
 
 from csi_lab.app import create_app
 from csi_lab.store import uid
-from web.tests.simulator import simulate
+from web.tests.simulator import Boards, simulate
 
 hub = hub_fixture
 
@@ -38,7 +38,16 @@ def start_request(c, path):
     }
 
 
-def test_two_clients_race_for_one_queue(hub):
+def test_two_clients_race_for_one_queue(hub, monkeypatch):
+    configuring, release = Event(), Event()
+    configure = Boards.configure
+
+    def hold(self, *args, **kwargs):
+        configuring.set()
+        assert release.wait(8)
+        return configure(self, *args, **kwargs)
+
+    monkeypatch.setattr(Boards, "configure", hold)
     with closing(client(hub.app)) as phone, simulate(hub.app.state.store):
         invite = checked(
             hub.post("access/invitations", json={"name": "手机", "kind": "client"})
@@ -64,6 +73,13 @@ def test_two_clients_race_for_one_queue(hub):
         assert sorted(statuses) == [202, 412], [r.text for r in results]
         winner = statuses.index(202)
         owner, other = clients[winner], clients[1 - winner]
+        try:
+            assert configuring.wait(5)
+            session = checked(other.get("snapshot"))["session"]
+            assert session["queue_id"] == path.split("/")[-1]
+            assert session["device_check_id"] is None
+        finally:
+            release.set()
         token = requests[winner]["json"]["token"]
         # The lease stays with the winning browser even if the other knows its token.
         denied = post(other, path + "/lease", {"token": token})
@@ -109,6 +125,9 @@ def test_restart_replays_start_without_recapturing_visit(tmp_path):
         )
         snapshot = checked(c.get("snapshot"))
         assert snapshot["hub_epoch"] != epoch and not snapshot["active_run"]
+        assert all(
+            p["queue_id"] == path.split("/")[-1] for p in snapshot["pending_review"]
+        )
         assert {p["package_id"] for p in snapshot["pending_review"]} == {
             a["package_id"] for a in attempts
         }

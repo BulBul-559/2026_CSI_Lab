@@ -48,6 +48,7 @@ const activeLine = ref(""),
   paths = ref<Record<string, { path: string; port: string }>>({});
 const lostConnection = () => {
   placed.value = previous.value = undefined;
+  clearInspection();
 };
 function invalidate() {
   if (document.hidden) lostConnection();
@@ -82,6 +83,8 @@ const positions = ref<Record<string, XYZ>>({}),
   override = ref<Record<string, boolean>>({}),
   reason = ref("");
 const records = shallowRef<Record<string, RecordView>>({}),
+  readingReview = ref(false),
+  reviewError = ref(""),
   selected = ref<string[]>([]),
   show = ref(""),
   report = ref(false);
@@ -115,7 +118,7 @@ function forward() {
       ? p
       : undefined;
   placed.value = undefined;
-  action(() => choose(v.visit_id));
+  choose(v.visit_id);
 }
 const current = computed(() => records.value[show.value]);
 const editable = computed(
@@ -125,6 +128,8 @@ const canReview = computed(
   () =>
     !!q.value &&
     !lost.value &&
+    !readingReview.value &&
+    !reviewError.value &&
     (!q.value.held ||
       (mine.value && q.value.state === "review" && !q.value.stop_requested)),
 );
@@ -144,11 +149,17 @@ const pathSummary = computed(() =>
 let timer = 0,
   alive = true,
   sequence = 0,
+  inspection = 0,
+  reviewRequest = 0,
   last = 0;
-function reset() {
+function clearInspection() {
+  inspection++;
   confirm.value = false;
   accept.value = false;
   scan.value = undefined;
+}
+function reset() {
+  clearInspection();
   selected.value = [];
   positions.value = {};
   override.value = {};
@@ -170,16 +181,32 @@ async function loadRecords(ids: string[]) {
       fresh[id] = { g, reports: quality.items, gaps: quality.sequence_gaps };
     }),
   );
-  records.value = { ...records.value, ...fresh };
+  return fresh;
 }
-async function choose(id: string) {
+async function loadPending() {
+  const request = ++reviewRequest;
+  const ids = pending.value.map((l) => l.package_id!);
+  readingReview.value = ids.length > 0;
+  if (!ids.length) return;
+  try {
+    const fresh = await loadRecords(ids);
+    if (!alive || request !== reviewRequest) return;
+    records.value = { ...records.value, ...fresh };
+    reviewError.value = "";
+    if (q.value?.review === "each") show.value = ids[0];
+  } catch (e) {
+    if (alive && request === reviewRequest)
+      reviewError.value = (e as Error).message;
+  } finally {
+    if (request === reviewRequest) readingReview.value = false;
+  }
+}
+function choose(id: string) {
   visitId.value = id;
   reset();
-  const ids = pending.value.map((l) => l.package_id!);
-  if (ids.length) {
-    await loadRecords(ids);
-    if (visitId.value === id && q.value?.review === "each") show.value = ids[0];
-  }
+  reviewError.value = "";
+  // Slow quality reads must not block queue lease renewals or status polls.
+  void loadPending();
 }
 async function refresh(focus = false) {
   const seq = ++sequence;
@@ -198,7 +225,7 @@ async function refresh(focus = false) {
     data.next_visit_id ||
     data.visits[0].visit_id;
   if (id !== visitId.value) previous.value = undefined;
-  await choose(id);
+  choose(id);
 }
 async function tick() {
   try {
@@ -211,7 +238,10 @@ async function tick() {
     activeLine.value = state.active_line || "";
     paths.value = state.paths || {};
     run.value = state.run;
-    if (!busy.value && q.value?.version !== state.version) await refresh();
+    if (!busy.value) {
+      if (q.value?.version !== state.version) await refresh();
+      else if (reviewError.value && !readingReview.value) void loadPending();
+    }
     lost.value = "";
   } catch (e) {
     lostConnection();
@@ -240,10 +270,11 @@ onUnmounted(() => {
 });
 function inspect() {
   action(async () => {
-    confirm.value = false;
-    accept.value = false;
-    scan.value = undefined;
+    clearInspection();
+    const current = inspection;
     const result = await api<Check>(root + "/inspect");
+    if (!alive || current !== inspection || document.hidden || lost.value)
+      return;
     if (result.visit_id !== visitId.value) {
       await refresh(true);
       throw Error("待采站已变化，请重新核验。");
@@ -262,9 +293,18 @@ function arrival(p: Point) {
 }
 function begin() {
   action(async () => {
-    const v = visit.value!,
-      ck = scan.value!;
-    if (!confirm.value || v.visit_id !== ck.visit_id) return;
+    const v = visit.value,
+      ck = scan.value;
+    if (
+      !v ||
+      !ck?.can_start ||
+      !confirm.value ||
+      v.visit_id !== ck.visit_id ||
+      document.hidden ||
+      lost.value ||
+      (changes.value.length && !accept.value)
+    )
+      return;
     const [tx, ...rx] = v.setup.points;
     const snapshot = origin(
       v.visit_id,
@@ -277,24 +317,23 @@ function begin() {
           .map((p) => [p.role, positions.value[p.role]]),
       ),
     );
-    await api(
-      root + "/start",
-      {
-        token,
-        visit_id: v.visit_id,
-        fingerprint: ck.fingerprint,
-        accept_differences: accept.value,
-        arrival: {
-          confirmed: true,
-          tx: arrival(tx),
-          rx: rx.map((p) => ({ role: p.role, ...arrival(p) })),
-        },
+    const data = {
+      token,
+      visit_id: v.visit_id,
+      fingerprint: ck.fingerprint,
+      accept_differences: accept.value,
+      arrival: {
+        confirmed: true,
+        tx: arrival(tx),
+        rx: rx.map((p) => ({ role: p.role, ...arrival(p) })),
       },
-      "POST",
-      q.value!.version,
-    );
+    };
+    clearInspection();
+    const current = inspection;
+    await api(root + "/start", data, "POST", q.value!.version);
     mine.value = true;
-    placed.value = document.hidden ? undefined : snapshot;
+    placed.value =
+      document.hidden || current !== inspection ? undefined : snapshot;
     previous.value = undefined;
     last = Date.now();
     await refresh();
@@ -329,7 +368,10 @@ function open(line: Line) {
       show.value = "";
       return;
     }
-    await loadRecords([id]);
+    const selectedVisit = visit.value;
+    const fresh = await loadRecords([id]);
+    if (!alive || selectedVisit !== visit.value) return;
+    records.value = { ...records.value, ...fresh };
     show.value = id;
     report.value = false;
   });
@@ -379,7 +421,7 @@ function submit(ids: string[], decision?: Decision) {
           ? p
           : undefined;
       placed.value = undefined;
-      await choose(next.value.visit_id);
+      choose(next.value.visit_id);
     }
   });
 }
@@ -511,6 +553,9 @@ function groupStatus(l: Line) {
     <p v-if="lost" role="alert" class="fault">
       状态更新中断 · {{ lost }}。正在重新读取 Hub，未重新发起录制。
     </p>
+    <p v-else-if="reviewError" role="alert" class="fault">
+      待复核详情读取失败 · {{ reviewError }}。正在自动重试，请稍候。
+    </p>
     <p v-if="q.fault" role="alert" class="fault">{{ q.fault }}</p>
     <p v-if="q.held && !mine" class="notice">
       已有终端持有执行权。失联后等待当前录制结束，重新核对本站即可恢复。
@@ -617,6 +662,8 @@ function groupStatus(l: Line) {
                 ><input
                   type="checkbox"
                   v-model="override[p.role]"
+                  :disabled="busy"
+                  @change="confirm = false"
                 />填写实测位置</label
               >
               <div class="xyz" v-if="override[p.role]">
@@ -627,6 +674,8 @@ function groupStatus(l: Line) {
                   type="number"
                   step="any"
                   v-model.number="positions[p.role][i]"
+                  :disabled="busy"
+                  @input="confirm = false"
                 />
               </div>
             </template>
@@ -747,6 +796,7 @@ function groupStatus(l: Line) {
             <button
               v-if="l.package_id && l.state !== 'recording'"
               class="link"
+              :disabled="readingReview && l.state === 'review'"
               @click="open(l)"
             >
               <Activity />{{ show === l.package_id ? "收起" : "查看 Package" }}
@@ -854,10 +904,8 @@ function groupStatus(l: Line) {
           class="link"
           :disabled="q.held || busy || !!lost"
           @click="
-            action(() => {
-              lostConnection();
-              return choose(v.visit_id);
-            })
+            lostConnection();
+            choose(v.visit_id);
           "
         >
           #{{ v.ordinal }}　{{ label(v) }}

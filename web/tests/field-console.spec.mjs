@@ -1,7 +1,12 @@
 import { test, expect } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
-async function publish(page, total = 24, multi = false) {
+async function publish(
+  page,
+  total = 24,
+  multi = false,
+  settleMs = multi ? 0 : 2500,
+) {
   const send = async (path, data, version, method = "POST") => {
     const res = await page.request.fetch("/api/v1/" + path, {
       method,
@@ -101,7 +106,7 @@ async function publish(page, total = 24, multi = false) {
       ],
     })),
     combinations: multi ? ["0.0.0", "0.1.0"] : ["0.0.0"],
-    capture: { target_count: 100, settle_ms: multi ? 0 : 2500 },
+    capture: { target_count: 100, settle_ms: settleMs },
   };
   const { preview_hash: hash } = await send(id + "/task-preview", args);
   const tasks = (
@@ -117,8 +122,213 @@ async function publish(page, total = 24, multi = false) {
   }
   const { plan_version_id } = tasks[0];
   const stops = (await get("plans/" + plan_version_id + "/stations")).items;
-  return { stops, name: project.name, plan_version_id, send };
+  async function queue() {
+    const scope = { task_ids: tasks.map((t) => t.task_id) };
+    const { preview_hash } = await send(id + "/queues/preview", scope);
+    return send(id + "/queues", { scope, preview_hash });
+  }
+  return { stops, name: project.name, plan_version_id, send, queue };
 }
+
+test("弱网、后台与实测位置变化撤销未提交的到位确认", async ({ page }) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(60000);
+  const { stops, queue } = await publish(page, 1);
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const starts = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /\/(runs|start)$/.test(r.url()))
+      starts.push(r.url());
+  });
+  const background = () =>
+    page.evaluate(() => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        value: true,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  const lateReply = (pattern) =>
+    page.route(
+      pattern,
+      async (route) => {
+        const response = await route.fetch();
+        await background();
+        await route.fulfill({ response });
+      },
+      { times: 1 },
+    );
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/#station/" + stops[0].station_id);
+  await button("连接任务设备").click();
+  const arrival = page.getByLabel("收发设备已到位", { exact: false });
+  await arrival.check();
+  await page.route("**/api/v1/snapshot", (r) => r.abort(), { times: 1 });
+  await expect(page.locator(".deviceNotice")).toContainText("Hub 连接中断");
+  await expect(arrival).toBeVisible();
+  await expect(arrival).not.toBeChecked();
+  await arrival.check();
+  await lateReply("**/stations/*/preflight");
+  await button("开始录制").click();
+  await expect(arrival).toBeEnabled();
+  await expect(arrival).not.toBeChecked();
+  await expect(button("开始录制")).toBeDisabled();
+  await arrival.check();
+  await button("停止会话").click();
+  await expect(page.locator(".stationPanel")).toContainText("设备已停发");
+  await button("连接任务设备").click();
+  await expect(arrival).toBeVisible();
+  await expect(arrival).not.toBeChecked();
+  await button("停止会话").click();
+  await expect(page.locator(".stationPanel")).toContainText("设备已停发");
+
+  const { queue_id } = await queue();
+  await page.goto("/#queue/" + queue_id);
+  const inspect = button("核验本站设备");
+  const confirmed = page.getByLabel("已核对全部收发位置");
+  await lateReply("**/queues/*/inspect");
+  await inspect.click();
+  await expect(inspect).toBeEnabled();
+  await expect(confirmed).toHaveCount(0);
+  await inspect.click();
+  await confirmed.check();
+  await page.getByLabel("填写实测位置").last().check();
+  await expect(confirmed).not.toBeChecked();
+  await confirmed.check();
+  await page.getByLabel("B X", { exact: true }).fill("1.25");
+  await expect(confirmed).not.toBeChecked();
+  await confirmed.check();
+  await page.route("**/queues/*/status", (r) => r.abort(), { times: 1 });
+  await expect(page.locator(".console [role=alert]")).toContainText(
+    "状态更新中断",
+  );
+  await expect(inspect).toBeEnabled({ timeout: 8000 });
+  await expect(confirmed).toHaveCount(0);
+  await expect(page.getByLabel("B X", { exact: true })).toHaveValue("1.25");
+  await inspect.click();
+  await expect(button("确认并开始本站")).toBeDisabled();
+  await confirmed.check();
+  await background();
+  await expect(button("确认并开始本站")).toHaveCount(0);
+  expect(starts).toEqual([]);
+});
+
+test("弱网恢复后自动重取同一版本的待复核详情", async ({ page }) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(50000);
+  const { queue } = await publish(page, 1);
+  const { queue_id } = await queue();
+  const root = "/api/v1/queues/" + queue_id;
+  const state = async () => (await page.request.get(root)).json();
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const calls = [],
+    reads = [];
+  let failing = true;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /\/(start|reviews|runs)$/.test(r.url()))
+      calls.push(r.url().split("/").at(-1));
+  });
+  await page.route("**/api/v1/packages/*/quality", (r) => {
+    reads.push(r.request().url());
+    return failing ? r.abort() : r.continue();
+  });
+  await page.goto("/#queue/" + queue_id);
+  await button("核验本站设备").click();
+  await page.getByLabel("已核对全部收发位置").check();
+  await button("确认并开始本站").click();
+  const warning = page.getByText(/待复核详情读取失败/);
+  await expect(warning).toBeVisible({ timeout: 25000 });
+  const before = await state();
+  expect(before.state).toBe("review");
+  await expect.poll(() => reads.length).toBeGreaterThan(1);
+  await expect(button("整组通过")).toHaveCount(0);
+  failing = false;
+  await expect(button("整组通过")).toBeEnabled({ timeout: 10000 });
+  await expect(warning).toHaveCount(0);
+  await expect(page.getByPlaceholder("B 路判断依据")).toHaveValue(/P05/);
+  const after = await state();
+  expect(after.version).toBe(before.version);
+  const line = after.visits[0].lines[0];
+  expect(line.attempts).toBe(1);
+  expect(new Set(reads).size).toBe(1);
+  expect(reads[0]).toContain("/packages/" + line.package_id + "/quality");
+  expect(calls).toEqual(["start"]);
+  await button("整组通过").click();
+  await expect(page.getByText("队列已完成")).toBeVisible();
+  expect(calls).toEqual(["start", "reviews"]);
+});
+
+test("第二端只读查看联合队列和试发，不代续期或接管复核", async ({ page }) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(60000);
+  const { stops, queue } = await publish(page, 1, false, 6000);
+  const { queue_id } = await queue();
+  const observer = await page.context().newPage();
+  const control = [];
+  observer.on("request", (r) => {
+    if (
+      r.method() === "POST" &&
+      /\/(lease|stop|start|runs|cancel|reviews)$/.test(r.url())
+    )
+      control.push(r.url());
+  });
+  await observer.goto("/#station/" + stops[0].station_id);
+  await expect(
+    observer.getByRole("button", { name: "连接任务设备" }),
+  ).toBeVisible();
+  await page.bringToFront();
+  await page.goto("/#queue/" + queue_id);
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await button("核验本站设备").click();
+  await page.getByLabel("已核对全部收发位置").check();
+  await button("确认并开始本站").click();
+  await expect(
+    observer.getByRole("link", { name: /查看队列进度/ }),
+  ).toHaveAttribute("href", "#queue/" + queue_id, { timeout: 10000 });
+  await expect(observer.getByLabel("录制状态")).toBeVisible();
+  await expect(observer.getByText("取消本次")).toHaveCount(0);
+  await expect(observer.getByRole("button", { name: "停止会话" })).toHaveCount(
+    0,
+  );
+  await expect(button("整组通过")).toBeEnabled({ timeout: 25000 });
+  await expect(
+    observer.getByRole("link", { name: /前往队列复核/ }),
+  ).toHaveAttribute("href", "#queue/" + queue_id);
+  await expect(
+    observer.getByRole("button", { name: "整组通过" }),
+  ).toBeDisabled();
+  await button("整组通过").click();
+  await expect(page.getByText("队列已完成")).toBeVisible();
+
+  // Keep the transient trial state visible across two observation polls.
+  const session = {
+    session_id: randomUUID(),
+    device_check_id: randomUUID(),
+    queue_id: null,
+    state: "ready",
+    generation: 1,
+    version: 1,
+  };
+  await observer.route("**/api/v1/snapshot", async (r) => {
+    const data = await (await r.fetch()).json();
+    await r.fulfill({ json: { ...data, session } });
+  });
+  await observer.route("**/api/v1/sessions/" + session.session_id, (r) =>
+    r.fulfill({ json: { ...session, devices: {}, config: {} } }),
+  );
+  await observer.goto("/#observe");
+  await expect(observer.getByText(/正在试发自检/)).toBeVisible();
+  await observer.waitForResponse("**/api/v1/snapshot");
+  await expect(observer.getByRole("button", { name: "停止会话" })).toHaveCount(
+    0,
+  );
+  await expect(observer.getByText(/Hub 连接中断/)).toHaveCount(0);
+  expect(control).toEqual([]);
+  await observer.close();
+});
 
 test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶段切换", async ({
   page,
