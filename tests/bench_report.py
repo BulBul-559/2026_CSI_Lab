@@ -1,4 +1,4 @@
-"""Read-only comparison of bench_pull archives. Never opens a board port.
+"""Read-only comparison of bench_range archives. Never opens a board port.
 Use --select with a series name or one or more unique experiment prefixes.
 """
 
@@ -17,7 +17,6 @@ from csi_lab.frames import Frame, index_events
 from csi_lab.readout import CHECK, HEADER, Window
 from csi_lab.store import one, rows
 from modes import HEAD
-from transport import unpack_frame
 
 
 def wire(buf):
@@ -44,33 +43,19 @@ def replay(frame, peer, gen, count):
         + bytes([frame.noise_floor & 255])
         + frame.qi
     )
-    baseline = unpack_frame(bytes.fromhex(raw.hex()), gen)
-    for version in (2, 3):
-        start = idx if version == 2 else idx // 16 * 16
-        req = Window(
-            version, gen, peer, count, 1228, start, 1 << (idx - start), idx + 1
+    start = idx // 16 * 16
+    req = Window(gen, peer, count, 1228, start, 1 << (idx - start), idx + 1)
+    packet = wire(
+        HEADER.pack(
+            b"CSB2", 3, peer, 0, 1, gen, idx + 1, start, idx, count, 1228, len(raw)
         )
-        packet = wire(
-            HEADER.pack(
-                b"CSB2",
-                version,
-                peer,
-                0,
-                1,
-                gen,
-                idx + 1,
-                start,
-                idx,
-                count,
-                1228,
-                len(raw),
-            )
-            + raw
-        )
-        k, row = req.parse(packet)
-        if row != baseline or Frame.from_wire(k, row, frame.arrival_mono_us) != frame:
-            raise ValueError(f"lane {peer} index {idx} differs")
-    return Frame.from_wire(idx, baseline, frame.arrival_mono_us)
+        + raw
+    )
+    k, row = req.parse(packet)
+    decoded = Frame.from_wire(k, row, frame.arrival_mono_us)
+    if row != frame.wire() or decoded != frame:
+        raise ValueError(f"lane {peer} index {idx} differs")
+    return decoded
 
 
 def verify(root, d):
@@ -215,8 +200,8 @@ def main():
         ]
         if not selected:
             continue
-        if d.get("visit") or not d.get("capture"):
-            parser.error("请选择单次录制报告")
+        if d.get("visit") or d.get("fault") or not d.get("capture"):
+            parser.error("请选择未注入故障的单次录制报告")
         found.update(selected)
         records.append(report(path))
     if set(args.select) - found:

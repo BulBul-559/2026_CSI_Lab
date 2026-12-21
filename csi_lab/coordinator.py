@@ -52,8 +52,8 @@ def cache_ready(commands, count, period_us):
     # Buffered receivers cannot contribute to matched until drain. A wired
     # receiver on a different host must still listen until the burst finishes.
     sent = next(c for c in commands if c["stage"] == "transmit")
-    # Old or memory-constrained receivers can have fewer slots than the
-    # current firmware. The bridge uses the same minimum when issuing RUN.
+    # A receiver without PSRAM may reserve fewer slots. The bridge uses
+    # the same minimum when issuing RUN.
     capacities = [
         board["cache_capacity"]
         for cmd in commands

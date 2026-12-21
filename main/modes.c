@@ -142,7 +142,7 @@ static void command(char *line){
     esp_err_t rc=ESP_OK;
     static char out[1250];
     out[0]=0;
-    if(!strncmp(line,"READ2 ",6)||!strncmp(line,"READ3 ",6)){
+    if(!strncmp(line,"READ3 ",6)){
         stream_range(line);
         return;
     }else if(!strcmp(line,"INFO")){
@@ -150,15 +150,13 @@ static void command(char *line){
     }else if(sscanf(line,"WHO %d %u",&src,&epoch)==2){
         rc=query_board(src,epoch,out);
     }else if(sscanf(line,"PSTAT %u",&epoch)==1){
-        rc=pull_report(epoch,out);
+        rc=range_report(epoch,out);
     }else if(sscanf(line,"PRES %d %u",&src,&epoch)==2){
         rc=presence(src,epoch,out);
     }else if(sscanf(line,"ARM %d %d %d %d %d %u",&src,&ch,&mode,&force,&interval,&epoch)==6){
-        rc=cache_control(src,(control_t){0,3,epoch,(unsigned)ch|((unsigned)force<<8),mode,interval},out);
-    }else if(sscanf(line,"PULL %d %u %u",&src,&epoch,&ms)==3){
-        rc=cache_control(src,(control_t){0,4,epoch,ms,0,0},out);
+        rc=cache_control(src,(control_t){0,3,epoch,(unsigned)ch|((unsigned)force<<8),mode,interval});
     }else if(sscanf(line,"FREE %d %u",&src,&epoch)==2){
-        rc=cache_control(src,(control_t){0,5,epoch,0,0,0},out);
+        rc=cache_control(src,(control_t){0,5,epoch,0,0,0});
     }else if(sscanf(line,"AIR %d %d %d %d %u",&src,&ch,&mode,&interval,&epoch)==5){
         rc=relay(src,ch,mode,interval,epoch);
     }else if(!strcmp(line,"KEEP")||!strcmp(line,"HALT")){

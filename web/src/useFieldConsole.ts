@@ -42,7 +42,9 @@ export type Run = {
   package_id: string | null;
   items: (Pick<Item, "role" | "record_count"> & { end_received?: number })[];
   transfer?: {
-    protocol: "PULL" | "BIN" | "RANGE";
+    protocol: "RANGE";
+    current_window?: number;
+    shrinks?: number;
     total: number;
     verified: number;
     fps: number | null;

@@ -23,7 +23,7 @@ class Ethernet:
 
     def exchange(self,cmd):
         nonce=secrets.token_hex(4).encode()
-        self.sock.settimeout(.6 if cmd.startswith('PULL') else .35)
+        self.sock.settimeout(.35)
         self.sock.send(self.key+b' '+nonce+b' '+cmd.encode())
         until=time.monotonic()+1
         while time.monotonic()<until:
@@ -50,7 +50,8 @@ def unpack_frame(data,gen):
 
 
 class Burst:
-    def __init__(self,c,command):
+    def __init__(self,c,command,port):
+        self.port=port
         self.command=command
         self.cfg=c
         self.remote=c['cache']
@@ -59,8 +60,7 @@ class Burst:
         self.active=None
         self.next_poll=0
         self.index=0
-        self.limit=0
-        self.stats=None
+        self.consumed=False
 
     def send(self,line):
         return self.command(self.cfg['src'],line)
@@ -69,36 +69,15 @@ class Burst:
         for i in self.remote:
             self.send(f'ARM {i} '+'{ch} {mode} {force} {period} {gen}'.format(**self.cfg))
 
-    def pull(self,i,n):
-        stats=self.stats
-        for attempt in range(3):
-            try:
-                if stats is not None:
-                    stats['requests']+=1
-                    stats['retries']+=int(attempt>0)
-                    begin=time.monotonic_ns()
-                try:
-                    _,raw=self.send(f"PULL {i} {self.cfg['gen']} {n}")
-                finally:
-                    if stats is not None:
-                        elapsed=time.monotonic_ns()-begin
-                        stats['request_ns']+=elapsed
-                        stats['slowest_ns']=max(stats['slowest_ns'],elapsed)
-                if stats is not None:
-                    stats['reply_bytes']+=len(raw)
-                tag,count,cap,*data=raw.split()
-                if tag!=b'@RAM':raise ValueError('缓存回复缺失')
-                self.status[str(i)]=dict(capacity=int(cap),count=int(count))
-                if n<65534:
-                    begin=time.monotonic_ns()
-                    row=unpack_frame(bytes.fromhex(data[0].decode()),self.cfg['gen'])
-                    if stats is not None:
-                        stats['decode_ns']+=time.monotonic_ns()-begin
-                        stats['frames']+=1
-                    return row
-                return
-            except (IndexError,ValueError,TimeoutError,OSError):
-                if attempt==2:raise ValueError(f'无线接收板 {i} 缓存读取失败，请检查供电和固件')
+    def inspect(self,i,alive=lambda:True):
+        from csi_lab.readout import query_cache
+
+        status=query_cache(self.port,i,self.cfg['gen'],alive)
+        previous=self.status.get(str(i))
+        if previous and previous['capacity']!=status['capacity']:
+            raise RuntimeError(f'无线接收板 {i} 缓存容量发生变化，请重新连接')
+        self.status[str(i)]=status
+        return status
 
     def close(self):
         self.send('STOP')
@@ -112,17 +91,20 @@ class Burst:
                 self.active=None
                 self.phase='就绪'
             if now>=self.next_poll:
-                for i in self.remote:self.pull(i,65535)
+                for i in self.remote:self.inspect(i)
                 self.next_poll=now+4
                 self.phase='就绪'
             return
         if self.active!=arm:
+            if self.consumed:raise ValueError('本轮缓存已封存，请重新连接后再采集')
             self.active=arm
             self.phase='准备'
             self.start=now+.35
             self.index=0
         if self.phase=='准备' and now>=self.start:
-            for i in self.remote:self.pull(i,65534)
+            for i in self.remote:
+                if self.inspect(i)['count']:raise ValueError('本轮缓存非空，请重新连接')
+            self.consumed=True
             count=min(n+max(8,n//5),min(v['capacity'] for v in self.status.values()))
             if count<n:raise ValueError('可用缓存不足')
             self.end=time.monotonic()+count*self.cfg['period']/1e6+.04
@@ -133,18 +115,25 @@ class Burst:
             if now>=self.end:
                 self.send('STOP')
                 time.sleep(.06)
-                for i in self.remote:self.pull(i,65535)
-                self.limit=max(v['count'] for v in self.status.values())
+                for i in self.remote:self.inspect(i)
+                from csi_lab.readout import Reader,transfer_stats
+
+                reader=Reader(self.port,self.cfg['gen'],transfer_stats(),lambda:True)
+                self.stream=reader.stream(
+                    {str(i):(i,self.status[str(i)]['count']) for i in self.remote},
+                    {r:v['capacity'] for r,v in self.status.items()})
+                self.received=dict.fromkeys(self.status,0)
                 self.phase='回传中'
             elif now>=self.next_poll:
                 self.send('RUN '+str(min(2500,max(1,int((self.end-now)*1000)))))
                 self.next_poll=now+1
         if self.phase=='回传中':
-            for j in range(3):
-                if self.index>=self.limit:
+            for _ in range(16):
+                result=next(self.stream,None)
+                if result is None:
                     self.phase='已回传'
                     break
-                for i in self.remote:
-                    if self.index<self.status[str(i)]['count']:
-                        rows.setdefault(str(i),[]).append(self.pull(i,self.index))
-                self.index+=1
+                r,row=result
+                rows.setdefault(r,[]).append(row)
+                self.received[r]+=1
+                self.index=max(self.received.values())

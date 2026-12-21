@@ -5,7 +5,7 @@ from itertools import count
 from types import SimpleNamespace
 
 import pytest
-from test_control import Node
+from test_control import Node, info_reply
 from test_hub import hub as hub_fixture
 from test_inventory import scan
 from test_plans import checked, create_plans
@@ -156,6 +156,8 @@ def test_air_needs_valid_preview_before_ready(monkeypatch, bad, secondary):
         def cmd(self, fid, line):
             assert fid == 1
             actions.append(line.split()[0])
+            if line.startswith(("INFO", "WHO")):
+                self.extra = info_reply(fid if line == "INFO" else int(line.split()[1]))
             return [fid, 0, 11, 0, 0, 0, 0, 38000, self.gen]
 
         def read(self, fid, noise):
@@ -191,7 +193,7 @@ def test_air_needs_valid_preview_before_ready(monkeypatch, bad, secondary):
         else:
             with pytest.raises(ValueError, match="有效 CSI"):
                 driver.configure(payload, observation=True)
-        assert actions[:5] == ["INFO", "HOME", "AIR", "CFG", "KEEP"]
+        assert actions[:6] == ["INFO", "HOME", "WHO", "AIR", "CFG", "KEEP"]
     finally:
         driver.close()
     assert "HALT" in actions

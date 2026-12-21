@@ -10,11 +10,20 @@ from test_hub import headers
 from test_hub import hub as hub_fixture
 from test_plans import checked, create_plans
 
+from csi_lab.board_info import parse_info
 from csi_lab.frames import Frame, pack
 from csi_lab.nodes import node_app
 from csi_lab.store import uid
 
 hub = hub_fixture
+
+
+def info_reply(fid, boot="0011223344556677"):
+    return f"@CAP 1 {fid} 123456789ab{fid} 0.5.0 0011223344556677 {boot} 3456 1 8388608 1228 4 3 3f1ff usb,ethernet,air,cache 1 |Dec 21 2026 10:20:00".encode()
+
+
+def info(fid, boot="0011223344556677"):
+    return parse_info(info_reply(fid, boot), fid)
 
 
 class Node:
@@ -39,7 +48,12 @@ class Node:
         self.c.headers["Authorization"] = "Bearer " + creds["token"]
         self.peer = {"node_id": creds["node_id"], "node_instance_id": uid()}
         boards = [
-            {"firmware_id": i, "hardware_id": f"serial-{i}", "port": f"COM{i}"}
+            {
+                "firmware_id": i,
+                "info": info(i),
+                "hardware_id": f"serial-{i}",
+                "port": f"COM{i}",
+            }
             for i in firmware_ids
         ]
         hello = checked(

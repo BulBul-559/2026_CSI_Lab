@@ -17,6 +17,25 @@ def cache_duration_ms(target, period_us, capacity):
 def drain_timeout_ms(target, cached_receivers):
     if not cached_receivers:
         return 15000
-    # Both C5s use the same bridge. Budget up to 100 ms per indexed PULL
-    # including radio retries plus time for the last block and its receipt.
+    # Both C5s use the same bridge. Allow 100 ms per slot in the worst case
+    # (RANGE window reduced to one), plus the final block and its receipt.
     return max(60000, 15000 + 100 * cache_slots(target) * cached_receivers)
+
+
+RANGE_FIRMWARE = "0.5.0"
+
+
+def range_issue(info):
+    # Earlier development builds shared the version string, but exposed
+    # multiple protocols and cannot answer a read-only RANGE status request.
+    if not info:
+        return (
+            "未确认 RANGE 能力，请重新检测设备，旧固件请升级到 "
+            + RANGE_FIRMWARE
+            + " 专用版"
+        )
+    if info.get("protocols") != [3] or info.get("firmware") != RANGE_FIRMWARE:
+        return (
+            "固件不兼容，请将参与板卡统一升级到 " + RANGE_FIRMWARE + " 的 RANGE 专用版"
+        )
+    return None

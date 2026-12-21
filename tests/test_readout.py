@@ -1,11 +1,19 @@
-"""Replay the same indexed CSI on old, wrapped and batched paths."""
+"""RANGE recovery, bounded retries and frozen snapshot invariants."""
 
 import zlib
 from collections import Counter
 
 import pytest
 
-from csi_lab.readout import CHECK, HEADER, QUERY, Reader, exchange, negotiate
+from csi_lab.readout import (
+    CHECK,
+    HEADER,
+    QUERY,
+    Reader,
+    exchange,
+    query_cache,
+    transfer_stats,
+)
 from modes import HEAD
 from transport import unpack_frame
 
@@ -31,7 +39,8 @@ class Board:
 
     def __call__(self, port, line, until, alive):
         cmd, p, g, req, first, mask = line.split()
-        ver = int(cmd[-1])
+        assert cmd == "READ3"
+        ver = 3
         p, g, req, first, mask = map(int, [p, g, req, first, mask])
         self.requests.append((p, first, mask))
         total = [41, 32][p]
@@ -72,34 +81,21 @@ class Board:
                 yield raw
 
 
-def read(board, version=3, size=16):
-    stats = dict.fromkeys(
-        [
-            "requests",
-            "retries",
-            "reply_bytes",
-            "decode_ns",
-            "frames",
-            "request_ns",
-            "slowest_ns",
-        ],
-        0,
-    )
-    reader = Reader(None, 123, version, stats, lambda: True, size, board)
+def read(board, size=16):
+    stats = transfer_stats()
+    reader = Reader(None, 123, stats, lambda: True, size, board)
     return reader.stream({"A": (0, 41), "B": (1, 32)}, {"A": 1228, "B": 1228}), stats
 
 
-@pytest.mark.parametrize("ver,window", [(2, 1), *((3, k) for k in (1, 2, 4, 8, 16))])
-def test_fixed_frames(ver, window):
+@pytest.mark.parametrize("window", [1, 2, 4, 8, 16])
+def test_fixed_frames(window):
     board = Board()
-    stream, stats = read(board, ver, window)
+    stream, stats = read(board, window)
     output = {"A": [], "B": []}
     for lane, row in stream:
         output[lane].append(row)
     for peer, (r, count) in enumerate([("A", 41), ("B", 32)]):
-        assert output[r] == [
-            unpack_frame(bytes.fromhex(frame(peer, i).hex()), 123) for i in range(count)
-        ]
+        assert output[r] == [unpack_frame(frame(peer, i), 123) for i in range(count)]
         assert stats["lanes"][r]["prefix"] == count
     assert stats["frames"] == 73 and not stats["retries"]
     assert [r[0] for r in board.requests[:6]] == [0, 1, 0, 1, 0, 1]
@@ -113,7 +109,8 @@ def test_holes_reorder_corrupt_and_duplicates():
     assert [r[0] for lane, r in rows if lane == "A"] == list(range(10, 51))
     assert stats["bad_replies"] == 4 and stats["duplicates"] == 2
     assert stats["retries"] == 10
-    assert board.requests[3] == (0, 0, 0b1111100)
+    assert board.requests[3] == (0, 2, 0b11111)
+    assert stats["min_window"] < 16 and stats["shrinks"] >= 1
     assert board.calls[0, 0] == 1 and board.calls[0, 4] == 2
 
 
@@ -135,14 +132,50 @@ def test_mismatched_snapshot(fault):
         list(read(Board(fault))[0])
 
 
-def test_negotiation():
-    old = {"protocols": [1]}
-    new = {"protocols": [1, 2, 3]}
-    assert negotiate(new, [new, new]) == 3
-    assert negotiate(new, [new, old]) == 2
-    assert negotiate(new, [new, None]) == 1
-    assert negotiate(old, [new]) == 1
-    assert negotiate(new, [new], 1) == 1
+def test_read_only_metadata_and_freeze_are_distinct():
+    board = Board()
+    assert query_cache(None, 0, 123, rpc=board) == {"count": 41, "capacity": 1228}
+    assert board.requests == [(0, QUERY, 0)]
+    list(read(board)[0])
+    assert board.requests[1:3] == [(0, 41, 0), (1, 32, 0)]
+
+
+def test_outage_splits_bitmap_and_does_not_reread_received_indices():
+    board = Board()
+
+    def scatter(*args):
+        for packet in board(*args):
+            _, _, peer, _, _, _, _, start, index, *_ = HEADER.unpack_from(packet)
+            if (
+                peer == 0
+                and start == 0
+                and index in (0, 3, 15)
+                and board.calls[peer, index] == 1
+            ):
+                continue
+            yield packet
+
+    stream, stats = read(scatter)
+    assert len(list(stream)) == 73
+    assert board.requests[3:5] == [(0, 0, 9), (0, 15, 1)]
+    assert stats["retries"] == 3 and stats["min_window"] == 8
+    assert board.calls[0, 9] == 1
+
+
+def test_cancel_during_reply_does_not_emit_or_retry():
+    board = Board()
+    stats = transfer_stats()
+    reader = Reader(None, 123, stats, lambda: len(board.requests) < 2, rpc=board)
+    with pytest.raises(TimeoutError, match="回传中断"):
+        next(reader.stream({"A": (0, 41)}, {"A": 1228}))
+    assert len(board.requests) == 2 and stats["frames"] == 0
+
+
+def test_no_metadata_no_data_reads():
+    calls = []
+    with pytest.raises(TimeoutError, match="RANGE"):
+        query_cache(None, 1, 123, rpc=lambda _, line, *args: calls.append(line) or ())
+    assert len(calls) == 3 and all(x.endswith(" 65535 0") for x in calls)
 
 
 def test_uart_resume_after_incomplete_frame():

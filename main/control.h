@@ -7,11 +7,6 @@ typedef struct {
 static QueueHandle_t controls;
 static int owner=-1, target=-1;
 static control_t remote_cmd;
-typedef struct {
-    uint32_t magic,epoch,index,count,bytes;
-    frame_t frame;
-} cache_reply_t;
-static QueueHandle_t answers;
 static int recorder=-1;
 static int64_t deadline;
 static atomic_int asking=-1;
@@ -72,15 +67,12 @@ static void on_control(const esp_now_recv_info_t *info,const uint8_t *data,int l
     if(len==sizeof(range_reply_t)&&peer>=0&&!memcmp(info->src_addr,address(peer),6)){
         xQueueSend(ranges,data,0);return;
     }
-    if(len==sizeof(cache_reply_t)&&peer>=0&&!memcmp(info->src_addr,address(peer),6)){
-        xQueueSend(answers,data,0);return;
-    }
     if(len!=sizeof(control_t))return;
     for(int i=0;i<3;i++){
         if(i==id||memcmp(info->src_addr,address(i),6))continue;
         control_t msg;
         memcpy(&msg,data,sizeof(msg));
-        if(msg.magic!=0x354c5443||msg.op>READ_RANGE||!msg.epoch)return;
+        if(msg.magic!=0x354c5443||msg.op==4||msg.op>READ_RANGE||!msg.epoch)return;
         if(msg.op==ANNOUNCE){last_beat[i]=(unsigned)(esp_timer_get_time()/1000);return;}
         if(msg.op==PRESENCE_REPLY){echoed[i]=msg.epoch;return;}
         msg.op|=(uint32_t)i<<8;
@@ -91,7 +83,6 @@ static void on_control(const esp_now_recv_info_t *info,const uint8_t *data,int l
 static void init_control(void){
     init_frame_cache();
     init_board_info();
-    answers=xQueueCreate(2,sizeof(cache_reply_t));assert(answers);
     ranges=xQueueCreate(16,sizeof(range_reply_t));assert(ranges);
     stream_done=xQueueCreate(1,sizeof(uint8_t));assert(stream_done);
     controls=xQueueCreate(8,sizeof(control_t));assert(controls);
@@ -151,17 +142,6 @@ static void service_control(void){
         send_range(sender,m);
         return;
     }
-    if(op==4&&sender==recorder&&m.epoch==gen){
-        if(m.ch==CACHE_CLEAR&&!frozen)used=0;
-        touch_cache();
-        cache_reply_t ans={.magic=0x35584951,.epoch=m.epoch,.index=m.ch,.count=used,.bytes=capacity};
-        if(m.ch<used&&!read_frame(m.ch,&ans.frame)){
-            // Old and new relays both reject invalid lengths before encoding.
-            ans.frame.len=UINT16_MAX;
-        }
-        esp_now_send(address(sender),(uint8_t*)&ans,sizeof(ans));
-        return;
-    }
     if(op==5&&sender==recorder&&m.epoch==gen){home();return;}
     if(op==1&&source<0){
         if(m.mode>17||m.period<500||m.period>100000)return;
@@ -177,70 +157,26 @@ static void service_control(void){
     if(!op)home();
     else until=(uint32_t)esp_timer_get_time()+4000000;
 }
-// The command loop is the only writer. Count data pulls only, excluding
-// capacity checks and clears so the host can retain its PULL baseline.
+// Count only data indices. Status and freeze acknowledgements are separate.
 static struct {
-    unsigned epoch, pulls, sends, timeouts, peak;
+    unsigned epoch, indices, sends, timeouts, peak;
     int64_t wait_us, encode_us;
-} pull_stats;
-static esp_err_t pull_report(unsigned epoch,char *out){
-    if(!epoch||epoch!=pull_stats.epoch)return ESP_ERR_INVALID_STATE;
-    sprintf(out,"@PSTAT %u %u %u %u %u %lld %lld",epoch,pull_stats.pulls,pull_stats.sends,
-        pull_stats.timeouts,pull_stats.peak,(long long)pull_stats.wait_us,(long long)pull_stats.encode_us);
+} range_stats;
+static esp_err_t range_report(unsigned epoch,char *out){
+    if(!epoch||epoch!=range_stats.epoch)return ESP_ERR_INVALID_STATE;
+    sprintf(out,"@PSTAT %u %u %u %u %u %lld %lld",epoch,range_stats.indices,range_stats.sends,
+        range_stats.timeouts,range_stats.peak,(long long)range_stats.wait_us,(long long)range_stats.encode_us);
     return ESP_OK;
 }
-static esp_err_t cache_control(int dst,control_t msg,char *out){
-    if(dst<0||dst>1||dst==id||!msg.epoch||until||recorder>=0)return ESP_ERR_INVALID_ARG;
+static esp_err_t cache_control(int dst,control_t msg){
+    if(dst<0||dst>1||dst==id||!msg.epoch||until||recorder>=0||
+       (msg.op!=3&&msg.op!=5))return ESP_ERR_INVALID_ARG;
     msg.magic=0x354c5443;
-    if(msg.op!=4){
-        for(int j=0;j<3;j++){
-            esp_now_send(address(dst),(uint8_t*)&msg,sizeof(msg));
-            vTaskDelay(pdMS_TO_TICKS(24));
-        }
-        return ESP_OK;
-    }
-    cache_reply_t ans;
-    bool data=msg.ch<CACHE_CLEAR;
-    if(msg.epoch!=pull_stats.epoch){
-        memset(&pull_stats,0,sizeof(pull_stats));
-        pull_stats.epoch=msg.epoch;
-    }
-    if(data)pull_stats.pulls++;
-    xQueueReset(answers);
-    asking=dst;
-    for(int j=0;j<4;j++){
-        int64_t start=esp_timer_get_time();
+    for(int j=0;j<3;j++){
         esp_now_send(address(dst),(uint8_t*)&msg,sizeof(msg));
-        bool ok=xQueueReceive(answers,&ans,pdMS_TO_TICKS(70));
-        int64_t received=esp_timer_get_time();
-        if(data){
-            pull_stats.sends++;
-            pull_stats.wait_us+=received-start;
-            unsigned depth=uxQueueMessagesWaiting(answers)+(ok?1:0);
-            if(depth>pull_stats.peak)pull_stats.peak=depth;
-            if(!ok)pull_stats.timeouts++;
-        }
-        if(!ok||ans.magic!=0x35584951||ans.epoch!=msg.epoch||ans.index!=msg.ch)continue;
-        asking=-1;
-        int n=sprintf(out,"@RAM %u %u ",(unsigned)ans.count,(unsigned)ans.bytes);
-        if(msg.ch<ans.count){
-            frame_t *f=&ans.frame;
-            if(f->len>508||f->epoch!=msg.epoch)return ESP_FAIL;
-            int size=offsetof(frame_t,buf)+f->len;
-            uint32_t crc=esp_rom_crc32_le(0,(uint8_t*)f,size);
-            memcpy(f->buf+f->len,&crc,4);
-            const char *hex="0123456789abcdef";
-            for(int i=0;i<size+4;i++){
-                uint8_t v=((uint8_t*)f)[i];
-                out[n++]=hex[v>>4];out[n++]=hex[v&15];
-            }
-        }
-        out[n]=0;
-        if(data)pull_stats.encode_us+=esp_timer_get_time()-received;
-        return ESP_OK;
+        vTaskDelay(pdMS_TO_TICKS(24));
     }
-    asking=-1;
-    return ESP_ERR_TIMEOUT;
+    return ESP_OK;
 }
 static esp_err_t relay(int dst,int ch,int mode,int period,unsigned epoch){
     if(id==2||dst==id||dst<0||dst>2||!epoch||owner>=0||use_native_usb)return ESP_ERR_INVALID_ARG;

@@ -42,6 +42,7 @@ export type Binding = {
 export type Connections = Record<string, Binding>;
 export type BoardLink = {
   info?: BoardInfo | null;
+  protocol_issue?: string | null;
   port: string;
   path: string;
   node_id: string;
@@ -277,7 +278,7 @@ export async function verifyCache(receiver: Board, info: Inventory) {
     option: { channel: 11, mode_id: 4, period_us: 10000 },
   });
   const id = "sessions/" + s.session_id;
-  // Cache sessions issue ARM/PULL only; never start a Run or take over another session.
+  // Inspect the cache without starting a Run or taking over another session.
   try {
     for (let i = 0; i < 32; i++) {
       await new Promise((r) => setTimeout(r, 350));

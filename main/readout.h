@@ -1,6 +1,5 @@
 // One independently checked record per datagram or COBS-delimited UART frame.
-// READ2 encapsulates the original single-index cache reply. READ3 additionally
-// checks the request number and the CRC saved by the C5 at capture time.
+// Check both the request number and the CRC saved by the receiver.
 #pragma once
 typedef struct __attribute__((packed)) {
     char magic[4];
@@ -19,7 +18,7 @@ static void reply_range(range_header_t header,frame_t *f){
         if(!f->len||f->len>508||f->epoch!=header.epoch||memcmp(f->magic,"C5IQ",4)||f->bad)return;
         unsigned size=offsetof(frame_t,buf)+f->len;
         uint32_t crc=frame_crc(f);
-        if(header.version==3&&memcmp(f->buf+508,&crc,4))return;
+        if(memcmp(f->buf+508,&crc,4))return;
         header.bytes=size+4;
         memcpy(raw+n,f,size);
         memcpy(raw+n+size,&crc,4);
@@ -53,27 +52,26 @@ static void reply_range(range_header_t header,frame_t *f){
         encoded[at++]=0;
         emit(encoded,at);
     }
-    if(f)pull_stats.encode_us+=esp_timer_get_time()-start;
+    if(f)range_stats.encode_us+=esp_timer_get_time()-start;
 }
 
 static void stream_range(const char *line){
     unsigned dst,epoch,request,first,mask;
-    bool batch=line[4]=='3';
     if(sscanf(line+6,"%u %u %u %u %u",&dst,&epoch,&request,&first,&mask)!=5||
        dst>1||dst==id||until||busy||source!=id||recorder>=0||!epoch||epoch!=gen||
-       !request||first>CACHE_SLOTS||mask>0xffff||(!batch&&mask>1))return;
-    if(pull_stats.epoch!=epoch){
-        memset(&pull_stats,0,sizeof(pull_stats));
-        pull_stats.epoch=epoch;
+       !request||mask>0xffff||(first>CACHE_SLOTS&&(first!=CACHE_QUERY||mask)))return;
+    if(range_stats.epoch!=epoch){
+        memset(&range_stats,0,sizeof(range_stats));
+        range_stats.epoch=epoch;
     }
-    range_header_t h={.magic={'C','S','B','2'},.version=batch?3:2,.peer=dst,
+    range_header_t h={.magic={'C','S','B','2'},.version=3,.peer=dst,
         .kind=!mask,.records=!!mask,.epoch=epoch,.request=request,.start=first};
-    control_t msg={0x354c5443,batch?READ_RANGE:4,epoch,batch||mask?first:CACHE_QUERY,mask,request};
+    control_t msg={0x354c5443,READ_RANGE,epoch,first,mask,request};
     if(mask){
-        pull_stats.pulls+=__builtin_popcount(mask);
-        pull_stats.sends++;
+        range_stats.indices+=__builtin_popcount(mask);
+        range_stats.sends++;
     }
-    xQueueReset(batch?ranges:answers);
+    xQueueReset(ranges);
     asking=dst;
     int64_t limit=esp_timer_get_time()+280000;
     if(esp_now_send(address(dst),(uint8_t*)&msg,sizeof(msg))==ESP_OK){
@@ -82,24 +80,16 @@ static void stream_range(const char *line){
             if(before>limit)break;
             frame_t *frame;
             static range_reply_t a;
-            static cache_reply_t b;
-            QueueHandle_t input=batch?ranges:answers;
-            bool found=xQueueReceive(input,batch?(void*)&a:(void*)&b,pdMS_TO_TICKS(52));
+            bool found=xQueueReceive(ranges,&a,pdMS_TO_TICKS(52));
             if(mask){
-                pull_stats.wait_us+=esp_timer_get_time()-before;
-                unsigned depth=uxQueueMessagesWaiting(input)+(found?1:0);
-                if(depth>pull_stats.peak)pull_stats.peak=depth;
+                range_stats.wait_us+=esp_timer_get_time()-before;
+                unsigned depth=uxQueueMessagesWaiting(ranges)+(found?1:0);
+                if(depth>range_stats.peak)range_stats.peak=depth;
             }
             if(!found)break;
-            if(batch){
-                if(a.request!=request||a.magic!=RANGE_MAGIC||a.epoch!=epoch||
-                   a.index>CACHE_QUERY||a.capacity>CACHE_SLOTS||a.count>a.capacity)continue;
-                h.count=a.count; h.capacity=a.capacity; h.index=a.index; frame=&a.frame;
-            }else{
-                if(b.magic!=0x35584951||b.epoch!=epoch||b.index!=msg.ch||
-                   b.bytes>CACHE_SLOTS||b.count>b.bytes)continue;
-                h.count=b.count; h.capacity=b.bytes; h.index=b.index; frame=&b.frame;
-            }
+            if(a.request!=request||a.magic!=RANGE_MAGIC||a.epoch!=epoch||
+               a.index>CACHE_QUERY||a.capacity>CACHE_SLOTS||a.count>a.capacity)continue;
+            h.count=a.count; h.capacity=a.capacity; h.index=a.index; frame=&a.frame;
             if(!mask){
                 if(h.index==CACHE_QUERY)reply_range(h,NULL);
                 break;
@@ -111,6 +101,6 @@ static void stream_range(const char *line){
             mask&=~bit;
         }while(mask);
     }
-    if(mask)pull_stats.timeouts++;
+    if(mask)range_stats.timeouts++;
     asking=-1;
 }

@@ -3,7 +3,7 @@
 import json
 from copy import deepcopy
 
-from .capacity import CACHE_TARGET, WIRED_TARGET
+from .capacity import CACHE_TARGET, WIRED_TARGET, range_issue
 from .http import find, require
 from .store import emit, now, one, rows
 
@@ -222,6 +222,7 @@ def status(cx, epoch):
                         "node_id": n["node_id"],
                         "node_name": n["name"],
                         "available": n["online"],
+                        "protocol_issue": range_issue(b.get("info")),
                         "state": state,
                         "presence": report,
                         "paused": paused,
@@ -447,20 +448,14 @@ def resolve(cx, inventory, spec, preferred_nodes=()):
     )
     n, b = hits[0]
     info = b.get("info")
-    if info:
-        require(
-            path in info["paths"] and 1 in info["protocols"],
-            409,
-            "BAD_PROTOCOL",
-            f"{label} 不支持当前路径或回传协议",
-        )
-    if dev["physical_id"] and n["trial_protocol"]:
-        require(
-            info,
-            409,
-            "IDENTITY_UNKNOWN",
-            f"{label} 未能核对已登记的物理标识，请重新检测",
-        )
+    issue = range_issue(info)
+    require(
+        not issue,
+        409,
+        "BAD_PROTOCOL" if info else "IDENTITY_UNKNOWN",
+        f"{label} {issue}",
+    )
+    require(path in info["paths"], 409, "BAD_PROTOCOL", f"{label} 不支持当前路径")
     require(
         not dev["hardware_id"] or dev["hardware_id"] == b["hardware_id"],
         409,

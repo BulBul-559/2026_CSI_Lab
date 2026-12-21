@@ -3,17 +3,16 @@
 #include "esp_heap_caps.h"
 
 // A session asks for up to 1024 matched packets. Allow the same 20% burst
-// margin as the host, independently on each receiver. Never use the special
-// PULL indices 65534 (clear) or 65535 (query) for data.
+// margin as the host, independently on each receiver. Index 65535 is reserved
+// for a read-only RANGE status query. Only a fresh ARM starts empty.
 enum {
     CACHE_TARGET = 1024,
     CACHE_SLOTS = CACHE_TARGET + CACHE_TARGET / 5,
     CACHE_INTERNAL_SLOTS = 128,
     CACHE_INTERNAL_RESERVE = 24 * 1024,
-    CACHE_CLEAR = 65534,
     CACHE_QUERY = 65535,
 };
-_Static_assert(CACHE_SLOTS < CACHE_CLEAR, "cache index overlaps control words");
+_Static_assert(CACHE_SLOTS < CACHE_QUERY, "cache index overlaps control words");
 _Static_assert(sizeof(frame_t) == 540, "existing relay wire format changed");
 
 // The application task owns this storage. The Wi-Fi callback only writes
@@ -83,9 +82,7 @@ static frame_t *cache_slot(unsigned index)
     return external_cache ? &external_cache[index] : internal_cache[index];
 }
 
-// The old relay computes the UART CRC *after* the wireless transfer. Keep a
-// second CRC in the four unused bytes at the end of buf while in PSRAM, so
-// corrupted cached data cannot acquire a fresh, apparently valid UART CRC.
+// Keep the original CRC in PSRAM, through the radio hop and the bridge.
 static uint32_t frame_crc(const frame_t *frame)
 {
     return esp_rom_crc32_le(0, (const uint8_t *)frame,

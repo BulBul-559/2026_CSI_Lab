@@ -9,11 +9,15 @@ typedef struct {
 static QueueHandle_t ranges;
 
 static void send_range(int peer,control_t m){
-    if(!m.period||m.mode>0xffff||m.ch>capacity)return;
+    if(!m.period||m.mode>0xffff||(m.ch>capacity&&(m.ch!=CACHE_QUERY||m.mode)))return;
     touch_cache();
     range_reply_t reply={.magic=RANGE_MAGIC,.request=m.period,.epoch=m.epoch,
         .index=CACHE_QUERY,.count=used,.capacity=capacity};
     if(!m.mode){
+        if(m.ch==CACHE_QUERY){
+            esp_now_send(address(peer),(uint8_t*)&reply,sizeof(reply));
+            return;
+        }
         // Seal only after the host has stopped TX and seen stable totals.
         if(used!=m.ch||uxQueueMessagesWaiting(queue))return;
         frozen=true;

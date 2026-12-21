@@ -8,6 +8,8 @@ from modes import Lab
 from radio import open_port
 from transport import Ethernet
 
+from .capacity import range_issue
+
 
 def parse_info(raw, fid):
     if b"@CAP " not in raw:
@@ -109,6 +111,8 @@ def enrich(scan):
 
 
 def verify_identity(board, info):
+    if issue := range_issue(info):
+        raise ValueError(f"板卡 {board.get('firmware_id', '?')} {issue}")
     expected = board.get("info")
     if expected and (
         not info

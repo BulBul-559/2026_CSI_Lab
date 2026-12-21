@@ -1,4 +1,4 @@
-"""Maximum cache window, slower firmware and shared Tx bridge."""
+"""Maximum cache window, fallback PSRAM capacity and shared Tx bridge."""
 
 import json
 import time
@@ -27,7 +27,7 @@ def test_cache_boundaries(hub):
     assert drain_timeout_ms(1024, 2) > drain_timeout_ms(1024, 1) > 120000
 
 
-def test_cache_waits_for_peer_and_handles_legacy(monkeypatch):
+def test_cache_waits_for_peer_and_handles_small_cache(monkeypatch):
     def prep(cap):
         return {
             "type": "prepare",
@@ -47,18 +47,31 @@ def test_cache_waits_for_peer_and_handles_legacy(monkeypatch):
     assert coordinator.cache_ready(commands, 128, 10000)
 
 
-def test_pull_interleaves_two_unequal_lanes(monkeypatch):
+def test_drain_queries_each_lane_before_range_but_never_on_abort(monkeypatch):
     calls = []
     clock = iter(range(100))
     monkeypatch.setattr(time, "monotonic", lambda: next(clock))
     bridge = Driver([])
+    bridge.tx = 2
+    bridge.c = {"gen": 123}
+    bridge.lab = SimpleNamespace(ports={2: None})
+    bridge.halt = lambda: None
+    status = {
+        "0": {"capacity": 1228, "count": 1228},
+        "1": {"capacity": 1228, "count": 1024},
+    }
     bridge.burst = SimpleNamespace(
-        status={
-            "0": {"capacity": 1228, "count": 1228},
-            "1": {"capacity": 1228, "count": 1024},
-        },
-        pull=lambda i, n: calls.append((i, n)) or n,
+        status=status,
+        inspect=lambda i, alive: calls.append(i) or status[str(i)],
     )
+
+    def stream(reader, buffered, capacities, pressure):
+        assert buffered == {"A": (0, 1228), "B": (1, 1024)}
+        assert capacities == {"A": 1228, "B": 1228}
+        calls.append("stream")
+        return ()
+
+    monkeypatch.setattr("csi_lab.board.Reader.stream", stream)
     command = {
         "type": "drain",
         "payload": {
@@ -68,14 +81,13 @@ def test_pull_interleaves_two_unequal_lanes(monkeypatch):
     }
     result = bridge.drain(command, lambda block: None, lambda: True)
     assert result == {"A": {"cache_count": 1228}, "B": {"cache_count": 1024}}
-    assert calls[:6] == [(0, 65535), (1, 65535), (0, 0), (1, 0), (0, 1), (1, 1)]
-    assert calls[-1] == (0, 1227)
+    assert calls == [0, 1, "stream"]
     calls.clear()
     bridge.drain({**command, "type": "abort"}, lambda _: None, lambda: True)
     assert not calls
 
 
-def test_cancel_interrupts_pull_and_seals_partial():
+def test_cancel_interrupts_range_and_seals_partial():
     replies = []
     ends = []
 
@@ -83,7 +95,7 @@ def test_cancel_interrupts_pull_and_seals_partial():
         if command["type"] == "drain":
             agent.revoked.add("run")
             alive()
-            raise AssertionError("did not interrupt PULL")
+            raise AssertionError("did not interrupt RANGE")
         return {}
 
     driver = SimpleNamespace(drain=drain, close=lambda: None)
@@ -96,7 +108,7 @@ def test_cancel_interrupts_pull_and_seals_partial():
     )
     command = {
         "command_no": 1,
-        "command_id": "pull",
+        "command_id": "range",
         "run_id": "run",
         "session_id": "test",
         "type": "drain",

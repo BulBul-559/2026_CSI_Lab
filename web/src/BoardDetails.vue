@@ -5,12 +5,16 @@ import { api, action, busy } from "./api";
 import type { Board } from "./devices";
 const props = defineProps<{ board: Board }>();
 const emit = defineEmits<{ reload: [] }>();
-const info = computed(
-  () =>
-    props.board.links.find(
-      (l) => l.available && l.state !== "offline" && l.info,
-    )?.info,
-);
+const link = computed(() => {
+  const active = props.board.links.filter(
+    (l) => l.available && l.state !== "offline",
+  );
+  return (
+    active.find((l) => l.info) ??
+    active.find((l) => !l.paused && l.state !== "unverified")
+  );
+});
+const info = computed(() => link.value?.info);
 const draft = ref(""),
   editing = ref(false),
   revision = ref(0);
@@ -57,6 +61,9 @@ const time = (n?: number) => (n ? new Date(n).toLocaleString() : "暂无记录")
         <Pencil />改别名
       </button>
     </div>
+    <p v-if="link?.protocol_issue" class="compatibility" role="status">
+      {{ link.protocol_issue }}
+    </p>
     <details>
       <summary>固件 {{ info?.firmware || "未上报" }} · 设备详情</summary>
       <dl>
@@ -82,7 +89,11 @@ const time = (n?: number) => (n ? new Date(n).toLocaleString() : "暂无记录")
         <dd>{{ info?.slots ?? "未上报" }}</dd>
         <dt>协议</dt>
         <dd>
-          {{ info?.protocols.map((p) => "v" + p).join("、") || "未上报" }}
+          {{
+            info?.protocols
+              .map((p) => (p === 3 ? "RANGE v3" : "v" + p))
+              .join("、") || "未上报"
+          }}
         </dd>
         <dt>频段</dt>
         <dd>{{ info ? info.bands.join(" / ") + " GHz" : "未上报" }}</dd>
@@ -99,6 +110,14 @@ const time = (n?: number) => (n ? new Date(n).toLocaleString() : "暂无记录")
   </div>
 </template>
 <style scoped>
+.compatibility {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bad-bg);
+  color: var(--bad);
+  line-height: 1.55;
+}
 .identity {
   margin-top: 10px;
   font-size: 13px;

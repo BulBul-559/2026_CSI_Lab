@@ -8,24 +8,14 @@ from dataclasses import dataclass
 
 from transport import unpack_frame
 
+from .capacity import CACHE_TARGET, cache_slots
+
 HEADER = struct.Struct("<4sBBBBIIHHHHH")
 CHECK = struct.Struct("<I")
 QUERY = 65535
 MAX_WIRE = 600
-PROTOCOL = {1: "PULL", 2: "BIN", 3: "RANGE"}
-
-
-def negotiate(bridge, receivers, limit=3):
-    """Choose a path before requesting data. V2 wraps a legacy cache response."""
-    versions = (bridge or {}).get("protocols", [])
-    if 2 not in versions or limit == 1:
-        return 1
-    peers = [(rx or {}).get("protocols", []) for rx in receivers]
-    if not peers or any(1 not in p for p in peers):
-        return 1
-    if limit == 3 and 3 in versions and all(3 in p for p in peers):
-        return 3
-    return 2
+MAX_SLOTS = cache_slots(CACHE_TARGET)
+MAX_ATTEMPTS = 4
 
 
 def uncobs(data):
@@ -75,17 +65,16 @@ def exchange(port, request, until, alive):
 
 @dataclass(frozen=True)
 class Window:
-    version: int
     epoch: int
     peer: int
-    total: int
-    capacity: int
+    total: int | None
+    capacity: int | None
     first: int
     mask: int
     request: int
 
     def command(self):
-        return f"READ{self.version} {self.peer} {self.epoch} {self.request} {self.first} {self.mask}"
+        return f"READ3 {self.peer} {self.epoch} {self.request} {self.first} {self.mask}"
 
     def parse(self, raw):
         if (
@@ -98,13 +87,17 @@ class Window:
         )
         if (
             magic != b"CSB2"
-            or ver != self.version
+            or ver != 3
             or req != self.request
             or peer != self.peer
             or start != self.first
         ):
             raise ValueError("非本批回复")
-        if epoch != self.epoch or (count, cap) != (self.total, self.capacity):
+        if (
+            epoch != self.epoch
+            or not 0 <= count <= cap <= MAX_SLOTS
+            or (self.first != QUERY and (count, cap) != (self.total, self.capacity))
+        ):
             raise RuntimeError("冻结缓存的代次、容量或帧数发生变化")
         if (
             size != len(raw) - HEADER.size - 4
@@ -115,25 +108,59 @@ class Window:
         if not self.mask:
             if index != QUERY or size:
                 raise ValueError("冻结应答有误")
-            return QUERY, None
+            return QUERY, (count, cap) if self.first == QUERY else None
         bit = index - self.first
         if not 0 <= bit < 16 or index >= count or not self.mask & (1 << bit):
             raise ValueError("缓存索引不在请求范围内")
         return index, unpack_frame(raw[HEADER.size : -4], self.epoch)
 
 
+def query_cache(port, peer, epoch, alive=lambda: True, rpc=exchange):
+    """Read counts without freezing, clearing or consuming any cache slot."""
+    for _ in range(3):
+        if not alive():
+            raise TimeoutError("回传中断")
+        req = Window(epoch, peer, None, None, QUERY, 0, secrets.randbits(32) or 1)
+        for packet in rpc(port, req.command(), time.monotonic() + 0.25, alive):
+            if not alive():
+                raise TimeoutError("回传中断")
+            try:
+                _, (count, capacity) = req.parse(packet)
+            except ValueError:
+                continue
+            return {"count": count, "capacity": capacity}
+    raise TimeoutError(f"无线接收板 {peer} 未响应 RANGE 状态查询，请检查供电和固件")
+
+
+def transfer_stats(cached=True):
+    return {
+        "protocol": "RANGE" if cached else "wired",
+        "requests": 0,
+        "retries": 0,
+        "request_ns": 0,
+        "slowest_ns": 0,
+        "reply_bytes": 0,
+        "decode_ns": 0,
+        "frames": 0,
+    }
+
+
 class Reader:
-    def __init__(self, port, epoch, version, stats, alive, window=16, rpc=exchange):
-        self.port, self.epoch, self.version = port, epoch, version
-        self.window = 1 if version == 2 else window
-        if self.window not in (1, 2, 4, 8, 16):
+    def __init__(self, port, epoch, stats, alive, window=16, rpc=exchange):
+        self.port, self.epoch = port, epoch
+        if window not in (1, 2, 4, 8, 16):
             raise ValueError("回传窗口超出范围")
+        self.window = self.width = window
+        self.clean = 0
         self.rpc, self.stats, self.alive = rpc, stats, alive
         self.rtt = 0.065
         self.serial = secrets.randbits(31)
         stats.update(
-            protocol=PROTOCOL[version],
-            window=self.window,
+            protocol="RANGE",
+            window=window,
+            current_window=window,
+            min_window=window,
+            shrinks=0,
             lanes={},
             bad_replies=0,
             duplicates=0,
@@ -143,67 +170,99 @@ class Reader:
         if not self.alive():
             raise TimeoutError("回传中断")
 
-    def block(self, role, peer, count, cap, first, width):
+    def shrink(self):
+        self.clean = 0
+        if self.width > 1:
+            self.width //= 2
+            self.stats["shrinks"] += 1
+            self.stats["min_window"] = min(self.width, self.stats["min_window"])
+            self.stats["current_window"] = self.width
+
+    def request(self, req, wanted):
         stats = self.stats
-        lane = stats["lanes"][role]
-        missing = set(range(first, first + width)) if width else {QUERY}
-        pending = {}
-        prefix = first
-        for attempt in range(4):
-            self.check()
-            self.serial = self.serial % 0xFFFFFFFF + 1
-            mask = sum(1 << (idx - first) for idx in missing) if width else 0
-            request = Window(
-                self.version, self.epoch, peer, count, cap, first, mask, self.serial
-            )
-            stats["requests"] += 1
-            if attempt:
-                lane["retries"] += len(missing)
-                stats["retries"] += len(missing)
-            start = time.monotonic_ns()
-            timeout = min(0.55, max(0.085, self.rtt * 2.5, 0.05 + 0.010 * len(missing)))
+        stats["requests"] += 1
+        start = time.monotonic_ns()
+        timeout = min(0.55, max(0.085, self.rtt * 2.5, 0.05 + 0.010 * len(wanted)))
+        try:
             for data in self.rpc(
-                self.port, request.command(), time.monotonic() + timeout, self.alive
+                self.port, req.command(), time.monotonic() + timeout, self.alive
             ):
                 self.check()
                 stats["reply_bytes"] += len(data)
                 tick = time.monotonic_ns()
                 try:
-                    index, row = request.parse(data)
+                    index, row = req.parse(data)
                 except ValueError:
                     stats["bad_replies"] += 1
                     continue
                 finally:
                     stats["decode_ns"] += time.monotonic_ns() - tick
-                if index not in missing:
+                if index not in wanted:
                     stats["duplicates"] += 1
                     continue
-                missing.remove(index)
-                if row is not None:
-                    stats["frames"] += 1
-                    lane["verified"] += 1
-                    pending[index] = row
-                    while prefix in pending:
-                        yield pending.pop(prefix)
-                        prefix += 1
-                        lane["prefix"] = prefix
-                if not missing:
+                wanted.remove(index)
+                yield index, row
+                if not wanted:
                     break
+        finally:
             elapsed = time.monotonic_ns() - start
             stats["request_ns"] += elapsed
             stats["slowest_ns"] = max(stats["slowest_ns"], elapsed)
+        if not wanted:
+            self.rtt = 0.8 * self.rtt + 0.2 * elapsed / 1e9
+
+    def block(self, role, peer, count, cap, first, width):
+        lane = self.stats["lanes"][role]
+        missing = set(range(first, first + width)) if width else {QUERY}
+        pending = {}
+        prefix = first
+        for attempt in range(MAX_ATTEMPTS):
+            # Partition the outstanding bitmap by span, not population. Even
+            # widely spaced holes are each requested at most once per pass.
+            todo = missing.copy()
+            while todo:
+                self.check()
+                start = min(todo) if width else first
+                wanted = (
+                    {i for i in todo if i < start + self.width} if width else {QUERY}
+                )
+                todo -= wanted
+                mask = sum(1 << (i - start) for i in wanted) if width else 0
+                self.serial = self.serial % 0xFFFFFFFF + 1
+                req = Window(self.epoch, peer, count, cap, start, mask, self.serial)
+                if attempt:
+                    lane["retries"] += len(wanted)
+                    self.stats["retries"] += len(wanted)
+                for index, row in self.request(req, wanted):
+                    missing.remove(index)
+                    if row is not None:
+                        self.stats["frames"] += 1
+                        lane["verified"] += 1
+                        pending[index] = row
+                        while prefix in pending:
+                            self.check()
+                            lane["prefix"] = prefix + 1
+                            yield pending.pop(prefix)
+                            prefix += 1
+            self.check()
             if not missing:
-                if not attempt:
-                    self.rtt = 0.8 * self.rtt + 0.2 * elapsed / 1e9
+                if width and not attempt:
+                    self.clean += 1
+                    if self.clean >= 8:
+                        self.width = min(self.window, self.width * 2)
+                        self.stats["current_window"] = self.width
+                        self.clean = 0
                 return
+            self.shrink()
             self.rtt = min(0.22, self.rtt * 1.5)
-        self.check()
         lane["missing"] = sorted(missing)
         what = f"缓存索引 {sorted(missing)}" if width else "冻结确认"
-        raise TimeoutError(f"{role} 路{what}补读 3 次仍未收到有效回复")
+        raise TimeoutError(f"{role} 路{what}补读 3 次仍未收到有效回复，已停止回传")
 
     def stream(self, buffered, capacities, pressure=lambda: False):
         for r, (i, n) in buffered.items():
+            if not 0 <= n <= capacities[r] <= MAX_SLOTS:
+                raise ValueError(f"{r} 路缓存数量无效")
             self.stats["lanes"][r] = {
                 "total": n,
                 "verified": 0,
@@ -212,15 +271,11 @@ class Reader:
             }
             yield from self.block(r, i, n, capacities[r], n, 0)
         pos = dict.fromkeys(buffered, 0)
-        width = self.window
         while any(pos[r] < n for r, (_, n) in buffered.items()):
             if pressure():
-                width = max(1, width // 2)
-            else:
-                width = min(self.window, width * 2)
-            self.stats["current_window"] = width
+                self.shrink()
             for r, (i, n) in buffered.items():
-                size = min(width, n - pos[r])
+                size = min(self.width, n - pos[r])
                 if size:
                     for row in self.block(r, i, n, capacities[r], pos[r], size):
                         yield r, row

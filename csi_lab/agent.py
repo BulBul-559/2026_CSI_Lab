@@ -431,7 +431,7 @@ class Agent:
                     raise
                 # The next abort command seals the prefix already uploaded.
                 return
-            except (RuntimeError, TimeoutError, ValueError):
+            except (RuntimeError, OSError, ValueError):
                 if (
                     isinstance(self.driver, Driver)
                     and self.driver.burst

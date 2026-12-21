@@ -231,8 +231,15 @@ def test_agent(hub):
                 kw = {"content": data} if isinstance(data, bytes) else {"json": data}
                 return checked(client.request(method, path, headers=headers, **kw))
 
+            from test_control import info as board_info
+
             boards = [
-                {"firmware_id": i, "hardware_id": str(i), "port": "COM" + str(i)}
+                {
+                    "firmware_id": i,
+                    "info": board_info(i),
+                    "hardware_id": str(i),
+                    "port": "COM" + str(i),
+                }
                 for i in ids
             ]
             agent = Agent(call, cred["node_id"], boards, Generator(gate))

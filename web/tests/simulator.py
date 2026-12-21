@@ -114,7 +114,7 @@ def simulate(store):
                 fid = b["firmware_id"]
                 b["info"] = {
                     "physical_id": f"f0000000000{fid}",
-                    "firmware": "simulation",
+                    "firmware": "0.5.0",
                     "boot_id": "simulation",
                     "build_id": "mock",
                     "built_at": None,
@@ -122,7 +122,7 @@ def simulate(store):
                     "reset_reason": 1,
                     "psram_bytes": 8388608,
                     "slots": b["cache_capacity"],
-                    "protocols": [1],
+                    "protocols": [3],
                     "bands": ["2.4", "5"],
                     "modes": list(range(18)),
                     "paths": [b["path"]],

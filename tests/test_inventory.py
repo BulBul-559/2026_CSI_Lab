@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_control import Node, wait
+from test_control import info as board_info
 from test_hub import headers
 from test_hub import hub as hub_fixture
 from test_plans import checked, create_plans
@@ -21,7 +22,10 @@ def scan(node, devices, eth=None):
     payload = {
         **node.peer,
         "last_command_no": node.no,
-        "scan": {"devices": devices, "ethernet": eth},
+        "scan": {
+            "devices": [{"info": board_info(b["firmware_id"]), **b} for b in devices],
+            "ethernet": eth,
+        },
     }
     checked(node.c.post("exchange", json=payload))
 

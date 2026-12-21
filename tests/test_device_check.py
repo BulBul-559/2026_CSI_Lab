@@ -3,7 +3,7 @@
 from contextlib import ExitStack
 
 import pytest
-from test_control import Node
+from test_control import Node, info
 from test_hub import headers
 from test_hub import hub as hub_fixture
 from test_inventory import ETH, TX, A
@@ -13,13 +13,6 @@ from csi_lab.board_info import parse_info, verify_identity
 from csi_lab.store import uid
 
 hub = hub_fixture
-
-
-def info(fid, boot="0011223344556677"):
-    return parse_info(
-        f"@CAP 1 {fid} 123456789ab{fid} 0.3.0 0011223344556677 {boot} 3456 1 8388608 1228 1 3 3f1ff usb,ethernet,air,cache 1 |Dec 21 2026 10:20:00".encode(),
-        fid,
-    )
 
 
 def advertise(node, *boards):
@@ -54,8 +47,14 @@ def test_board_info_compatibility_and_boot():
     assert parse_info(b"", 1) is None
     with pytest.raises(ValueError):
         parse_info(b"@CAP 1 2 invalid", 1)
-    assert info(1)["protocols"] == [1] and 4 in info(1)["modes"]
-    verify_identity({}, None)
+    assert info(1)["protocols"] == [3] and 4 in info(1)["modes"]
+    for stale in (
+        None,
+        dict(info(1), protocols=[1, 2, 3]),
+        dict(info(1), firmware="0.3.0"),
+    ):
+        with pytest.raises(ValueError, match="升级"):
+            verify_identity({"firmware_id": 1}, stale)
     with pytest.raises(ValueError):
         verify_identity({"info": info(1)}, None)
     with pytest.raises(ValueError):
@@ -88,7 +87,8 @@ def test_pin_identity_rename_and_conflict(hub):
         assert devices(hub)[0]["state"] == "conflict"
         assert preflight().json()["error"]["code"] == "DEVICE_CONFLICT"
         advertise(n, a, {**tx, "info": dict(info(2), protocols=[2])})
-        assert preflight().json()["error"]["code"] == "BAD_PROTOCOL"
+        error = preflight().json()["error"]
+        assert error["code"] == "BAD_PROTOCOL" and "升级" in error["message"]
 
 
 def post(hub, url, values):

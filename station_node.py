@@ -1,4 +1,5 @@
 """One agent per PC. Map the USB adapter serial, not a machine-specific COM number."""
+from csi_lab.board_info import query, verify_identity
 from transport import Burst,ETH,Ethernet,KEY,wire_row
 import json
 import os
@@ -110,13 +111,17 @@ class Node:
                 lab.ports[i].timeout=.012
             lab.buf[i]=bytearray()
             lab.crc[i]=0
+            verify_identity({'firmware_id':i},query(lab,i,i))
             self.command(i,'HOME')
         if b in lab.ports:
             time.sleep(.45)
+            verify_identity({'firmware_id':c['src']},query(lab,b,c['src']))
             self.command(b,'AIR {src} {ch} {mode} {period} {gen}'.format(**c))
         if self.tx is not None and c['cache']:
             time.sleep(.45)
-            self.burst=Burst(c,self.command)
+            for i in c['cache']:
+                verify_identity({'firmware_id':i},query(lab,self.tx,i))
+            self.burst=Burst(c,self.command,lab.ports[self.tx])
             self.burst.arm()
         for i in lab.ports:
             line='CFG {src} {ch} {mode} {force} {period} {gen}'.format(**c)

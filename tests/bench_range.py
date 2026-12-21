@@ -1,6 +1,6 @@
 """Opt-in PC-A hardware bench. Fresh local Hub and on-disk archives per run.
 
-From repository root: python -m tests.bench_pull --hardware --path ethernet
+From repository root: python -m tests.bench_range --hardware --path ethernet
 The default action is read-only inspection. --trial and --capture drive real RF.
 """
 
@@ -10,7 +10,9 @@ import sys
 import threading
 import time
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -19,7 +21,7 @@ from test_hub import auth, client, headers
 from test_plans import publish
 from test_scene import scene
 
-from csi_lab import archive, objects
+from csi_lab import archive, objects, readout
 from csi_lab.agent import Agent
 from csi_lab.app import create_app
 from csi_lab.board import discover
@@ -57,6 +59,28 @@ def wait(hub, route, test, seconds=18):
         time.sleep(0.15)
 
 
+def inject_loss(stack, fault, out):
+    """Test only. Suppress valid replies between the real bridge and decoder."""
+    dropped = out["suppressed"] = []
+
+    def receive(*args):
+        for raw in readout.exchange(*args):
+            if len(raw) >= readout.HEADER.size:
+                header = readout.HEADER.unpack_from(raw)
+                peer, index = header[2], header[8]
+                if peer == 0 and (
+                    (fault == "once" and index in (2, 13) and index not in dropped)
+                    or (fault == "persistent" and index == 7)
+                ):
+                    dropped.append(index)
+                    continue
+            yield raw
+
+    stack.enter_context(
+        patch("csi_lab.board.Reader", partial(readout.Reader, rpc=receive))
+    )
+
+
 def start(stack, hub, opts):
     node = stack.enter_context(
         TestClient(node_app(hub.app.state.store), base_url="https://localhost/node/v1/")
@@ -83,7 +107,6 @@ def start(stack, hub, opts):
         }
 
     agent = Agent(call, cred["node_id"], scan()["devices"], scanner=scan, probe=poll)
-    agent.driver.read_limit = opts.protocol
     agent.driver.window = opts.window
     thread = threading.Thread(target=agent.run)
     thread.start()
@@ -253,8 +276,49 @@ def run(hub, spec, opts, out):
         url + "/trace",
         lambda t: result["state"] != "completed" or t["committed_ns"] is not None,
     )
+    if opts.fault == "persistent":
+        store = hub.app.state.store
+        with store.transaction() as cx:
+            row = one(
+                cx,
+                """SELECT p.status,i.item_id,i.record_count,e.summary FROM package p
+                JOIN item i USING(package_id) JOIN item_end e USING(item_id)
+                WHERE p.run_id=? AND i.role='A'""",
+                rec["run_id"],
+            )
+            if (
+                not row
+                or result["state"] != "interrupted"
+                or row["status"] != "incomplete"
+            ):
+                raise RuntimeError("持续丢帧后未安全停止")
+            stats = next(
+                a["transfer"]["driver"] for a in trace["agents"] if a.get("transfer")
+            )
+            prefix = archive.read_lane(store, archive.chunks(cx, row["item_id"]))
+            if (
+                out["suppressed"] != [7] * 4
+                or stats["retries"] != 3
+                or stats["lanes"]["A"]["missing"] != [7]
+                or row["record_count"] != 7
+                or [f.source_index for f in prefix] != list(range(7))
+                or json.loads(row["summary"])["end_reason"] != "readout_failed"
+            ):
+                raise RuntimeError("补读次数或失败前缀不符")
+        out["verified"] = {"failed_safely": True, "prefix": len(prefix)}
+        return
     if result["state"] != "completed":
         raise RuntimeError(trace["failure"])
+    if opts.fault == "once":
+        stats = next(
+            a["transfer"]["driver"] for a in trace["agents"] if a.get("transfer")
+        )
+        if (
+            sorted(out["suppressed"]) != [2, 13]
+            or stats["retries"] != 2
+            or stats["min_window"] != 8
+        ):
+            raise RuntimeError("缩窗或选择性重传不符合预期")
     write(
         hub, f"sessions/{sid}/stop", {"generation": req["generation"]}, ready["version"]
     )
@@ -380,19 +444,26 @@ def main():
     parser.add_argument("--trial", action="store_true")
     parser.add_argument("--capture", action="store_true")
     parser.add_argument(
-        "--visit", action="store_true", help="一次到访，六个配置各录 100 对，集中待审"
+        "--fault",
+        choices=["once", "persistent"],
+        help="仅在本机隔离测试中丢弃指定 RANGE 应答",
     )
     parser.add_argument(
-        "--protocol",
-        type=int,
-        choices=[1, 2, 3],
-        default=3,
-        help="最高允许协议，1 PULL、2 BIN、3 RANGE",
+        "--visit", action="store_true", help="一次到访，六个配置各录 100 对，集中待审"
     )
     parser.add_argument("--window", type=int, choices=[1, 2, 4, 8, 16], default=16)
-    parser.add_argument("--series",help="本机实验分组，仅写入隔离报告")
-    parser.add_argument("--warmup",action="store_true",help="将该轮标记为预热")
+    parser.add_argument("--series", help="本机实验分组，仅写入隔离报告")
+    parser.add_argument("--warmup", action="store_true", help="将该轮标记为预热")
     opts = parser.parse_args()
+    if opts.fault and (
+        not opts.capture
+        or opts.trial
+        or opts.rx != "double"
+        or opts.window != 16
+        or opts.count != 100
+        or opts.warmup
+    ):
+        parser.error("故障注入仅用于默认窗口、双缓存、100 对的独立录制")
     if opts.visit and (
         opts.rx == "single"
         or opts.count != 100
@@ -409,6 +480,8 @@ def main():
     print(root.name, flush=True)
     try:
         with ExitStack() as stack:
+            if opts.fault:
+                inject_loss(stack, opts.fault, out)
             code = uid()
             hub = stack.enter_context(client(create_app(root, code)))
             auth(hub, code)

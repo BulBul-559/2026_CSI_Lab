@@ -136,11 +136,7 @@ def transfer_progress(cx, run):
 
 def metrics(info, items):
     roles = {i["role"] for i in items}
-    if not isinstance(info, dict) or info.get("protocol") not in (
-        "BIN",
-        "PULL",
-        "RANGE",
-    ):
+    if not isinstance(info, dict) or info.get("protocol") != "RANGE":
         return None
     lanes = info.get("lanes")
     if not lanes or not isinstance(lanes, dict) or not lanes.keys() <= roles:
@@ -184,6 +180,11 @@ def metrics(info, items):
     verified = sum(l["verified"] for l in clean.values())
     return {
         "protocol": info["protocol"],
+        **{
+            k: info[k]
+            for k in ("current_window", "shrinks")
+            if type(info.get(k)) is int and 0 <= info[k] <= 65535
+        },
         "verified": verified,
         "total": total,
         "lanes": clean,

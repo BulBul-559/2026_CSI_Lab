@@ -11,7 +11,7 @@ from transport import ETH, Burst, Ethernet, wire_row
 
 from .board_info import parse_info, query, verify_identity
 from .capacity import CACHE_TARGET, cache_duration_ms
-from .readout import PROTOCOL, Reader, negotiate
+from .readout import Reader, transfer_stats
 
 SERIALS = {"68B1A67CFFBCF0118841157148E9DE0F": 2, "5C94142152": 0, "5C94141790": 1}
 
@@ -115,9 +115,7 @@ def scan_links(args):
 class Driver:
     def __init__(self, inventory):
         self.set_inventory(inventory)
-        self.read_limit = 3
         self.window = 16
-        self.read_protocol = 1
         self.pressure = lambda: False
         self.lab = None
         self.burst = None
@@ -196,7 +194,6 @@ class Driver:
         self.lab = Lab()
         self.lab.gen = self.c["gen"]
         self.line = "CFG {src} {ch} {mode} {force} {period} {gen}".format(**self.c)
-        board_info = {}
         for d in mine.values():
             i = d["firmware_id"]
             if d["path"] in ("air", "cache"):
@@ -215,21 +212,16 @@ class Driver:
             self.lab.buf[i] = bytearray()
             self.lab.crc[i] = 0
             _, extra = self.cmd(i, "INFO")
-            board_info[i] = parse_info(extra, i)
-            verify_identity(d, board_info[i])
+            verify_identity(d, parse_info(extra, i))
             self.cmd(i, "HOME")
         for d in mine.values():
-            if d["path"] in ("cache", "air") and d.get("info"):
+            if d["path"] in ("cache", "air"):
                 bridge = self.tx if d["path"] == "cache" else self.bridge
                 i = d["firmware_id"]
-                board_info[i] = query(self.lab, bridge, i)
-                verify_identity(d, board_info[i])
-        self.read_protocol = negotiate(
-            board_info.get(src), [board_info.get(i) for i in cache], self.read_limit
-        )
+                verify_identity(d, query(self.lab, bridge, i))
         if cache:
             time.sleep(0.45)
-            self.burst = Burst(self.c, self.cmd)
+            self.burst = Burst(self.c, self.cmd, self.lab.ports[src])
             self.burst.arm()
         for i in self.lab.ports:
             if i != self.bridge:
@@ -242,9 +234,7 @@ class Driver:
                 channel=cfg["channel"], mode_id=cfg["mode_id"], mode_source="requested"
             )
             if i in cache:
-                self.burst.pull(i, 65535)
-                self.burst.pull(i, 65534)
-                status = self.burst.status[str(i)]
+                status = self.burst.inspect(i)
                 target = p.get("required_slots", p.get("target_count", 1))
                 if status["count"]:
                     raise ValueError(f"{r} 路无线缓存在采集前未清空")
@@ -255,7 +245,7 @@ class Driver:
                     )
                 report.update(
                     cache_capacity=status["capacity"],
-                    read_protocol=PROTOCOL[self.read_protocol],
+                    read_protocol="RANGE",
                     count=status["count"],
                     source="RAM",
                 )
@@ -382,18 +372,7 @@ class Driver:
 
     def drain(self, cmd, append, alive):
         begin = time.monotonic_ns()
-        stats = self.transfer = {
-            "protocol": "PULL" if self.burst else "wired",
-            "requests": 0,
-            "retries": 0,
-            "request_ns": 0,
-            "slowest_ns": 0,
-            "reply_bytes": 0,
-            "decode_ns": 0,
-            "frames": 0,
-        }
-        if self.burst:
-            self.burst.stats = stats
+        stats = self.transfer = transfer_stats(bool(self.burst))
         if self.limit and cmd["type"] in ("drain", "trial_drain"):
             while self.sending and alive():
                 append(self.read())
@@ -414,8 +393,7 @@ class Driver:
             elif self.burst and cmd["type"] in ("drain", "trial_drain"):
                 if not alive():
                     raise TimeoutError("回传中断")
-                self.burst.pull(i, 65535)
-                status = self.burst.status[str(i)]
+                status = self.burst.inspect(i, alive)
                 count = status["count"]
                 if not 0 <= count <= status["capacity"]:
                     raise ValueError(f"{r} 路板端缓存数量无效")
@@ -424,7 +402,7 @@ class Driver:
         stats["frozen_ns"] = time.monotonic_ns() - begin
         stats["expected"] = sum(n for _, n in buffered.values())
         tick = time.monotonic_ns()
-        if self.read_protocol > 1 and buffered:
+        if buffered:
             capacities = {
                 r: self.burst.status[str(i)]["capacity"]
                 for r, (i, _) in buffered.items()
@@ -432,14 +410,13 @@ class Driver:
             reader = Reader(
                 self.lab.ports[self.tx],
                 self.c["gen"],
-                self.read_protocol,
                 stats,
                 alive,
                 self.window,
             )
             records = reader.stream(buffered, capacities, self.pressure)
         else:
-            records = self.legacy_stream(buffered, alive, stats)
+            records = ()
         for r, row in records:
             append({r: [row]})
             if p.get("trace_id") and time.monotonic_ns() >= tick:
@@ -464,7 +441,7 @@ class Driver:
                 tag, gen, *values = reply.split()
                 if tag == b"@PSTAT" and int(gen) == epoch and len(values) == 6:
                     fields = (
-                        "pulls",
+                        "indices",
                         "sends",
                         "timeouts",
                         "observed_peak",
@@ -481,25 +458,6 @@ class Driver:
                 "elapsed_ns": stats["readout_ns"],
             }
         return summary
-
-    def legacy_stream(self, buffered, alive, stats):
-        stats["lanes"] = {
-            r: {"total": n, "verified": 0, "retries": 0}
-            for r, (_, n) in buffered.items()
-        }
-        for index in range(max((n for _, n in buffered.values()), default=0)):
-            for r, (i, count) in buffered.items():
-                if index >= count:
-                    continue
-                if not alive():
-                    raise TimeoutError("回传中断")
-                before = stats["retries"]
-                row = self.burst.pull(i, index)
-                if self.burst.status[str(i)]["count"] != count:
-                    raise RuntimeError(f"{r} 路缓存数量变化")
-                stats["lanes"][r]["verified"] += 1
-                stats["lanes"][r]["retries"] += stats["retries"] - before
-                yield r, row
 
     def close(self):
         self.tele.pop("transfer", None)

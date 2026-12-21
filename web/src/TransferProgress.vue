@@ -3,12 +3,15 @@ import { computed } from "vue";
 import type { Run } from "./useFieldConsole";
 const props = defineProps<{ run: Run }>();
 const stats = computed(() => props.run.transfer);
-const names = { PULL: "逐帧", BIN: "二进制单帧", RANGE: "批量回传" };
 </script>
 <template>
   <section v-if="stats" class="transfer" aria-label="缓存回传与归档">
     <div class="flow">
-      <strong>{{ names[stats.protocol] }} · {{ stats.protocol }}</strong>
+      <strong>批量回传 · RANGE</strong>
+      <span v-if="stats.current_window"
+        >窗口 {{ stats.current_window }} 帧</span
+      >
+      <span v-if="stats.shrinks">已缩窗 {{ stats.shrinks }} 次</span>
       <span class="grow" />
       <span>已校验 {{ stats.verified }} / {{ stats.total }} 帧</span>
       <span v-if="stats.fps">{{ stats.fps }} 帧/秒</span>
