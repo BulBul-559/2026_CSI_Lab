@@ -1,0 +1,466 @@
+"""Read-only Q01 verification. Use an isolated, restored Hub directory."""
+
+import argparse
+import hashlib
+import json
+import sqlite3
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import h5py
+import numpy as np
+
+from csi_lab import analysis, frames, hdf, processing
+from csi_lab.http import Problem
+from csi_lab.matrix import radio_key
+from csi_lab.store import one, rows
+
+CONFIGS = {(ch, mode) for ch in (1, 6, 11) for mode in (1, 4)}
+TARGET = 100
+
+
+def check(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def candidates(cx):
+    return {
+        "queues": rows(
+            cx,
+            """SELECT q.queue_id, q.state, count(DISTINCT v.visit_id) visits,
+                    count(l.line_id) lines FROM queue q
+                    JOIN queue_visit v USING(queue_id) JOIN queue_line l USING(visit_id,queue_id)
+                    GROUP BY q.queue_id ORDER BY q.created_at DESC""",
+        ),
+        "releases": rows(
+            cx,
+            """SELECT r.release_id, w.state, r.completeness, w.total
+                    FROM visible_release r JOIN work w USING(work_id)
+                    ORDER BY r.created_at DESC""",
+        ),
+    }
+
+
+def identify(options, key, prefix):
+    ids = [v[key] for v in options if v[key].startswith(prefix)]
+    check(prefix and len(ids) == 1, f"{key} 未找到或不唯一，请用 --list 核对")
+    return ids[0]
+
+
+def itinerary(cx, qid, points):
+    q = one(cx, "SELECT state,scope,job_id FROM queue WHERE queue_id=?", qid)
+    check(q["state"] == "completed", "队列未完成")
+    review = json.loads(q["scope"])["review"]
+    actions = Counter(
+        r[0]
+        for r in cx.execute(
+            "SELECT action FROM audit WHERE entity_id=? AND result='ok'", (qid,)
+        )
+    )
+    check(
+        review in {"each", "visit"}
+        and actions["queue.started"] == points
+        and actions["queue.reviewed"] == points * (6 if review == "each" else 1),
+        "到位或审核次数不符",
+    )
+    records = rows(
+        cx,
+        """
+        SELECT v.ordinal visit, v.setup, l.ordinal, l.state, l.station_id, l.task_id,
+               l.plan_version_id, a.placement, a.run_id, a.session_id, a.stage, a.failure,
+               r.arrival, r.target_count, r.state run_state, s.config, p.package_id, p.status
+        FROM queue_visit v JOIN queue_line l USING(queue_id,visit_id)
+        LEFT JOIN queue_attempt a USING(line_id)
+        LEFT JOIN visible_run r ON r.run_id=a.run_id AND r.session_id=a.session_id
+             AND r.station_id=l.station_id AND r.plan_version_id=l.plan_version_id
+        LEFT JOIN session s ON s.session_id=a.session_id AND s.task_id=l.task_id
+        LEFT JOIN visible_package p ON p.run_id=r.run_id
+        WHERE v.queue_id=? ORDER BY v.ordinal,l.ordinal,a.started_at""",
+        qid,
+    )
+    check(
+        len(records) == 6 * points
+        and len({r["station_id"] for r in records}) == 6 * points,
+        "本用例要求每站六组，每组恰好一次录制，复采需单独核查",
+    )
+    fixed, devices, tasks, positions, coords, expected = (
+        set(),
+        set(),
+        set(),
+        set(),
+        set(),
+        {},
+    )
+    for i in range(points):
+        batch = records[i * 6 : i * 6 + 6]
+        check(
+            {r["visit"] for r in batch} == {i + 1}
+            and len({r["placement"] for r in batch})
+            == len({r["arrival"] for r in batch})
+            == 1,
+            f"到访 {i + 1} 站次错位或布置不一致",
+        )
+        setup = {p["role"]: p for p in json.loads(batch[0]["setup"])["points"]}
+        check(
+            set(setup) == {"tx", "A", "B"}
+            and setup["A"]["movement"] == "fixed"
+            and setup["B"]["movement"] == "moving",
+            "Q01 需要固定 Tx、固定 A、移动 B",
+        )
+        devices.add(tuple(setup[r]["device_id"] for r in ("tx", "A", "B")))
+        arrival = json.loads(batch[0]["arrival"]) if batch[0]["arrival"] else {}
+        check(arrival.get("confirmed"), f"到访 {i + 1} 无有效确认")
+        sites = {"tx": arrival["tx"], **{p["role"]: p for p in arrival["rx"]}}
+        for role, site in sites.items():
+            check(
+                site.get("tx_site_id", site.get("location_id"))
+                == setup[role]["point_id"]
+                and site["planned_xyz_m"] == setup[role]["xyz_m"],
+                "到位记录与计划点不符",
+            )
+        fixed.add(
+            tuple((setup[r]["point_id"], tuple(sites[r]["xyz_m"])) for r in ("tx", "A"))
+        )
+        positions.add(setup["B"]["point_id"])
+        coords.add(tuple(sites["B"]["xyz_m"]))
+        configs = set()
+        for r in batch:
+            check(
+                r["state"] == r["status"] == "accepted"
+                and r["run_state"] == "completed"
+                and r["stage"] == "sealed"
+                and not r["failure"]
+                and r["target_count"] == TARGET
+                and r["config"],
+                f"到访 {i + 1} 第 {r['ordinal']} 组无完整通过记录",
+            )
+            cfg = json.loads(r["config"])
+            key = cfg["channel"], cfg["mode_id"]
+            check(
+                cfg["bandwidth_hz"] == 20_000_000 and cfg["ltf"] == "auto",
+                "需 20 MHz 自动 LTF",
+            )
+            configs.add(key)
+            tasks.add((key, r["task_id"], r["plan_version_id"]))
+            expected[r["package_id"]] = {
+                **r,
+                "job_id": q["job_id"],
+                "sites": sites,
+                "setup": setup,
+            }
+        check(configs == CONFIGS, f"到访 {i + 1} 缺少预定频率或制式")
+    check(
+        len(fixed) == len(devices) == 1
+        and len(tasks) == 6
+        and len(coords) == len(positions) == points
+        and len(expected) == 6 * points,
+        "固定布置、收发机、任务版本或移动点数不符",
+    )
+    return expected, review
+
+
+def lane_check(raw, data, table, src, lane, index, cfg, row, di, counts):
+    role = "AB"[di]
+    excluded = {e["source_index"] for e in index["excluded"][role]}
+    valid = [frame for frame in lane if frame.source_index not in excluded]
+    src_rows = {v.source_index: i for i, v in enumerate(valid)}
+    pairs = np.full(len(valid), -1)
+    official = np.zeros(len(valid), bool)
+    picked = []
+    for no, e in enumerate(index["events"]):
+        idx = e["source_index"][role]
+        if idx is not None and e["status"] != "unmatched":
+            pairs[src_rows[idx]] = no
+            if e["window_no"]:
+                official[src_rows[idx]] = True
+                picked.append(idx)
+    chosen = [src_rows[i] for i in picked]
+    check(
+        raw.attrs["role"] == role
+        and raw["valid_mask"][:].all()
+        and np.array_equal(raw["pair_index"][:], pairs)
+        and np.array_equal(raw["official_mask"][:], official),
+        f"{role} 正式窗口或配对行不符",
+    )
+    for name in ("seq", "tx_us", "source_index", "rssi", "invalid", "drops"):
+        check(
+            np.array_equal(raw[name][:], [getattr(f, name) for f in valid]),
+            f"{role} 原始 {name} 不符",
+        )
+    values = processing.decode(valid, cfg)
+    check(np.array_equal(raw["cfr_raw"][:], values), f"{role} 原始复数值不符")
+    dest = (row, 0, slice(None), di)
+    check(
+        np.array_equal(data["cfr"][dest], values[chosen])
+        and data["valid_mask"][dest].all()
+        and data["tone_mask"][dest].all(),
+        f"{role} 正式序列不符",
+    )
+    check(
+        src["contributors"] == picked
+        and src["raw_rows"] == chosen
+        and src["weights"] == [1] * TARGET,
+        f"{role} 贡献帧映射不符",
+    )
+    offset = src["event_offset"]
+    expected = [
+        (row, 0, di, i, idx, lane[idx].seq, lane[idx].tx_us, 1.0)
+        for i, idx in enumerate(picked)
+    ]
+    check(
+        offset >= 0 and table[offset : offset + TARGET].tolist() == expected,
+        f"{role} 贡献帧事件不符",
+    )
+    counts.update(
+        items=1,
+        frames=len(lane),
+        excluded=len(excluded),
+        unmatched=int((pairs < 0).sum()),
+    )
+
+
+def package_check(store, cx, f, g, cell, rec, counts):
+    pid = cell["package_id"]
+    row = cell["row"]
+    cfg = json.loads(rec["config"])
+    pkg, manifest, index, lanes = analysis.source(store, cx, pid)
+    arc = f["packages"][pid]
+    check(
+        set(lanes) == {"A", "B"} and len(pkg["items"]) == 2 and len(arc["items"]) == 2,
+        "缺少双路记录",
+    )
+    check(
+        json.loads(arc["manifest"][()]) == manifest
+        and not manifest["errors"]
+        and manifest["run"]["run_id"] == rec["run_id"]
+        and manifest["run"]["arrival"] == rec["arrival"]
+        and manifest["session"]["session_id"] == rec["session_id"]
+        and manifest["session"]["config"] == rec["config"]
+        and cell["manifest_sha256"]
+        == one(
+            cx, "SELECT sha256 FROM asset WHERE asset_id=?", pkg["manifest_asset_id"]
+        )["sha256"],
+        "原始清单或会话不符",
+    )
+    decisions = rows(
+        cx, "SELECT * FROM review WHERE package_id=? ORDER BY revision_no DESC", pid
+    )
+    review = json.loads(arc["review"][()])
+    check(
+        decisions
+        and decisions[0]["review_id"] == cell["review_id"]
+        and decisions[0]["decision"] == "accepted"
+        and all(review[k] == v for k, v in decisions[0].items())
+        and not cell["annotation_id"],
+        "审核版本不符或存在事后修订，需人工复核",
+    )
+    devices = {d["role"]: d for d in manifest["devices"]}
+    check(set(devices) == set(rec["setup"]), "收发机角色不符")
+    for role, d in devices.items():
+        mapping = json.loads(d["mapping"])
+        info = mapping.get("info") or {}
+        check(d["device_id"] == rec["setup"][role]["device_id"], "收发机与到访记录不符")
+        if (
+            info.get("boot_id") == "simulation"
+            or info.get("build_id") == "mock"
+            or str(mapping.get("port")).startswith("SIM")
+        ):
+            counts["simulated_links"] += 1
+    rebuilt = frames.index_events(
+        lanes,
+        target=TARGET,
+        **{k: cfg[k] for k in ("channel", "secondary", "fmt", "length")},
+    )
+    check(
+        rebuilt == index == json.loads(arc["events"][()])
+        and index["selected"] == TARGET
+        and index["matched"] == pkg["matched"],
+        "从实收帧重建的配对事件不符",
+    )
+    counts.update(
+        packages=1, official_pairs=TARGET, extra_pairs=index["matched"] - TARGET
+    )
+    for di, item in enumerate(pkg["items"]):
+        role = "AB"[di]
+        iid = item["item_id"]
+        src = json.loads(g["capture/sources"][row, 0, di])
+        check(
+            all(src[k] == v for k, v in cell.items())
+            and src["role"] == item["role"] == role
+            and src["arrival"] == json.loads(rec["arrival"])
+            and src["session_id"] == rec["session_id"]
+            and all(
+                src["item"][k] == v
+                for k, v in item.items()
+                if k not in ("version", "note")
+            )
+            and item["placement"] == rec["sites"][role]
+            and item["device_id"] == devices[role]["device_id"]
+            and len(lanes[role]) == item["record_count"],
+            f"{role} 来源或位置不符",
+        )
+        lane_check(
+            arc["items"][iid],
+            g["dataset"],
+            g["capture/events"],
+            src,
+            lanes[role],
+            index,
+            cfg,
+            row,
+            di,
+            counts,
+        )
+
+
+def compare(store, cx, f, release, expected, points):
+    snap = json.loads(release["snapshot"])
+    spec = snap["spec"]
+    recipe = spec["recipe"]
+    check(
+        f["meta/release_id"].asstr()[()] == release["release_id"]
+        and f["meta/contract_name"].asstr()[()] == hdf.CONTRACT
+        and json.loads(f["manifest/descriptor"][()]) == snap,
+        "发布文件与冻结快照不符",
+    )
+    check(
+        spec["layout"] == "by_rx_tx"
+        and spec["target_role"] == "B"
+        and spec["roles"] == ["A", "B"]
+        and recipe["strategy"] == "sequence"
+        and recipe["first"] == 1
+        and recipe["last"] in (None, TARGET)
+        and not any(recipe["processing"].values()),
+        "请选择以 B 为目标、A/B 双路、关闭处理的完整序列",
+    )
+    check(
+        set(f["packages"]) == set(expected)
+        and len(f["groups"]) == 6
+        and set(f["groups"]) == set(snap["groups"]),
+        "发布范围与队列不符",
+    )
+    counts = Counter(simulated_links=0)
+    seen = set()
+    configs = set()
+    for gid, group in snap["groups"].items():
+        g = f["groups"][gid]
+        radio = group["config"]
+        configs.add((radio["channel"], radio["mode_id"]))
+        k, hz = processing.axis(radio)
+        check(
+            json.loads(g["radio"][()]) == radio
+            and np.array_equal(g["frequency/subcarrier_indices"][:], k)
+            and np.array_equal(g["frequency/frequencies_hz"][:], hz),
+            "信号组频率不符",
+        )
+        check(
+            g["dataset/cfr"].shape == (points, 1, TARGET, 2, len(k))
+            and len(g["capture/events"]) == points * 2 * TARGET
+            and g["capture/sources"].shape == (points, 1, 2)
+            and list(g["topology/roles"].asstr()[:]) == ["A", "B"]
+            and sorted(c["row"] for c in group["cells"]) == list(range(points)),
+            "组维度或行号不符",
+        )
+        locations = set()
+        for cell in group["cells"]:
+            pid = cell["package_id"]
+            check(pid in expected and pid not in seen, "来源丢失或重复")
+            seen.add(pid)
+            r = expected[pid]
+            row = cell["row"]
+            locations.add(cell["location_id"])
+            check(
+                cell["column"] == 0
+                and all(
+                    cell[k] == r[k]
+                    for k in ("job_id", "task_id", "station_id", "plan_version_id")
+                )
+                and radio == radio_key(json.loads(r["config"]))
+                and cell["location_id"]
+                == r["sites"]["B"]["location_id"]
+                == g["topology/location_ids"].asstr()[row]
+                and cell["tx_site_id"]
+                == r["sites"]["tx"]["tx_site_id"]
+                == g["topology/tx_site_ids"].asstr()[0],
+                f"配置、点位或归属不符 · {pid}",
+            )
+            try:
+                package_check(store, cx, f, g, cell, r, counts)
+            except (KeyError, IndexError, ValueError) as exc:
+                raise ValueError(
+                    f"到访 {r['visit']} 第 {r['ordinal']} 组 · {pid} · {exc}"
+                ) from exc
+        check(len(locations) == points, "同一信号组有重复位置")
+    check(configs == CONFIGS and seen == set(expected), "信号组或 Package 覆盖不全")
+    return counts
+
+
+def run(root, queue=None, release=None, *, points=17):
+    store = SimpleNamespace(root=Path(root).resolve())
+    uri = (store.root / "lab.sqlite").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as cx:
+        cx.row_factory = sqlite3.Row
+        cx.execute("PRAGMA query_only=ON")
+        cx.execute("BEGIN")
+        options = candidates(cx)
+        if queue is release is None:
+            return options
+        qid = identify(options["queues"], "queue_id", queue or "")
+        rid = identify(options["releases"], "release_id", release or "")
+        expected, review = itinerary(cx, qid, points)
+        rel = one(
+            cx,
+            """SELECT r.* FROM visible_release r JOIN work w USING(work_id)
+            WHERE r.release_id=? AND w.state='ready' AND r.completeness='complete'""",
+            rid,
+        )
+        check(rel, "未找到完整发布")
+        path = (store.root / "exports" / (rid + ".h5")).resolve()
+        check(
+            path.parent == store.root / "exports"
+            and path.stat().st_size == rel["size_bytes"],
+            "发布路径或长度不符",
+        )
+        with path.open("rb") as src:
+            sha = hashlib.file_digest(src, "sha256").hexdigest()
+            check(sha == rel["sha256"], "H5 文件摘要不符")
+        with h5py.File(path, "r") as f:
+            counts = compare(store, cx, f, rel, expected, points)
+        return dict(
+            queue_id=qid,
+            release_id=rid,
+            review=review,
+            visits=points,
+            scope="模拟板数据"
+            if counts["simulated_links"]
+            else "仅档案一致性，实板与移动需现场确认",
+            sha256=sha,
+            **counts,
+        )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--queue")
+    parser.add_argument("--release")
+    args = parser.parse_args()
+    if not (
+        (args.list and not args.queue and not args.release)
+        or (not args.list and args.queue and args.release)
+    ):
+        parser.error("请指定 --list，或同时指定 --queue 与 --release")
+    try:
+        print(
+            json.dumps(
+                run(args.root, args.queue, args.release), indent=2, ensure_ascii=False
+            )
+        )
+    except Problem as exc:
+        parser.error(exc.error["message"])
+    except (ValueError, KeyError, IndexError, TypeError, OSError, sqlite3.Error) as exc:
+        parser.error(str(exc))

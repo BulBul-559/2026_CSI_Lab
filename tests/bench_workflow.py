@@ -145,6 +145,8 @@ def verify(f, points, records):
 def test_queue_to_h5(hub, monkeypatch):
     points = int(os.environ.get("CSI_Q01_POINTS", "17"))
     assert 1 <= points <= 17
+    review = os.environ.get("CSI_Q01_REVIEW", "each")
+    assert review in {"each", "visit"}
     original = Boards.configure
 
     def configure(self, p, observation):
@@ -163,33 +165,62 @@ def test_queue_to_h5(hub, monkeypatch):
     with simulate(hub.app.state.store):
         ready(hub)
         root, scope = six(hub, points=points)
-        path = save(hub, root, {**scope, "review": "visit"})
+        if review == "visit":
+            scope["review"] = review
+        path = save(hub, root, scope)
         scene = checked(hub.get(root.removesuffix("/queues")))["scene_version_id"]
         for i in range(points):
             q = checked(hub.get(path))
+            assert q["scope"]["review"] == review
             v = q["visits"][i]
             assert q["next_visit_id"] == v["visit_id"]
             b = next(p for p in v["setup"]["points"] if p["role"] == "B")
             xyz = b["xyz_m"]
             token = begin(hub, path, q, xyz)
-            state = wait_review(hub, path, token)
-            visit = state["visits"][i]
-            assert state["pending"] == len(visit["lines"]) == 6
-            for line in visit["lines"]:
-                assert line["attempts"] == 1 and line["matched"] == 100
-                records[line["package_id"]] = i, line["station_id"], b["point_id"], xyz
-            checked(
-                post(
-                    hub,
-                    path + "/reviews",
-                    selection(hub, visit, token, xyz),
-                    state["version"],
+            for j in range(6 if review == "each" else 1):
+                state = wait_review(hub, path, token)
+                visit = state["visits"][i]
+                lines = visit["lines"]
+                assert len(lines) == 6 and state["accepted"] == len(records)
+                pending = lines[j : j + 1] if review == "each" else lines
+                assert state["pending"] == len(pending)
+                if review == "each":
+                    assert all(l["state"] == "accepted" for l in lines[:j])
+                    assert not any(l["attempts"] for l in lines[j + 1 :])
+                for line in pending:
+                    assert line["state"] == "review" and line["attempts"] == 1
+                    assert line["matched"] == 100 and line["package_id"] not in records
+                    records[line["package_id"]] = (
+                        i,
+                        line["station_id"],
+                        b["point_id"],
+                        xyz,
+                    )
+                checked(
+                    post(
+                        hub,
+                        path + "/reviews",
+                        selection(hub, visit, token, xyz),
+                        state["version"],
+                    )
                 )
-            )
-            print("Reviewed", i + 1, len(records), flush=True)
+                if review == "each" and j < 5:
+                    checked(post(hub, path + "/lease", {"token": token}))
+            print("Reviewed", review, i + 1, len(records), flush=True)
         q = checked(hub.get(path))
         assert q["state"] == "completed" and q["accepted"] == len(records) == points * 6
         assert len(checked(hub.get(path + "/attempts"))["items"]) == len(records)
+        with hub.app.state.store.transaction() as cx:
+            counts = dict(
+                cx.execute(
+                    "SELECT action,count(*) FROM audit WHERE entity_id=? GROUP BY action",
+                    (q["queue_id"],),
+                )
+            )
+            assert counts["queue.started"] == points
+            assert counts["queue.reviewed"] == (
+                points * 6 if review == "each" else points
+            )
     data = publish(hub, scene, q["plans"], len(records))
     with h5py.File(io.BytesIO(data)) as f:
         verify(f, points, records)
