@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 from test_readout import Board
 
-from csi_lab.agent import Agent, Upload
-from csi_lab.frames import Frame
+from csi_lab.agent import Agent, Preview, Upload
+from csi_lab.frames import Frame, unpack
 from csi_lab.readout import Reader, transfer_stats
 
 
@@ -154,3 +154,95 @@ def test_slow_upload_shrinks_and_recovers_range():
     assert stats["retries"] == 0 and len(rows) == stats["frames"] == 73
     for role, n in [("A", 41), ("B", 32)]:
         assert stats["lanes"][role]["prefix"] == n
+
+
+def test_slow_ack_coalesces_small_blocks_and_keeps_both_raw_streams(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        "csi_lab.agent.time",
+        SimpleNamespace(monotonic=lambda: clock.now, monotonic_ns=time.monotonic_ns),
+    )
+    received = {"left": [], "right": []}
+    jobs = []
+    sealed = {}
+
+    def call(path, data, headers, method):
+        parts = path.split("/")
+        role = parts[3]
+        if parts[-1] == "end":
+            sealed[role] = data
+            return {"sealed": True}
+        frames = unpack(data)
+        assert frames[0].source_index == len(received[role])
+        received[role].extend(frames)
+        return {
+            "next_chunk_no": int(parts[-1]) + 1,
+            "next_source_index": len(received[role]),
+        }
+
+    def submit(fn, *args):
+        job = Future()
+        jobs.append((job, fn, args))
+        return job
+
+    def release():
+        for job, fn, args in jobs:
+            job.set_result(fn(*args))
+        jobs.clear()
+
+    upload = new_upload(call, SimpleNamespace(submit=submit))
+    for batch in range(30):
+        clock.now += 0.25
+        upload.append(
+            {
+                role: [
+                    Frame(0, i, i * 10000, 0, None, 4, 11, 0, 0, -40, -88, qi).wire()
+                    for i in range(batch * 25, (batch + 1) * 25)
+                ]
+                for role, qi in (("A", b"ab"), ("B", b"cd"))
+            }
+        )
+    # Simulate 7.5 s without a single ACK. The initial partial blocks and
+    # two full blocks on each lane are queued, not 60 individual PUTs.
+    assert upload.backlogged and len(jobs) == 6
+    assert upload.metrics["coalesced"] == 1
+    release()
+    upload.append({})
+    assert not upload.backlogged and len(jobs) == 2
+    release()
+    upload.end({}, "complete")
+    assert upload.metrics["acks"] == 8
+    for role, qi in (("left", b"ab"), ("right", b"cd")):
+        assert [f.source_index for f in received[role]] == list(range(750))
+        assert [f.seq for f in received[role]] == list(range(750))
+        assert all(f.qi == qi for f in received[role])
+        assert sealed[role]["chunk_count"] == 4
+        assert sealed[role]["record_count"] == 750
+
+
+def test_live_preview_preserves_cursor_over_backpressure_and_recovers(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        "csi_lab.agent.time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    shown = []
+    agent = SimpleNamespace(
+        peer={},
+        showing=None,
+        upload=None,
+        display=SimpleNamespace(submit=lambda fn, batches: shown.extend(batches)),
+    )
+    preview = Preview(agent, command())
+    preview.append({"A": list(range(14))})
+    assert shown[-1]["first"] == 1 and len(shown[-1]["frames"]) == 14
+    agent.upload = SimpleNamespace(backlogged=True)
+    clock.now += 0.1
+    preview.append({"A": list(range(14, 38))})
+    assert shown[-1]["first"] == 31 and shown[-1]["frames"] == list(range(30, 38))
+    clock.now += 0.1
+    preview.append({"A": list(range(38, 48))})
+    assert len(shown) == 2
+    agent.upload.backlogged = False
+    clock.now += 0.3
+    preview.append({"A": list(range(48, 68))})
+    assert shown[-1]["first"] == 39 and shown[-1]["frames"] == list(range(38, 68))

@@ -177,6 +177,21 @@ def verify_locations(devices, local_node, remote_node, remote_rx):
     return result
 
 
+def delay_ack(stack, remote_node, out):
+    """Delay only this bench's remote PUT response, outside the DB transaction."""
+    receive = archive.receive
+    out["delayed_acks"] = 0
+
+    def delayed(store, binding, *args):
+        result = receive(store, binding, *args)
+        if binding.node_id == remote_node:
+            time.sleep(0.45)
+            out["delayed_acks"] += 1
+        return result
+
+    stack.enter_context(patch.object(archive, "receive", delayed))
+
+
 def start(stack, hub, opts, out):
     node = stack.enter_context(
         TestClient(node_app(hub.app.state.store), base_url="https://localhost/node/v1/")
@@ -184,6 +199,8 @@ def start(stack, hub, opts, out):
     remote_node = None
     if opts.remote_rx is not None:
         remote_node = remote_link(stack, hub, node, opts.node_port)
+        if opts.slow_remote_ack:
+            delay_ack(stack, remote_node, out)
     cred = pair_node(hub, node, "PC-A")
     node.headers["Authorization"] = "Bearer " + cred["token"]
 
@@ -545,6 +562,11 @@ def main():
         help="MiniHost 接收板固件 ID，使用独立 HTTPS 回环端口",
     )
     parser.add_argument("--node-port", type=int, default=19871)
+    parser.add_argument(
+        "--slow-remote-ack",
+        action="store_true",
+        help="隔离双机短测中仅延后 MiniHost 原始块确认 450 ms",
+    )
     parser.add_argument("--path", choices=["usb", "ethernet", "air"], default="usb")
     parser.add_argument(
         "--rx", choices=["wired", "double", "mixed", "single"], default="wired"
@@ -567,6 +589,13 @@ def main():
     parser.add_argument("--series", help="本机实验分组，仅写入隔离报告")
     parser.add_argument("--warmup", action="store_true", help="将该轮标记为预热")
     opts = parser.parse_args()
+    if opts.slow_remote_ack and (
+        opts.remote_rx is None
+        or not opts.capture
+        or opts.count != 100
+        or not opts.series
+    ):
+        parser.error("慢确认仅用于指定实验系列的双机 100 对录制")
     if opts.remote_rx is not None and (
         opts.path == "air"
         or opts.rx != "wired"
@@ -616,6 +645,15 @@ def main():
                 visit(hub, opts, out)
             else:
                 run(hub, config(opts, ids), opts, out)
+                if opts.slow_remote_ack:
+                    role = "AB"[opts.remote_rx]
+                    remote = out["trace"]["devices"][role]["node_id"]
+                    if not out["delayed_acks"] or not any(
+                        a["node_id"] == remote
+                        and (a.get("transfer") or {}).get("coalesced")
+                        for a in out["trace"]["agents"]
+                    ):
+                        raise RuntimeError("未观察到远端积压合并，不能计作慢确认验证")
         print(
             out.get("boards"),
             out.get("verified"),

@@ -89,9 +89,11 @@ class Upload:
         self.closed = threading.Event()
         self.sealed = set()
         self.finishing = False
+        self.backlogged = False
         self.pending = []
         self.metrics = {
             "upload_peak": 0,
+            "coalesced": 0,
             "upload_bytes": 0,
             "ack_ns": 0,
             "ack_max_ns": 0,
@@ -177,10 +179,20 @@ class Upload:
                 self.count[r] += 1
                 if len(self.buffers[r]) >= 256:
                     self.flush(r)
-        if time.monotonic() - self.flushed > 0.24:
+        now = time.monotonic()
+        if now - self.flushed > 0.24:
+            # The writer is serial. Until it catches up, keep reading into the
+            # next CSB1 block instead of queuing a small PUT every 240 ms.
+            # Full blocks above and the final flush in end() are unconditional.
+            if self.pending:
+                if not self.backlogged:
+                    self.metrics["coalesced"] += 1
+                self.backlogged = True
+                return
+            self.backlogged = False
             for r in self.paths:
                 self.flush(r)
-            self.flushed = time.monotonic()
+            self.flushed = now
 
     def end(self, summary, reason, active=None):
         self.finishing = True
@@ -247,19 +259,26 @@ class Preview:
         agent = self.agent
         if instant < self.next_send or (agent.showing and not agent.showing.done()):
             return
-        batches = [
-            {
-                **self.info,
-                "role": r,
-                "first": self.count[r] - len(buf) + 1,
-                "frames": list(buf),
-            }
-            for r, buf in self.buffers.items()
-            if buf
-        ]
+        # Under sustained upload pressure send only a recent preview sample.
+        # Keep the real cursor so the Hub can expose a display gap. This
+        # buffer is independent of the complete raw recording.
+        busy = agent.upload is not None and agent.upload.backlogged
+        batches = []
+        for role, buf in self.buffers.items():
+            if not buf:
+                continue
+            frames = list(buf)[-8:] if busy else list(buf)
+            batches.append(
+                {
+                    **self.info,
+                    "role": role,
+                    "first": self.count[role] - len(frames) + 1,
+                    "frames": frames,
+                }
+            )
         if batches:
             self.buffers.clear()
-            self.next_send = instant + 0.08
+            self.next_send = instant + (0.32 if busy else 0.08)
             agent.showing = agent.display.submit(self.send, batches)
 
 

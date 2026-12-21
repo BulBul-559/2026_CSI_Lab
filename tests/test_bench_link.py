@@ -5,6 +5,7 @@ import shutil
 import socket
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import bench_range as bench
@@ -15,6 +16,25 @@ from test_hub import hub as hub_fixture
 from csi_lab.nodes import node_app
 
 hub = hub_fixture
+
+
+def test_slow_ack_is_only_after_remote_commit_and_removed_on_exit(monkeypatch):
+    events = []
+    out = {}
+
+    def receive(store, binding):
+        events.append(binding.node_id)
+        return "committed"
+
+    monkeypatch.setattr(bench.archive, "receive", receive)
+    monkeypatch.setattr(bench.time, "sleep", events.append)
+    with ExitStack() as stack:
+        bench.delay_ack(stack, "remote", out)
+        for node in ("remote", "local"):
+            result = bench.archive.receive(None, SimpleNamespace(node_id=node))
+            assert result == "committed"
+    assert bench.archive.receive is receive
+    assert events == ["remote", 0.45, "local"] and out["delayed_acks"] == 1
 
 
 def link(fid, node, port):
