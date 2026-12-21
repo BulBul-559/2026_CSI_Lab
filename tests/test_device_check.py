@@ -299,14 +299,27 @@ def test_inspect_does_not_transmit_and_wiring_is_not_binding(hub, source):
         )
 
 
-@pytest.mark.parametrize("fault", ["", "crc", "lost_release", "few"])
-def test_trial_without_package(hub, fault):
+@pytest.mark.parametrize(
+    "fault,split",
+    [
+        ("", False),
+        ("crc", False),
+        ("lost_release", False),
+        ("few", False),
+        ("", True),
+        ("lost_release", True),
+        ("stop_timeout", True),
+    ],
+)
+def test_trial_without_package(hub, fault, split):
     import time
 
     from test_agent import Fake, wait_for
 
     from csi_lab.agent import Agent
     from csi_lab.frames import Frame
+
+    transmitted = []
 
     class Driver(Fake):
         def configure(self, p, observation):
@@ -315,10 +328,11 @@ def test_trial_without_package(hub, fault):
 
         def trial_transmit(self, target):
             assert target == 20
-            self.sent = True
+            assert "tx" in self.p["assigned_roles"]
+            transmitted.append(target)
 
         def drain(self, c, append, alive):
-            assert self.sent and alive()
+            assert transmitted == [20] and alive()
             lanes = {}
             for role in c["payload"]["assigned_items"]:
                 frames = [
@@ -332,17 +346,23 @@ def test_trial_without_package(hub, fault):
             return lanes
 
         def release_trial(self, p):
-            if fault == "lost_release":
+            if fault == "lost_release" and "B" in p["assigned_roles"]:
                 raise RuntimeError("没有空闲确认")
 
     with ExitStack() as stack:
-        n = Node(hub, stack, "PC-A", [0, 1, 2])
+        n = Node(hub, stack, "PC-A", [0, 2] if split else [0, 1, 2])
         boards = [
             {**A, "info": info(0)},
             {"firmware_id": 1, "hardware_id": "usb-1", "port": "COM9", "info": info(1)},
             {**TX, "info": info(2)},
         ]
-        advertise(n, *boards)
+        local = [boards[0], boards[2]] if split else boards
+        hosts = [(n, local)]
+        if split:
+            remote = Node(hub, stack, "MiniHost", [1])
+            hosts.append((remote, [boards[1]]))
+        for node, links in hosts:
+            advertise(node, *links)
         body = spec(hub)
         body["devices"]["rx"].append(
             {"role": "B", "device_id": devices(hub)[1]["device_id"]}
@@ -357,32 +377,92 @@ def test_trial_without_package(hub, fault):
         assert previous["state"] == "expired" and not previous["can_trial"]
         assert post(hub, "sessions", body).status_code == 409
         assert post(hub, "checks", args).status_code == 409
-        agent = Agent(
-            lambda path, data, method: checked(n.c.request(method, path, json=data)),
-            n.peer["node_id"],
-            boards,
-            driver=Driver(),
-        )
-        agent.peer = n.peer
-        agent.allowed = check["session_id"]
-        agent.expires = time.monotonic() + 20
+        agents = {}
+        for node, links in hosts:
+            agent = Agent(
+                lambda path, data, method, client=node.c: checked(
+                    client.request(method, path, json=data)
+                ),
+                node.peer["node_id"],
+                links,
+                driver=Driver(),
+            )
+            agent.peer = node.peer
+            agent.allowed = check["session_id"]
+            agent.expires = time.monotonic() + 20
+            agents[node] = agent
+        url = "checks/" + check["device_check_id"]
         for kind, stage in [
             ("trial_prepare", ""),
             ("trial_tx", "transmit"),
             ("trial_drain", ""),
             ("trial_stop", ""),
         ]:
-            cmd = n.get(kind, stage)
-            assert not cmd["run_id"]
-            agent.perform(cmd, agent.expires)
-            n.no = agent.last
-        url = "checks/" + check["device_check_id"]
+            for node, agent in agents.items():
+                if stage == "transmit" and node is not n:
+                    continue
+                cmd = node.get(kind, stage)
+                assert not cmd["run_id"]
+                if kind == "trial_stop" and node is not n and fault == "stop_timeout":
+                    assert checked(hub.get(url))["state"] == "stopping"
+                    agent.close()
+                    with hub.app.state.store.transaction(True) as cx:
+                        cx.execute(
+                            "UPDATE node_command SET deadline=0 WHERE command_id=?",
+                            (cmd["command_id"],),
+                        )
+                    continue
+                agent.perform(cmd, agent.expires)
+                node.no = agent.last
         result = wait_for(hub, url, {"passed", "failed", "recovering"})
+        interrupted = fault in ("lost_release", "stop_timeout")
         assert result["state"] == (
-            "recovering" if fault == "lost_release" else "failed" if fault else "passed"
+            "recovering" if interrupted else "failed" if fault else "passed"
         )
-        assert not agent.session and not agent.trial
-        if fault == "lost_release":
+        assert all(not a.session and not a.trial for a in agents.values())
+        if split and interrupted:
+            # Only one host has rescanned. A heartbeat on the other is insufficient.
+            advertise(n, *local)
+            remote.poll()
+            assert checked(hub.get(url))["state"] == "recovering"
+            # USB and Ethernet both identify the same S31. No single green
+            # route can override a contradictory report from the other one.
+            advertise(n, *local, {**ETH, "info": dict(info(2), idle=False)})
+            advertise(remote, boards[1])
+            assert checked(hub.get(url))["state"] == "recovering"
+            assert (
+                post(hub, "sessions", body).json()["error"]["code"] == "DEVICE_CONFLICT"
+            )
+            assert devices(hub)[2]["state"] == "conflict"
+            assert "空闲状态" in devices(hub)[2]["conflict_reason"]
+            advertise(n, *local, {**ETH, "info": info(2, "fedcba9876543210")})
+            assert "启动标识" in devices(hub)[2]["conflict_reason"]
+            assert checked(hub.get(url))["state"] == "recovering"
+            # Age the remote scan past its own freshness window, while
+            # keeping it newer than the interrupted trial and the node online.
+            from csi_lab.inventory import LEASE
+            from csi_lab.store import now
+
+            stamp = now() - LEASE - 100
+            with hub.app.state.store.transaction(True) as cx:
+                cx.execute(
+                    "UPDATE device_check SET finished_at=? WHERE device_check_id=?",
+                    (stamp - 1, check["device_check_id"]),
+                )
+                cx.execute(
+                    "UPDATE node SET capabilities=json_set(capabilities,'$.scanned_at',?) WHERE node_id=?",
+                    (stamp, remote.peer["node_id"]),
+                )
+            remote.poll()
+            advertise(n, *local, {**ETH, "info": dict(info(2), uptime_ms=3500)})
+            assert checked(hub.get(url))["state"] == "recovering"
+            assert post(hub, "sessions", body).json()["error"]["code"] == "RECOVERING"
+            advertise(remote, boards[1])
+            assert checked(hub.get(url))["state"] == "failed"
+            assert checked(post(hub, "checks", {**body, "kind": "inspect"}))[
+                "can_trial"
+            ]
+        elif fault == "lost_release":
             assert post(hub, "sessions", body).json()["error"]["code"] == "RECOVERING"
             old = Node(hub, stack, "MiniHost", [0], readout=None)
             advertise(old, boards[0])
@@ -399,9 +479,7 @@ def test_trial_without_package(hub, fault):
         if not fault:
             assert result["matched"] == 22
             assert post(hub, "checks", args).json()["error"]["code"] == "CONFIRM_TRIAL"
-            advertise(
-                n, {**boards[0], "info": info(0, "1122334455667788")}, *boards[1:]
-            )
+            advertise(n, {**boards[0], "info": info(0, "1122334455667788")}, *local[1:])
             assert checked(hub.get(url))["state"] == "expired"
         with hub.app.state.store.transaction() as cx:
             for table in ("package", "run", "item"):

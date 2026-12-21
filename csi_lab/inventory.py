@@ -47,11 +47,28 @@ def register_identities(cx, boards):
             emit(cx, "device.identified", d["device_id"], d["version"] + 1)
 
 
-def conflicting(dev, links):
-    identities = {b["info"]["physical_id"] for b in links if b.get("info")}
+def conflict_reason(dev, links):
+    # INFO can arrive twice for one S31 (USB + Ethernet) or via separate
+    # radio bridges. A route without INFO cannot prove or contradict identity.
+    reports = [b["info"] for b in links if b.get("info")]
+    identities = {i["physical_id"] for i in reports}
     if dev["physical_id"]:
         identities.add(dev["physical_id"])
-    return len(identities) > 1 or any(b.get("identity_conflict") for b in links)
+    if len(identities) > 1 or any(b.get("identity_conflict") for b in links):
+        return "物理标识与台账或其他接入路径不一致，请核对板卡"
+    # Uptime changes between probes. Boot, firmware and idle state must agree.
+    for key, label in (
+        ("boot_id", "启动标识"),
+        ("firmware", "固件版本"),
+        ("build_id", "固件构建"),
+        ("protocols", "回传协议"),
+        ("idle", "空闲状态"),
+    ):
+        if any(info[key] != reports[0][key] for info in reports[1:]):
+            return f"同一板卡各路径上报的{label}不一致，请等待设备稳定后重新检测"
+    if len({b["node_id"] for b in links if not fallback(b)}) > 1:
+        return "归属冲突，请只保留实际接入的节点"
+    return None
 
 
 def fallback(board):
@@ -239,11 +256,9 @@ def status(cx, epoch):
         active = [l for l in links if l["available"]]
         if not active:
             dev["state"] = "offline"
-        elif (
-            conflicting(dev, active)
-            or len({l["node_id"] for l in active if not fallback(l)}) > 1
-        ):
+        elif reason := conflict_reason(dev, active):
             dev["state"] = "conflict"
+            dev["conflict_reason"] = reason
         else:
             dev["state"] = next(
                 s
@@ -422,18 +437,12 @@ def resolve(cx, inventory, spec, preferred_nodes=()):
         path=path,
     )
     names = sorted({n["name"] for n, _ in options})
+    reason = conflict_reason(dev, [{**b, "node_id": n["node_id"]} for n, b in options])
     require(
-        not conflicting(dev, [b for _, b in options]),
+        not reason,
         409,
         "DEVICE_CONFLICT",
-        f"{label} 物理标识与台账冲突，请核对板卡",
-        device=label,
-    )
-    require(
-        len({n["node_id"] for n, b in options if not fallback(b)}) <= 1,
-        409,
-        "DEVICE_CONFLICT",
-        f"{label} 被多个节点同时登记（{'、'.join(names)}）。请只保留实际接入的节点。",
+        f"{label}（{'、'.join(names)}）{reason}",
         device=label,
         path=path,
     )

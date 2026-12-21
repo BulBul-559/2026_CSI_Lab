@@ -13,7 +13,7 @@ export const states = {
   detected: "在线 · 已检测",
   unverified: "待核验",
   offline: "离线",
-  conflict: "归属冲突",
+  conflict: "设备冲突",
 };
 type State = keyof typeof states;
 export type BoardInfo = {
@@ -69,6 +69,7 @@ export type BoardLink = {
 };
 export type Board = Device & {
   state: State;
+  conflict_reason?: string;
   links: BoardLink[];
   alias?: string;
   physical_id?: string;
@@ -182,8 +183,14 @@ export function inspect(set: Selection, info?: Inventory) {
     labels: string[] = [];
   if (!info) return { warnings, labels, cached, links };
   const find = (id: string) => info.devices.find((d) => d.device_id === id);
-  const unavailable = (b?: Board) =>
-    !b ? "未登记设备" : b.label + " · " + states[b.state];
+  const unavailable = (b?: Board) => {
+    if (!b) return "未登记设备";
+    const reason =
+      b.state === "conflict"
+        ? b.conflict_reason || "归属冲突"
+        : states[b.state];
+    return b.label + " · " + reason;
+  };
   function describe(b: Board, l: BoardLink) {
     links.set(b.device_id, l);
     if (l.protocol_issue && !warnings.includes(l.protocol_issue))

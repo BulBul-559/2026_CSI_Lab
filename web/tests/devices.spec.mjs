@@ -1,5 +1,46 @@
 import { expect, test } from "@playwright/test";
 
+test("同板各路径核验冲突时显示具体原因与各自回执", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/v1/inventory", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const board = json.devices.find((b) => b.firmware_id === 2);
+    const usb = board.links.find((link) => link.info);
+    board.state = "conflict";
+    board.conflict_reason =
+      "同一板卡各路径上报的空闲状态不一致，请等待设备稳定后重新检测";
+    board.links = [
+      { ...usb, path: "usb", port: "COM8", info: { ...usb.info, idle: true } },
+      {
+        ...usb,
+        path: "ethernet",
+        port: "169.254.195.90",
+        info: { ...usb.info, idle: false },
+      },
+    ];
+    await route.fulfill({ response, json });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "管理", exact: true }).click();
+  const card = page
+    .locator(".boards section")
+    .filter({ hasText: "空闲状态不一致" });
+  await expect(card.locator(".pill")).toHaveText("设备冲突");
+  await expect(
+    card.locator(".detail").filter({ hasText: "COM8" }),
+  ).toContainText("空闲");
+  await expect(
+    card.locator(".detail").filter({ hasText: "169.254.195.90" }),
+  ).toContainText("忙碌");
+  await expect(card).not.toContainText("解除重复");
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+});
+
 test("设备身份、接法差异、只读检查与独立试发", async ({ page }, info) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
   const errors = [];

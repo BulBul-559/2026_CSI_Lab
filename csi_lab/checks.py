@@ -9,7 +9,7 @@ from pydantic import Field
 from . import control, wiring
 from .capacity import WIRED_TARGET, cache_duration_ms
 from .http import Change, Label, Problem, command, find, read, require
-from .inventory import status
+from .inventory import LEASE, status
 from .store import emit, encode, now, one, rows, uid
 from .trial import TARGET
 
@@ -188,10 +188,12 @@ def recover_released(cx, epoch):
             b["info"]["physical_id"] for b in report["profile"]["devices"].values()
         }
         inventory = status(cx, epoch)
+        # Agent heartbeats renew the node lease even if its scanner is stuck.
+        cutoff = max(row["finished_at"], now() - LEASE)
         fresh = {
             n["node_id"]
             for n in inventory["nodes"]
-            if n["online"] and (n["scanned_at"] or 0) > row["finished_at"]
+            if n["online"] and (n["scanned_at"] or 0) > cutoff
         }
         idle = {
             link["info"]["physical_id"]

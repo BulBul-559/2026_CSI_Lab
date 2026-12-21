@@ -210,9 +210,6 @@ onMounted(() => action(refresh));
           </template>
           <p v-if="!b.links.length" class="detail">没有采集节点报告这块板卡</p>
           <div class="detail" v-for="l in b.links" :key="l.node_id + l.path">
-            <small v-if="b.state === 'conflict'">{{
-              l.info?.physical_id || "物理标识未上报"
-            }}</small>
             <div class="title">
               <b
                 ><Wifi v-if="l.path === 'cache' || l.path === 'air'" /><Cable
@@ -223,6 +220,16 @@ onMounted(() => action(refresh));
                 >{{ l.node_name }}{{ l.available ? "" : " · 离线" }}</span
               >
             </div>
+            <p v-if="b.state === 'conflict'" class="evidence">
+              <template v-if="l.info">
+                {{ l.info.physical_id }} · {{ l.info.idle ? "空闲" : "忙碌"
+                }}<br />
+                启动 {{ l.info.boot_id }} · 固件 {{ l.info.firmware }} · 构建
+                {{ l.info.build_id }} · 协议
+                {{ l.info.protocols.join(" / ") || "未知" }}
+              </template>
+              <template v-else>物理标识未上报</template>
+            </p>
             <small
               >{{ l.port
               }}<template v-if="l.path === 'cache' && limit">
@@ -250,8 +257,8 @@ onMounted(() => action(refresh));
             </p>
             <p v-else-if="l.path === 'usb'">连接会话时核验串口与固件。</p>
           </div>
-          <p v-if="b.state === 'conflict'" class="failed">
-            请解除重复的设备归属后再连接。
+          <p v-if="b.state === 'conflict'" class="node-issue">
+            {{ b.conflict_reason || "请解除重复的设备归属后再连接。" }}
           </p>
           <button
             v-if="onlineLinks(b).some((l) => l.path === 'cache')"
@@ -460,6 +467,9 @@ onMounted(() => action(refresh));
   padding: 14px 0 4px;
   margin-top: 14px;
   border-top: 1px solid var(--line);
+}
+.evidence {
+  overflow-wrap: anywhere;
 }
 .manage .failed,
 .manage [role="alert"] {
