@@ -21,8 +21,6 @@ export type Registration = {
   source_unit: string;
   up_axis: string;
   model_to_project: number[][];
-  check_lengths_m: number[];
-  direction_check: string;
 };
 export type Scene = {
   scene_version_id: string;
@@ -33,6 +31,8 @@ export type Scene = {
   frame: { ground_z_m: number };
 };
 export type Site = {
+  job_id?: string | null;
+  locked?: boolean;
   location_id?: string;
   tx_site_id?: string;
   code: string;
@@ -90,8 +90,15 @@ export async function api<T = any>(
   return result;
 }
 export async function allPages<T>(path: string) {
+  return (await collectPages<T>(path)).items;
+}
+export async function allSites(path: string) {
+  return collectPages<Site>(path);
+}
+async function collectPages<T>(path: string) {
   const items: T[] = [];
   let cursor = "";
+  let layout_hash = "";
   do {
     const result = await api(
       path +
@@ -100,7 +107,8 @@ export async function allPages<T>(path: string) {
         (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
     );
     items.push(...result.items);
+    if (!cursor) layout_hash = result.layout_hash ?? "";
     cursor = result.next_cursor;
   } while (cursor);
-  return items;
+  return { items, layout_hash };
 }

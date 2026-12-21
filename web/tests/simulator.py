@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from fastapi.testclient import TestClient
 
 from csi_lab.agent import Agent
+from csi_lab.capacity import CACHE_TARGET, cache_slots
 from csi_lab.frames import Frame
 from csi_lab.nodes import node_app
 from csi_lab.store import digest, now, uid
@@ -91,7 +92,7 @@ def simulate(store):
                 "port": f"SIM{i}",
                 "hardware_id": f"board-{i}",
                 "path": "cache" if i == 1 else "usb",
-                "cache_capacity": 128 if i == 1 else None,
+                "cache_capacity": cache_slots(CACHE_TARGET) if i == 1 else None,
             }
             for i in range(3)
         ]

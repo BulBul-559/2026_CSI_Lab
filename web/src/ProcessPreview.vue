@@ -124,7 +124,7 @@ input[type="number"] {
 }
 .profiles > div {
   min-width: 0;
-  background: #f6f9fc;
+  background: var(--soft);
   padding: 12px;
   border-radius: 8px;
 }

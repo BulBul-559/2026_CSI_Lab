@@ -2,16 +2,19 @@
 import { ref } from "vue";
 import { X, Box } from "lucide-vue-next";
 import { api, busy, action } from "./api";
-const props = defineProps<{ save: (data: any) => Promise<void> }>();
+const props = defineProps<{
+  initializing?: boolean;
+  save: (data: any) => Promise<void>;
+}>();
 defineEmits(["close"]);
 const description = ref("");
+const empty = ref(false);
+const job = ref("Job 01");
 const unit = ref("m"),
   up = ref("Y"),
   origin = ref("房间坐标原点"),
-  ground = ref(0),
-  direction = ref("");
-const lengths = ref([0, 0]),
-  offset = ref([0, 0, 0]);
+  ground = ref(0);
+const offset = ref([0, 0, 0]);
 const yaw = ref(0),
   mirror = ref(false);
 const file = ref<File>();
@@ -28,7 +31,7 @@ function submit() {
   action(async () => {
     let model_asset_id = null,
       registration = null;
-    if (file.value) {
+    if (!empty.value && file.value) {
       const form = new FormData();
       form.append("file", file.value);
       model_asset_id = (await api("assets", form)).asset_id;
@@ -56,12 +59,11 @@ function submit() {
         source_unit: unit.value,
         up_axis: up.value,
         model_to_project: matrix,
-        check_lengths_m: lengths.value,
-        direction_check: direction.value,
       };
     }
     await props.save({
       description: description.value,
+      first_job: job.value,
       model_asset_id,
       registration,
       frame: {
@@ -77,10 +79,14 @@ function submit() {
 </script>
 <template>
   <div class="overlay">
-    <form class="dialog stack" @submit.prevent="submit">
+    <form
+      class="dialog stack scene-form"
+      role="dialog"
+      @submit.prevent="submit"
+    >
       <div class="row">
         <Box />
-        <h2>新建场景版本</h2>
+        <h2>{{ initializing ? "新建项目" : "设置项目场景" }}</h2>
         <span class="grow" /><button
           type="button"
           aria-label="关闭"
@@ -89,15 +95,34 @@ function submit() {
           <X />
         </button>
       </div>
+      <slot />
+      <div class="row section">
+        <h2>场景与坐标</h2>
+        <span class="grow" /><label class="inline"
+          ><input type="checkbox" v-model="empty" />空场景</label
+        >
+      </div>
+      <div class="pair">
+        <label
+          >首个 Job 名称<input v-model.trim="job" required maxlength="100"
+        /></label>
+        <label
+          >场景说明<input
+            maxlength="160"
+            required
+            v-model="description"
+            placeholder="例如 空房，门窗关闭"
+        /></label>
+      </div>
       <label
-        >场景说明<input
-          required
-          v-model="description"
-          placeholder="例如 空房，门窗关闭"
+        >模型文件 · GLB 或 STL<input
+          type="file"
+          accept=".glb,.stl"
+          :disabled="empty"
+          :required="!empty"
+          @change="change"
       /></label>
-      <label
-        >模型文件 · 可选<input type="file" accept=".glb,.stl" @change="change"
-      /></label>
+      <small v-if="empty">仅使用坐标系，当前不会上传模型。</small>
       <div class="pair">
         <label>原点位置<input v-model="origin" required /></label
         ><label
@@ -109,7 +134,7 @@ function submit() {
         /></label>
       </div>
       <small>实验坐标系 · +X 北，+Y 东，+Z 上</small>
-      <template v-if="file">
+      <template v-if="file && !empty">
         <div class="pair">
           <label
             >模型单位<select v-model="unit" required>
@@ -149,29 +174,31 @@ function submit() {
             ><input type="checkbox" v-model="mirror" />镜像 X</label
           >
         </div>
-        <label
-          >两段已核对的长度 (m)
-          <div class="pair">
-            <input
-              v-for="(_, i) in lengths"
-              :key="i"
-              type="number"
-              required
-              step="any"
-              min="0.00001"
-              v-model.number="lengths[i]"
-            /></div
-        ></label>
-        <label
-          >方向核验依据<input
-            v-model="direction"
-            required
-            placeholder="例如 北侧有两扇门"
-        /></label>
       </template>
       <button class="primary" :disabled="busy">
-        {{ busy ? "保存中…" : "保存场景版本" }}
+        {{ busy ? "保存中…" : initializing ? "创建项目" : "保存项目场景" }}
       </button>
     </form>
   </div>
 </template>
+<style scoped>
+.scene-form {
+  width: min(94vw, 620px);
+  gap: 14px;
+}
+.section {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.section h2 {
+  font-size: 15px;
+}
+@media (max-width: 540px) {
+  .scene-form {
+    padding: 16px;
+  }
+  .scene-form .pair {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

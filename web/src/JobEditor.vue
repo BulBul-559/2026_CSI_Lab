@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { ref, computed } from "vue";
 import { Plus, Trash2 } from "lucide-vue-next";
-import { api, action, busy, type Site } from "./api";
+import { api, action, busy, type Site, type Scene } from "./api";
 import type { Job, Setup, Mode, Device } from "./planning";
+import TxMap from "./TxMap.vue";
+import ConnectionHint from "./ConnectionHint.vue";
 const props = defineProps<{
   root: string;
+  scene: Scene;
+  job?: Job;
   tx: Site[];
   devices: Device[];
   modes: Mode[];
   saved: (j: Job) => Promise<void>;
 }>();
-const name = ref(""),
+const name = ref(props.job?.name || ""),
   sites = ref(props.tx.map((s) => s.tx_site_id!));
 const period = ref(10),
   ltf = ref("auto"),
@@ -23,13 +27,13 @@ const groups = computed(() =>
 );
 const sets = ref<Setup[]>([]);
 function reset(set: Setup) {
-  set.tx_path = "usb";
+  set.tx_path = "auto";
   set.rx = props.devices
     .filter((d) => d.model === "C5" && d.device_id !== set.tx_device_id)
     .map((d) => ({
       role: d.firmware_id === 0 ? "A" : "B",
       device_id: d.device_id,
-      path: "usb",
+      path: "auto",
       movement: "moving",
       purpose: "target",
     }));
@@ -41,13 +45,24 @@ function reset(set: Setup) {
 function add() {
   const set: Setup = {
     tx_device_id: props.devices.find((d) => d.model === "S31")!.device_id,
-    tx_path: "usb",
+    tx_path: "auto",
     rx: [],
   };
   reset(set);
   sets.value.push(set);
 }
-add();
+if (props.job?.scope.device_sets.length) {
+  const spec = props.job.scope;
+  sites.value = [...spec.tx_site_ids];
+  period.value = spec.radio_options[0].period_us / 1000;
+  ltf.value = spec.radio_options[0].ltf;
+  signals.value = spec.radio_options.map((o) => o.channel + "." + o.mode_id);
+  sets.value = spec.device_sets.map((d) => ({
+    ...d,
+    tx_path: "auto",
+    rx: d.rx.map((r) => ({ ...r, path: "auto" })),
+  }));
+} else add();
 function save() {
   action(async () => {
     const options = signals.value.map((v) => {
@@ -59,12 +74,20 @@ function save() {
         ltf: ltf.value,
       };
     });
-    const job = await api<Job>(props.root + "jobs", {
-      name: name.value,
-      tx_site_ids: sites.value,
-      radio_options: options,
-      device_sets: sets.value,
-    });
+    const selected = new Set(sites.value);
+    const job = await api<Job>(
+      props.job ? "jobs/" + props.job.job_id : props.root + "jobs",
+      {
+        name: name.value,
+        tx_site_ids: props.tx
+          .map((t) => t.tx_site_id!)
+          .filter((id) => selected.has(id)),
+        radio_options: options,
+        device_sets: sets.value,
+      },
+      props.job ? "PUT" : "POST",
+      props.job?.version,
+    );
     await props.saved(job);
   });
 }
@@ -80,6 +103,7 @@ function save() {
           required
           maxlength="100"
       /></label>
+      <TxMap :scene="scene" :tx="tx" v-model="sites" />
       <div class="flow">
         <label v-for="site in tx" :key="site.tx_site_id" class="inline"
           ><input type="checkbox" v-model="sites" :value="site.tx_site_id" />{{
@@ -126,6 +150,7 @@ function save() {
           <Plus />添加组合
         </button>
       </div>
+      <small>只需指定设备和分工。连接时自动识别控制与回传方式。</small>
       <div class="stack lined" v-for="(s, i) in sets" :key="i">
         <div class="flow">
           <b>组合 {{ i + 1 }}</b>
@@ -140,21 +165,6 @@ function save() {
               </option>
             </select></label
           >
-          <label
-            >发射控制<select v-model="s.tx_path">
-              <option value="usb">USB</option>
-              <option
-                value="ethernet"
-                v-if="
-                  devices.find((d) => d.device_id === s.tx_device_id)?.model ===
-                  'S31'
-                "
-              >
-                RJ45
-              </option>
-              <option value="air">无线控制</option>
-            </select></label
-          >
           <span class="grow" /><button
             class="outline"
             v-if="sets.length > 1"
@@ -166,12 +176,6 @@ function save() {
         </div>
         <div class="flow" v-for="(r, j) in s.rx" :key="r.role">
           <b>C5 {{ r.role }}</b>
-          <label
-            >回传<select v-model="r.path">
-              <option value="usb">USB</option>
-              <option value="cache">缓存回传</option>
-            </select></label
-          >
           <label
             >布置<select v-model="r.movement">
               <option value="fixed">固定</option>
@@ -204,6 +208,7 @@ function save() {
         >
           恢复默认双接收布置
         </button>
+        <ConnectionHint :set="s" />
       </div>
     </section>
     <div class="flow">

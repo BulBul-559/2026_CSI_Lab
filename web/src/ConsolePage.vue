@@ -1,590 +1,669 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, ref, shallowRef, toRef, watch } from "vue";
 import {
   ArrowLeft,
-  ChevronRight,
   ChevronLeft,
+  ChevronRight,
+  Activity,
+  MapPin,
+  ScanLine,
   Radio,
   Square,
-  Check,
-  X,
+  CirclePlay,
+  ChevronDown,
+  RotateCcw,
+  Expand,
+  Shrink,
+  AlertTriangle,
+  CircleCheck,
 } from "lucide-vue-next";
-import { api, action, busy, error, type Site } from "./api";
-import type { Task, Stop, Device, Mode } from "./planning";
+import { action, busy, api } from "./api";
+import { outstanding, useQueueOptions } from "./stationQueue";
+import { labels, useFieldConsole } from "./useFieldConsole";
+import { type MapStation, type Progress } from "./mapModel";
 import Waves from "./Waves.vue";
-import Quality, { type Report } from "./Quality.vue";
-import ReviewTools, { type Note } from "./ReviewTools.vue";
-const notes = ref<Note[]>([]);
+import Quality from "./Quality.vue";
+import ReviewTools from "./ReviewTools.vue";
 import ProcessPreview from "./ProcessPreview.vue";
-const reports = ref<Report[]>([]),
-  gaps = ref(0);
+import StationMap from "./StationMap.vue";
+import TaskConnect from "./TaskConnect.vue";
 import ObserveForm from "./ObserveForm.vue";
+import CaptureProgress from "./CaptureProgress.vue";
+import CaptureReview from "./CaptureReview.vue";
 
 const props = defineProps<{ stationId?: string }>();
-type Visit = Stop & { tx: Site; task: Task; plan_version_id: string };
-type Item = {
-  item_id: string;
-  role: string;
-  record_count: number;
-  valid_count: number;
-  missing_reason?: string;
-};
-type Group = {
-  package_id: string;
-  station_id: string;
-  triggered_at: number;
-  status: string;
-  version: number;
-  matched: number;
-  target_count: number;
-  items: Item[];
-  failure: string;
-};
-type Run = {
-  run_id: string;
-  state: string;
-  station_id: string;
-  remaining_ms: number;
-  matched: number;
-  target_count: number;
-  version: number;
-  intent: string;
-  package_id: string | null;
-  items: Item[];
-};
-type Session = {
-  session_id: string;
-  task_id?: string;
-  state: string;
-  version: number;
-  generation: number;
-  fault?: string;
-  config: Mode;
-  devices: Record<string, { port: string }>;
-};
-type NodeInfo = {
-  name: string;
-  online: boolean;
-  revoked_at?: number;
-  devices: { port: string }[];
-};
-type View = {
-  session: Session | null;
-  active_run: Run | null;
-  pending_review: Group[];
-  nodes: NodeInfo[];
-};
-const labels: Record<string, string> = {
-  configuring: "配置设备",
-  ready: "会话就绪",
-  stopping: "正在停发",
-  settling: "静置等待",
-  arming: "准备接收",
-  recording: "正在录制",
-  draining: "回传与核对",
-  finalizing: "正在封存",
-  accepted: "已通过",
-  rejected: "已拒收",
-  incomplete: "未收全",
-  pending_review: "待复核",
-  collecting: "采集中",
-  interrupted: "录制中断",
-  cancelled: "已取消",
-  failed: "录制失败",
-  completed: "已封存",
-};
-const devices = ref<Device[]>([]),
-  modes = ref<Mode[]>([]),
-  station = ref<Visit>(),
-  prev = ref<Stop>(),
-  next = ref<Stop>();
-const view = ref<View>(),
-  session = ref<Session>(),
-  pending = ref<Group>(),
-  online = ref(false),
-  run = computed(() => view.value?.active_run);
-const history = ref<Group[]>([]),
-  group = ref<Group>(),
-  evidence = ref<Record<string, string>>({}),
-  reason = ref(""),
-  note = ref(""),
-  cancelReason = ref(""),
-  arrival = ref(false);
-const stateMessage = ref(""),
-  actual = ref<Record<string, string>>({}),
-  log = ref<
-    {
-      review_id: string;
-      decision: string;
-      reason: string;
-      evidence: Record<string, string>;
-    }[]
-  >([]);
-const root = "stations/" + props.stationId;
-const activeForTask = computed(
-  () =>
-    station.value &&
-    session.value?.task_id === station.value.task.task_id &&
-    session.value.state === "ready",
-);
+const {
+  devices,
+  cacheLimit,
+  modes,
+  station,
+  view,
+  session,
+  pending,
+  online,
+  run,
+  here,
+  ready,
+  history,
+  group,
+  note,
+  arrival,
+  stateMessage,
+  actual,
+  log,
+  notes,
+  reports,
+  gaps,
+  activeForTask,
+  latest,
+  counts,
+  cached,
+  visible,
+  changing,
+  mapRevision,
+  selectGroup,
+  start,
+  stop,
+  record,
+  cancel,
+  decide,
+} = useFieldConsole(toRef(props, "stationId"));
 const places = computed(() =>
   station.value
     ? [{ ...station.value.tx, role: "tx" }, ...station.value.rx]
     : [],
 );
-const latest = computed(() => history.value[0]?.package_id);
-const visible = computed(() =>
-  group.value
-    ? "packages/" + group.value.package_id
-    : session.value?.state === "ready"
-      ? "sessions/" + session.value.session_id
-      : "",
+const visitState = computed(() => {
+  if (here.value) return here.value.state;
+  if (station.value?.skip_reason) return "skipped";
+  return group.value?.status || history.value[0]?.status || "unvisited";
+});
+const state = computed(() =>
+  visitState.value === "skipped" ? "已跳过" : labels[visitState.value] || "未采样",
 );
-let alive = true,
-  timer: number,
-  lastLease = 0,
-  serial = 0,
-  seen = "";
+const visits = shallowRef<MapStation[]>([]),
+  progress = shallowRef<Progress>({});
+const { onlyNew, advance } = useQueueOptions(() => station.value?.task.task_id);
+const queue = computed(() =>
+  onlyNew.value ? outstanding(visits.value, progress.value) : visits.value,
+);
+const prevVisit = computed(() =>
+  queue.value.filter((s) => s.ordinal < (station.value?.ordinal || 0)).at(-1),
+);
+const nextVisit = computed(() =>
+  queue.value.find((s) => s.ordinal > (station.value?.ordinal || 0)),
+);
+const queueNote = ref("");
+async function accepted() {
+  const current = station.value;
+  if (!advance.value || !current) return;
+  const patch = await api("plans/" + current.plan_version_id + "/map?after=0");
+  if (
+    props.stationId !== current.station_id ||
+    !patch.active ||
+    !patch.progress
+  )
+    return;
+  progress.value = patch.progress;
+  const next = outstanding(visits.value, progress.value).find(
+    (s) => s.ordinal > current.ordinal,
+  );
+  if (next) location.hash = "station/" + next.station_id;
+  else queueNote.value = "已接受，后续没有待采站次。";
+}
+const isFault = computed(
+  () =>
+    !online.value ||
+    (!!stateMessage.value && stateMessage.value !== "设备已停发"),
+);
+const passed = computed(
+  () => Object.values(progress.value).filter((k) => k === "accepted").length,
+);
+const jumpInput = ref<number>(),
+  jumping = ref(false);
+const tab = ref<"map" | "csi" | "report">("map"),
+  expanded = ref(true);
+// Keep an opened recording mounted when moving between its map and reports.
+// Unviewed archives and live streams on the map do not need an iframe.
+const viewed = ref("");
+watch([tab, visible], ([panel, source]) => {
+  if (panel === "csi" && source) viewed.value = source;
+});
+const showingWave = computed(
+  () =>
+    visible.value &&
+    (!props.stationId ||
+      tab.value === "csi" ||
+      (!!group.value && viewed.value === visible.value)),
+);
+const stationBar = ref<HTMLElement>();
+const blocked = computed(() => busy.value || changing.value || !!here.value);
+const otherSession = computed(
+  () =>
+    !!station.value &&
+    !!session.value &&
+    session.value.task_id !== station.value.task.task_id,
+);
+function jump(n?: number) {
+  if (blocked.value || !n || !queue.value.some((v) => v.ordinal === n)) return;
+  jumping.value = false;
+  location.hash = "station/" + visits.value[n - 1].station_id;
+}
+function tabTo(which: typeof tab.value) {
+  tab.value = which;
+  expanded.value = true;
+  if (stationBar.value?.getBoundingClientRect().top === 0)
+    window.scrollTo(0, 0);
+}
+function choose(id: string) {
+  action(async () => {
+    await selectGroup(id || undefined);
+    if (props.stationId === station.value?.station_id) tabTo("csi");
+  });
+}
+watch(
+  () => props.stationId,
+  () => {
+    queueNote.value = "";
+    jumping.value = false;
+    tabTo("map");
+  },
+);
+watch(
+  () => station.value?.plan_version_id,
+  () => {
+    visits.value = [];
+    progress.value = {};
+  },
+);
+watch(
+  () => here.value?.run_id,
+  (id) => {
+    if (id) tabTo("csi");
+  },
+);
+watch(
+  () => group.value?.status,
+  (status, previous) => {
+    if (status === "pending_review" || status === "incomplete") tabTo("csi");
+    // Loading a reviewed archive must not undo a tab choice made while it loaded.
+    else if (previous && (status === "accepted" || status === "rejected"))
+      tabTo("map");
+  },
+);
 function back() {
   location.hash = "";
 }
-async function selectGroup(id?: string, preserve = false) {
-  const n = ++serial;
-  if (!id) {
-    group.value = undefined;
-    return;
-  }
-  const [g, r, q, a] = await Promise.all([
-    api<Group>("packages/" + id),
-    api("packages/" + id + "/reviews"),
-    api("packages/" + id + "/quality"),
-    api("packages/" + id + "/annotations"),
-  ]);
-  if (n !== serial || !alive) return;
-  group.value = g;
-  reports.value = q.items;
-  gaps.value = q.sequence_gaps;
-  log.value = r.items;
-  notes.value = a.items;
-  if (preserve) return;
-  evidence.value = {};
-  reason.value = "";
-}
-async function loadStation(focus = true) {
-  const [v, list, requests] = await Promise.all([
-    api<Visit>(root),
-    api("packages?station_id=" + props.stationId),
-    api(root + "/history"),
-  ]);
-  if (!alive) return;
-  station.value = v;
-  history.value = list.items.filter((p: Group) => p.status !== "collecting");
-  const last = requests.items[0];
-  if (last && !last.package_id)
-    stateMessage.value =
-      labels[last.state] + (last.failure ? " · " + last.failure : "");
-  const stops: Stop[] = (
-    await api(
-      "plans/" +
-        v.plan_version_id +
-        "/stations?limit=3&cursor=" +
-        Math.max(0, v.ordinal - 2),
-    )
-  ).items;
-  prev.value = stops.find((s) => s.ordinal === v.ordinal - 1);
-  next.value = stops.find((s) => s.ordinal === v.ordinal + 1);
-  if (focus) await selectGroup(latest.value);
-}
-async function refresh() {
-  const snap = await api<View>("snapshot");
-  if (!alive) return;
-  const old = session.value,
-    s = snap.session,
-    r = snap.active_run;
-  const was = run.value;
-  view.value = snap;
-  online.value = true;
-  if (s) {
-    if (old?.session_id !== s.session_id || old?.version !== s.version)
-      session.value = await api("sessions/" + s.session_id);
-    if (alive && s.state !== "stopping" && Date.now() - lastLease > 4500) {
-      await api("sessions/" + s.session_id + "/lease", {
-        generation: s.generation,
-      });
-      lastLease = Date.now();
-    }
-  } else if (old) {
-    session.value = undefined;
-    const closed = await api("sessions/" + old.session_id);
-    stateMessage.value = closed.fault
-      ? "会话异常 · " + closed.fault
-      : "设备已停发";
-  }
-  const id = snap.pending_review[0]?.package_id;
-  if (id !== pending.value?.package_id)
-    pending.value = id ? await api("packages/" + id) : undefined;
-  if (r && r.station_id === props.stationId && r.run_id !== was?.run_id) {
-    arrival.value = false;
-    stateMessage.value = "";
-    await selectGroup();
-  }
-  if (props.stationId && !r) {
-    const last = (await api(root + "/history?limit=1")).items[0];
-    const key = [last?.run_id, last?.state, last?.status, id].join("/");
-    if (seen !== key) {
-      const updated = !!seen;
-      seen = key;
-      if (updated) {
-        arrival.value = false;
-        note.value = "";
-      }
-      await loadStation(updated || !station.value);
-    }
-  }
-}
-async function poll() {
-  if (!alive) return;
-  try {
-    if (!busy.value) await refresh();
-  } catch (e) {
-    online.value = false;
-    stateMessage.value = (e as Error).message;
-  }
-  if (alive) timer = window.setTimeout(poll, run.value ? 360 : 1200);
-}
-onMounted(async () => {
-  try {
-    devices.value = (await api("devices")).items;
-    modes.value = (await api("capabilities")).modes;
-  } catch (e) {
-    error.value = (e as Error).message;
-  }
-  await poll();
-});
-onUnmounted(() => {
-  alive = false;
-  clearTimeout(timer);
-});
-function start(data: object) {
-  action(async () => {
-    await api("sessions/preflight", data);
-    session.value = await api("sessions", data);
-    stateMessage.value = "";
-    await selectGroup();
-    await refresh();
-  });
-}
-function stop() {
-  action(async () => {
-    const s = session.value!;
-    await api(
-      "sessions/" + s.session_id + "/stop",
-      { generation: s.generation },
-      "POST",
-      s.version,
-    );
-    await refresh();
-  });
-}
-function position(role: string) {
-  const txt = actual.value[role]?.trim();
-  if (!txt) return { source: "planned" };
-  const xyz = txt.split(/[，,\s]+/).map(Number);
-  if (xyz.length !== 3 || xyz.some((n) => !Number.isFinite(n)))
-    throw Error(role + " 请填写三个以空格分隔的坐标");
-  return { source: "measured", xyz_m: xyz };
-}
-function record() {
-  action(async () => {
-    const s = session.value!,
-      v = station.value!;
-    const args = {
-      plan_version_id: v.plan_version_id,
-      session_id: s.session_id,
-      generation: s.generation,
-      previous_package_id: latest.value || null,
-      reason: note.value.trim() || (latest.value ? "原站复采" : "按计划采集"),
-      capture: v.task.capture,
-      arrival: {
-        confirmed: arrival.value,
-        tx: position("tx"),
-        rx: v.rx.map((r) => ({ role: r.role, ...position(r.role) })),
-      },
-    };
-    await api(root + "/preflight", args);
-    await api(root + "/runs", args, "POST", v.version);
-    await selectGroup();
-    arrival.value = false;
-    await refresh();
-  });
-}
-function cancel() {
-  action(async () => {
-    const r = run.value!;
-    await api(
-      "runs/" + r.run_id + "/cancel",
-      { package_id: r.package_id, reason: cancelReason.value.trim() },
-      "POST",
-      r.version,
-    );
-    cancelReason.value = "";
-    await refresh();
-  });
-}
-function decide(decision: string) {
-  action(async () => {
-    const g = group.value!;
-    const args = {
-      decision,
-      prior_review_id: log.value.at(-1)?.review_id || null,
-      reason: reason.value.trim(),
-      evidence: evidence.value,
-      quality_ids: Object.fromEntries(
-        reports.value.map((q) => [q.item_id, q.quality_id]),
-      ),
-    };
-    await api("packages/" + g.package_id + "/reviews", args, "POST", g.version);
-    await refresh();
-    await loadStation(false);
-    await selectGroup(g.package_id);
-  });
-}
 </script>
 <template>
-  <main class="desk">
-    <div class="line heading">
-      <button class="outline" @click="back"><ArrowLeft />返回</button>
-      <h1>{{ stationId ? "现场采集" : "实时观测" }}</h1>
-      <span class="grow" />
+  <main class="desk" :class="{ field: stationId }">
+    <div
+      v-if="stationId"
+      class="stationBar"
+      ref="stationBar"
+      role="navigation"
+      aria-label="切换站次"
+    >
+      <button class="outline backButton" aria-label="返回" @click="back">
+        <ArrowLeft /><span>返回</span>
+      </button>
+      <h1>现场采集</h1>
       <template v-if="station">
-        <a v-if="prev" :href="'#station/' + prev.station_id"
-          ><ChevronLeft />上一站</a
+        <div class="cycling">
+          <button
+            class="outline"
+            aria-label="上一站"
+            :disabled="blocked || !prevVisit"
+            @click="jump(prevVisit?.ordinal)"
+          >
+            <ChevronLeft /><span>上一站</span>
+          </button>
+          <button
+            class="ordinal"
+            :aria-expanded="jumping"
+            :disabled="blocked || !visits.length"
+            @click="
+              jumpInput = station.ordinal;
+              jumping = !jumping;
+            "
+          >
+            <strong>第 {{ station.ordinal }} 站</strong
+            ><span v-if="visits.length">{{
+              onlyNew ? "待采 " + queue.length : "/ " + visits.length
+            }}</span
+            ><ChevronDown />
+          </button>
+          <button
+            class="outline"
+            aria-label="下一站"
+            :disabled="blocked || !nextVisit"
+            @click="jump(nextVisit?.ordinal)"
+          >
+            <span>下一站</span><ChevronRight />
+          </button>
+          <form
+            v-if="jumping"
+            @submit.prevent="jump(jumpInput)"
+            class="picker"
+            @keydown.esc="jumping = false"
+          >
+            <select
+              v-if="onlyNew"
+              v-model.number="jumpInput"
+              aria-label="跳转站号"
+            >
+              <option v-for="v in queue" :key="v.station_id" :value="v.ordinal">
+                第 {{ v.ordinal }} 站
+              </option>
+            </select>
+            <input
+              v-else
+              type="number"
+              v-model.number="jumpInput"
+              aria-label="跳转站号"
+              min="1"
+              :max="visits.length"
+              required
+            />
+            <button
+              class="primary"
+              :disabled="!queue.some((v) => v.ordinal === jumpInput)"
+            >
+              前往
+            </button>
+            <button type="button" @click="jumping = false">取消</button>
+          </form>
+        </div>
+        <span
+          class="visitStatus"
+          role="status"
+          :class="visitState"
+          >{{ state }}</span
         >
-        <strong>第 {{ station.ordinal }} 站</strong>
-        <a v-if="next" :href="'#station/' + next.station_id"
-          >下一站<ChevronRight /></a
-      ></template>
+        <div v-if="visits.length" class="coverage">
+          <span>已采样 {{ passed }} / {{ visits.length }} 站</span>
+          <progress
+            aria-label="全计划已采样站次"
+            :max="visits.length"
+            :value="passed"
+          />
+        </div>
+      </template>
+      <span class="grow" />
+      <template v-if="session">
+        <span class="stationLink"><Radio />{{ labels[session.state] }}</span>
+        <button
+          class="outline stop"
+          :disabled="!!run || busy || session.state === 'stopping'"
+          @click="stop"
+        >
+          <Square />停止会话
+        </button>
+      </template>
     </div>
-    <div class="line" v-if="view">
-      <span
-        v-for="n in view.nodes.filter((n) => !n.revoked_at)"
-        class="node"
-        :class="{ ok: n.online }"
-        >{{ n.name }} ·
-        {{ n.online ? n.devices.map((d) => d.port).join(" / ") : "离线" }}</span
-      >
-      <small v-if="!view.nodes.some((n) => n.online)"
-        >暂无在线节点，请从右上角身份面板配对采集节点</small
-      >
+    <div v-else class="line heading">
+      <button class="outline" @click="back"><ArrowLeft />返回</button>
+      <h1>实时观测</h1>
     </div>
-    <p v-if="!online || stateMessage" role="status">
+    <p
+      v-if="!station && (!online || stateMessage)"
+      role="status"
+      class="connectionNote"
+    >
       {{ stateMessage || "连接 Hub…" }}
     </p>
     <div class="line warn" v-if="pending && pending.station_id !== stationId">
       有一组录制待复核<a :href="'#station/' + pending.station_id">前往复核 →</a>
     </div>
-    <div class="panelBox" v-if="station">
-      <div class="line">
-        <strong
-          >CH {{ station.task.radio.channel }} · {{ station.task.radio.phy }} ·
-          {{ station.task.radio.period_us / 1000 }} ms</strong
-        >
+    <div v-if="run && !here" class="line warn">
+      {{ labels[run.state]
+      }}<a :href="'#station/' + run.station_id">进入正在采集的站次 →</a>
+    </div>
+
+    <template v-if="!stationId">
+      <div class="line" v-if="view">
         <span
-          >目标 {{ station.task.capture.target_count }}
-          {{ station.rx.length > 1 ? "对" : "包" }} · 静置
-          {{ station.task.capture.settle_ms / 1000 }} 秒</span
+          v-for="n in view.nodes.filter((n) => !n.revoked_at)"
+          class="node"
+          :class="{ ok: n.online }"
+          >{{ n.name }} ·
+          {{
+            n.online ? n.devices.map((d) => d.port).join(" / ") : "离线"
+          }}</span
         >
-        <span class="grow" /><strong v-if="station.skip_reason"
-          >已跳过 · {{ station.skip_reason }}</strong
-        ><span>{{ station.instruction }}</span>
-      </div>
-      <div class="line">
-        <label v-for="p in places" class="position" :key="p.role"
-          ><strong
-            >{{ p.role === "tx" ? "Tx" : "Rx " + p.role }} ·
-            {{ p.code }}</strong
-          ><span>{{ p.xyz_m.join(" / ") }} m</span>
-          <input
-            :aria-label="p.role + ' 实测位置'"
-            placeholder="实测 X Y Z，留空用计划值"
-            v-model="actual[p.role]"
-            @input="arrival = false"
-            :disabled="!!run"
-          />
-        </label>
-      </div>
-    </div>
-    <div v-if="online && !session && !stationId" class="panelBox">
-      <ObserveForm :devices="devices" :modes="modes" @start="start" /><small
-        >观测不写入正式档案。接收板使用
-        USB，离开页面且无其他终端续期时会自动停发。</small
-      >
-    </div>
-    <div v-if="session" class="line panelBox">
-      <Radio :size="18" /><strong>{{ labels[session.state] }}</strong>
-      <span
-        >CH {{ session.config.channel }} · {{ session.config.phy }} ·
-        {{ session.config.period_us / 1000 }} ms</span
-      >
-      <span v-for="(d, k) in session.devices">{{ k }} · {{ d.port }}</span
-      ><span class="grow" />
-      <span v-if="station && session.task_id !== station.task.task_id"
-        >请先停止其他会话</span
-      >
-      <button
-        class="outline"
-        :disabled="!!run || busy || session.state === 'stopping'"
-        @click="stop"
-      >
-        <Square />停止会话
-      </button>
-    </div>
-    <div v-if="run" class="panelBox">
-      <div class="line">
-        <strong class="stamp">{{ labels[run.state] }}</strong>
-        <span v-if="run.state === 'settling'"
-          >剩余 {{ (run.remaining_ms / 1000).toFixed(1) }} 秒</span
-        >
-        <span v-else>有效 {{ run.matched || 0 }} / {{ run.target_count }}</span>
-        <span v-for="i in run.items"
-          >{{ i.role }} 已入库 {{ i.record_count }} 包</span
-        >
-        <span class="grow" /><a
-          v-if="run.station_id !== stationId"
-          :href="'#station/' + run.station_id"
-          >进入正在采集的站次 →</a
-        >
-        <template v-else-if="!run.intent && run.state !== 'finalizing'"
-          ><input
-            class="short"
-            placeholder="取消原因"
-            v-model="cancelReason"
-          /><button :disabled="busy || !cancelReason.trim()" @click="cancel">
-            <X />取消录制
-          </button></template
+        <small v-if="!view.nodes.some((n) => n.online)"
+          >暂无在线节点，请在管理页检查采集节点</small
         >
       </div>
-      <progress :max="run.target_count" :value="run.matched || 0" />
-    </div>
-    <div v-else-if="station && !station.skip_reason && online" class="line">
-      <button
-        v-if="!session"
-        class="primary"
-        :disabled="busy"
-        @click="
-          start({
-            task_id: station.task.task_id,
-            task_version: station.task.version,
-          })
-        "
-      >
-        <Radio />连接任务设备
-      </button>
-      <template v-if="activeForTask && !pending">
-        <label class="check"
-          ><input
-            type="checkbox"
-            v-model="arrival"
-            :disabled="busy"
-          />收发设备已到位，人员已离场</label
+      <div v-if="online && !session && !stationId" class="panelBox">
+        <ObserveForm :devices="devices" :modes="modes" @start="start" /><small
+          >观测不写入正式档案。接收板使用
+          USB，离开页面且无其他终端续期时会自动停发。</small
         >
-        <input class="short" placeholder="录制备注" v-model="note" />
-        <button class="primary" :disabled="busy || !arrival" @click="record">
-          {{ latest ? "原站复采" : "开始录制" }}
+      </div>
+      <div v-if="session" class="line panelBox">
+        <Radio :size="18" /><strong>{{ labels[session.state] }}</strong>
+        <span
+          >CH {{ session.config.channel }} · {{ session.config.phy }} ·
+          {{ session.config.period_us / 1000 }} ms</span
+        >
+        <span v-for="(d, k) in session.devices">{{ k }} · {{ d.port }}</span
+        ><span class="grow" />
+        <span v-if="station && session.task_id !== station.task.task_id"
+          >请先停止其他会话</span
+        >
+        <button
+          class="outline"
+          :disabled="!!run || busy || session.state === 'stopping'"
+          @click="stop"
+        >
+          <Square />停止会话
         </button>
-      </template>
-    </div>
-    <section v-if="station && history.length && !run" class="panelBox">
-      <div class="line">
-        <strong>站次历史</strong>
-        <select
-          aria-label="切换录制"
-          class="short"
-          :value="group?.package_id || ''"
-          @change="
-            (e) =>
-              action(() => selectGroup((e.target as HTMLSelectElement).value))
-          "
-        >
-          <option value="">实时窗口</option>
-          <option v-for="g in history" :value="g.package_id">
-            {{ new Date(g.triggered_at).toLocaleString() }} ·
-            {{ labels[g.status] }}
-          </option>
-        </select>
-        <template v-if="group"
-          ><b>{{ labels[group.status] }}</b
-          ><span
-            >共同事件 {{ group.matched }} · 目标 {{ group.target_count }}</span
-          ><span>{{ group.failure }}</span></template
-        >
       </div>
-      <template v-if="group">
-        <Quality v-if="reports.length" :reports="reports" :gaps="gaps" />
-        <ReviewTools
+      <Waves v-if="visible" :key="visible" :path="visible" />
+    </template>
+
+    <div v-else-if="station" class="fieldBody" :aria-busy="changing">
+      <section class="stage">
+        <div class="switcher">
+          <div role="group" aria-label="现场视图" class="views">
+            <button :aria-pressed="tab === 'map'" @click="tabTo('map')">
+              <MapPin />地图
+            </button>
+            <button :aria-pressed="tab === 'csi'" @click="tabTo('csi')">
+              <Activity />CSI 波形
+            </button>
+            <button
+              v-if="group"
+              :aria-pressed="tab === 'report'"
+              @click="tabTo('report')"
+            >
+              <ScanLine />质检详情
+            </button>
+          </div>
+          <select
+            v-if="history.length && !run"
+            aria-label="切换录制"
+            :value="group?.package_id || ''"
+            :disabled="busy || changing"
+            @change="choose(($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">实时窗口</option>
+            <option
+              v-for="(g, index) in history"
+              :key="g.package_id"
+              :value="g.package_id"
+            >
+              {{ index === 0 ? "最新" : "历史" }} ·
+              {{
+                new Date(g.triggered_at).toLocaleString("zh-CN", {
+                  month: "2-digit",
+                  day: "2-digit",
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  second: "2-digit",
+                  hour12: false,
+                })
+              }}
+              ·
+              {{ labels[g.status] }}
+            </option>
+          </select>
+        </div>
+
+        <CaptureProgress
+          v-if="here"
+          :key="here.run_id"
+          :run="here"
+          :cached="cached"
+          @cancel="cancel"
+        />
+        <StationMap
+          v-show="tab === 'map'"
+          :key="station.plan_version_id"
+          :plan-id="station.plan_version_id"
+          :station-id="station.station_id"
+          :queue="onlyNew ? queue : undefined"
+          :running-id="run?.station_id"
+          :actual="actual"
+          :revision="mapRevision"
+          @layout="visits = $event"
+          @progress="progress = $event"
+        />
+        <template v-if="tab === 'csi'">
+          <div v-if="!visible" class="panelBox placeholder">
+            <Activity />
+            <strong>{{
+              group
+                ? "没有可回放的有效包"
+                : cached.length
+                  ? "无线缓存，封存后回放"
+                  : "等待 CSI"
+            }}</strong>
+            <p v-if="!group && !session">
+              连接任务设备后，可查看 USB 接收板的实时波形。
+            </p>
+            <p v-else-if="!here && !group && cached.length">
+              缓存数据在录制结束后回传。
+            </p>
+          </div>
+          <button
+            v-else
+            class="link enlarge"
+            :aria-expanded="expanded"
+            @click="expanded = !expanded"
+          >
+            <Shrink v-if="expanded" /><Expand v-else />{{
+              expanded ? "收起波形" : "展开全部波形"
+            }}
+          </button>
+        </template>
+        <div
+          v-if="showingWave"
+          v-show="tab === 'csi'"
+          class="signal"
+          :class="{ expanded }"
+        >
+          <Waves
+            :key="visible"
+            :path="visible"
+            field
+            :mixed="cached.length > 0 && !group"
+            :total="counts?.replay"
+            :unit="
+              group?.status === 'incomplete'
+                ? '个事件'
+                : counts?.paired
+                  ? '对'
+                  : '包'
+            "
+            :incomplete="group?.status === 'incomplete'"
+          />
+        </div>
+        <section
+          v-if="group && tab === 'report'"
+          class="panelBox report"
           :key="group.package_id"
+        >
+          <Quality v-if="reports.length" :reports="reports" :gaps="gaps" />
+          <small v-if="counts?.extra"
+            >按发射顺序取前 {{ counts.target }}
+            {{
+              counts.paired ? "对同包" : "个有效包"
+            }}。冗余数据保留在原始记录中，质检与回放使用正式窗口。</small
+          >
+          <ReviewTools
+            :group="group"
+            :notes="notes"
+            :can-evaluate="group.status !== 'incomplete'"
+            :reload="() => selectGroup(group?.package_id)"
+          />
+          <ProcessPreview
+            v-if="group.status !== 'incomplete'"
+            :id="group.package_id"
+            :total="group.target_count"
+          />
+          <details v-if="log.length">
+            <summary>查看 {{ log.length }} 次审核记录</summary>
+            <p v-for="r in log" :key="r.review_id">
+              {{ labels[r.decision] }} · {{ r.reason }} ·
+              {{ Object.values(r.evidence).join(" / ") }}
+            </p>
+          </details>
+        </section>
+      </section>
+
+      <aside class="side" :inert="changing || !online">
+        <CaptureReview
+          v-if="group && !here"
+          :key="group.package_id"
+          class="panelBox"
+          :disabled="!ready || !!run"
           :group="group"
-          :notes="notes"
-          :can-evaluate="group.status !== 'incomplete'"
-          :reload="() => selectGroup(group?.package_id, true)"
+          :reports="reports"
+          :gaps="gaps"
+          @detail="tabTo('report')"
+          @decide="decide($event, accepted)"
         />
-        <ProcessPreview
-          v-if="group.status !== 'incomplete'"
-          :key="group.package_id"
-          :id="group.package_id"
-          :total="group.target_count"
-        />
-        <div class="line">
-          <label v-for="i in group.items" :key="i.item_id" class="position">
-            {{ i.role }} · 有效 {{ i.valid_count }} / 实收 {{ i.record_count }}
-            {{ i.missing_reason }}
+        <div class="panelBox stationPanel">
+          <div class="config">
+            <b
+              >CH {{ station.task.radio.channel }} ·
+              {{ station.task.radio.phy }} ·
+              {{ station.task.radio.period_us / 1000 }} ms</b
+            >
+            <span
+              >目标 {{ station.task.capture.target_count }}
+              {{ station.rx.length > 1 ? "对" : "包" }} · 静置
+              {{ station.task.capture.settle_ms / 1000 }} 秒</span
+            >
+          </div>
+          <strong v-if="station.skip_reason"
+            >已跳过 · {{ station.skip_reason }}</strong
+          >
+          <p v-if="station.instruction">{{ station.instruction }}</p>
+          <div class="coordinates">
+            <div v-for="p in places" :key="p.role">
+              <strong :class="{ tx: p.role === 'tx' }"
+                >{{ p.role === "tx" ? "Tx" : "Rx " + p.role }} ·
+                {{ p.code }}</strong
+              >
+              <span
+                >{{
+                  actual[p.role]?.trim()
+                    ? "实测 " + actual[p.role]
+                    : p.xyz_m.join(" / ")
+                }}
+                m</span
+              >
+            </div>
+          </div>
+          <details :key="station.station_id">
+            <summary>实测位置与备注</summary>
+            <label v-for="p in places" class="measure" :key="p.role"
+              >{{ p.role === "tx" ? "Tx" : p.role }}
+              <input
+                :aria-label="p.role + ' 实测位置'"
+                placeholder="实测 X Y Z，留空用计划值"
+                v-model="actual[p.role]"
+                @input="arrival = false"
+                :disabled="!!run || busy"
+              />
+            </label>
             <input
-              v-if="group.status !== 'incomplete'"
-              v-model.trim="evidence[i.item_id]"
-              :placeholder="i.role + ' 路判断依据'"
+              class="memo"
+              aria-label="录制备注"
+              maxlength="160"
+              placeholder="录制备注"
+              v-model="note"
+              :disabled="!!run || busy"
             />
-          </label>
-        </div>
-        <details v-if="log.length">
-          <summary>查看 {{ log.length }} 次审核记录</summary>
-          <p v-for="r in log">
-            {{ labels[r.decision] }} · {{ r.reason }} ·
-            {{ Object.values(r.evidence).join(" / ") }}
-          </p>
-        </details>
-        <div v-if="group.status !== 'incomplete'" class="line">
-          <input class="short" placeholder="拒收或修订原因" v-model="reason" />
-          <button
-            class="outline"
-            :disabled="
-              busy ||
-              !reason.trim() ||
-              group.items.some((i) => !evidence[i.item_id])
-            "
-            @click="decide('rejected')"
+          </details>
+          <div
+            v-if="stateMessage || !online"
+            class="deviceNotice"
+            :class="{ fault: isFault }"
+            :role="isFault ? 'alert' : 'status'"
           >
-            <X />整组拒收
-          </button>
-          <button
-            class="primary"
-            :disabled="
-              busy ||
-              (!!log.length && !reason.trim()) ||
-              group.items.some((i) => !evidence[i.item_id])
-            "
-            @click="decide('accepted')"
-          >
-            <Check />整组通过
-          </button>
+            <AlertTriangle v-if="isFault" /><CircleCheck v-else />
+            <div>
+              <b>{{
+                !online
+                  ? "Hub 连接中断"
+                  : isFault
+                    ? "设备或采集异常"
+                    : "连接状态"
+              }}</b><br />{{ stateMessage || "正在重新连接…" }}
+            </div>
+          </div>
+          <div v-if="queueNote" role="status" class="deviceNotice">
+            <CircleCheck />{{ queueNote }}
+          </div>
+          <template v-if="!run && !station.skip_reason && online">
+            <TaskConnect
+              v-if="!session"
+              :task="station.task"
+              :cache-limit="cacheLimit"
+              @start="start"
+            />
+            <template v-if="activeForTask && !pending">
+              <label class="check arrival"
+                ><input
+                  type="checkbox"
+                  v-model="arrival"
+                  :disabled="busy"
+                />收发设备已到位，人员已离场</label
+              >
+              <button
+                class="primary launchCapture"
+                :disabled="busy || !arrival || !ready"
+                @click="record"
+              >
+                <RotateCcw v-if="latest" /><CirclePlay v-else />{{
+                  latest ? "原站复采" : "开始录制"
+                }}
+              </button>
+            </template>
+            <button
+              v-if="
+                pending?.station_id === stationId &&
+                pending?.package_id !== group?.package_id
+              "
+              class="outline"
+              @click="choose(pending!.package_id)"
+            >
+              返回待复核记录
+            </button>
+            <p v-if="otherSession">请先停止其他会话</p>
+          </template>
+          <details v-if="view">
+            <summary>
+              设备与连接 · {{ session ? labels[session.state] : "未连接" }}
+            </summary>
+            <div class="sockets">
+              <span v-for="(d, k) in session?.devices" :key="k"
+                >{{ k }} · {{ d.port }}</span
+              >
+              <span
+                v-for="n in view.nodes.filter((n) => !n.revoked_at)"
+                class="node"
+                :key="n.name"
+                :class="{ ok: n.online }"
+                >{{ n.name }} ·
+                {{
+                  n.online
+                    ? n.devices.map((d) => d.port).join(" / ") || "无设备"
+                    : "离线"
+                }}</span
+              >
+              <small v-if="!view.nodes.some((n) => n.online)"
+                >暂无在线节点，请在管理页检查采集节点</small
+              >
+            </div>
+          </details>
         </div>
-      </template>
-    </section>
-    <Waves
-      v-if="visible"
-      :key="visible"
-      :path="visible"
-      :total="group?.target_count"
-    />
+      </aside>
+    </div>
   </main>
 </template>
 <style>
@@ -607,7 +686,7 @@ function decide(decision: string) {
 .desk .panelBox {
   display: grid;
   gap: 14px;
-  background: white;
+  background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 18px;
@@ -622,27 +701,35 @@ function decide(decision: string) {
 }
 .desk .position {
   flex: 1 1 215px;
-  border-left: 3px solid #66bab3;
+  border-left: 3px solid var(--selection-edge);
   padding-left: 12px;
   grid-template-columns: auto 1fr;
 }
 .position span {
-  color: #51677b;
+  color: var(--secondary);
   font-weight: 400;
 }
 .desk .position input {
   grid-column: span 2;
 }
+.desk .receipt {
+  min-width: 0;
+  grid-template-columns: auto minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.receipt span {
+  font-size: 13px;
+}
 .desk .node {
   border-radius: 12px;
-  background: #e6ebef;
-  color: #546272;
+  background: var(--bad-bg);
+  color: var(--bad);
   padding: 3px 11px;
   font-size: 12px;
 }
-.desk .ok {
-  background: #dbefed;
-  color: #106861;
+.desk .node.ok {
+  background: var(--success-bg);
+  color: var(--success);
 }
 .desk a {
   color: var(--accent);
@@ -663,7 +750,8 @@ function decide(decision: string) {
   accent-color: var(--accent);
 }
 .desk .warn {
-  background: #fff2da;
+  background: var(--warn-bg);
+  color: var(--warm);
   padding: 12px;
   border-radius: 8px;
 }
@@ -683,6 +771,493 @@ function decide(decision: string) {
   }
   .desk .short {
     flex: 1 1 160px;
+  }
+}
+</style>
+
+<style scoped>
+.desk.field {
+  max-width: 1620px;
+  padding: 0 clamp(16px, 3.6vw, 54px) 28px;
+  gap: 16px;
+  --toolbar: 78px;
+}
+.stationBar,
+.stationLink,
+.cycling,
+.switcher,
+.views,
+.coordinates > div,
+.picker,
+.config,
+.sockets {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.stationBar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  gap: 16px;
+  min-height: var(--toolbar);
+  background: var(--page);
+  border-bottom: 1px solid var(--line);
+}
+.stationBar h1 {
+  font-size: 21px;
+}
+.stationLink {
+  color: var(--accent);
+  font-weight: 600;
+  gap: 6px;
+}
+.stationLink svg {
+  width: 17px;
+}
+.cycling {
+  position: relative;
+  padding-left: 16px;
+  border-left: 1px solid var(--line);
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.cycling button {
+  height: 42px;
+  font-size: 15px;
+}
+.ordinal span {
+  color: var(--secondary);
+  font-size: 14px;
+}
+.picker {
+  top: calc(100% + 5px);
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 12px;
+  width: 250px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 24px #12263b20;
+}
+.visitStatus {
+  color: var(--accent);
+  background: var(--shade);
+  border-radius: 18px;
+  padding: 4px 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.visitStatus.unvisited,
+.visitStatus.skipped,
+.visitStatus.cancelled {
+  background: var(--soft);
+  color: var(--secondary);
+}
+.visitStatus.accepted {
+  background: var(--success-bg);
+  color: var(--success);
+}
+.visitStatus.pending_review {
+  background: var(--warn-bg);
+  color: var(--warm);
+}
+.visitStatus.rejected,
+.visitStatus.incomplete,
+.visitStatus.failed,
+.visitStatus.interrupted {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+.coverage {
+  display: grid;
+  gap: 3px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--secondary);
+}
+.coverage progress {
+  height: 7px;
+  width: 144px;
+}
+.connectionNote {
+  color: var(--secondary);
+}
+.fieldBody {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr) clamp(325px, 27vw, 380px);
+  gap: 16px;
+}
+.fieldBody[aria-busy="true"] {
+  cursor: progress;
+}
+.stage,
+.side {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 12px;
+  min-width: 0;
+}
+.side {
+  position: sticky;
+  top: calc(var(--toolbar) + 10px);
+  max-height: calc(100dvh - var(--toolbar) - 22px);
+  overflow-y: auto;
+}
+.switcher {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.views {
+  gap: 2px;
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 4px;
+}
+.views button {
+  line-height: 1.35;
+  color: var(--secondary);
+  padding: 9px 15px;
+}
+.views button[aria-pressed="true"] {
+  background: var(--shade);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--selection-edge);
+}
+.switcher select {
+  width: auto;
+  max-width: 100%;
+  font-size: 13px;
+  padding: 8px;
+}
+.field :deep(.stationMap .viewport) {
+  height: clamp(312px, calc(100dvh - 369px), 710px);
+}
+.field :deep(.stationMap .stationKey) {
+  font-size: 13px;
+}
+.field :deep(.stationMap .mapNav) {
+  font-size: 14px;
+}
+.side .panelBox {
+  padding: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.stationPanel {
+  gap: 13px;
+}
+.config {
+  font-variant-numeric: tabular-nums;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+}
+.config b {
+  font-size: 16px;
+}
+.config span {
+  font-size: 13px;
+  color: var(--secondary);
+}
+.coordinates {
+  display: grid;
+  gap: 8px;
+  padding: 12px 0;
+  border-block: 1px solid var(--line);
+}
+.coordinates > div {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.coordinates strong {
+  color: var(--map-rx);
+}
+.coordinates .tx {
+  color: var(--map-tx);
+}
+.coordinates span {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--secondary);
+}
+summary {
+  cursor: pointer;
+  color: var(--secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.measure {
+  display: flex;
+  align-items: center;
+  margin-top: 8px;
+}
+.measure input {
+  flex: 1;
+}
+.memo,
+.sockets {
+  margin-top: 8px;
+}
+.sockets {
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.arrival {
+  gap: 8px;
+  min-height: 32px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.arrival input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+.launchCapture,
+.side :deep(.task-connect .primary) {
+  width: 100%;
+  min-height: 46px;
+  font-size: 16px;
+}
+.side :deep(.task-connect) {
+  min-width: 0;
+}
+.enlarge {
+  justify-self: end;
+  font-size: 13px;
+}
+.signal {
+  min-width: 0;
+  border-radius: 12px;
+}
+.signal:not(.expanded) {
+  overflow-y: auto;
+  max-height: max(320px, calc(100dvh - 250px));
+}
+.recording ~ .signal:not(.expanded) {
+  max-height: max(240px, calc(100dvh - 400px));
+}
+.signal:not(.expanded) :deep(.waves .tools) {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+  padding-block: 5px;
+}
+.placeholder {
+  align-content: center;
+  justify-items: center;
+  min-height: 280px;
+  color: var(--ink);
+  background: var(--soft);
+}
+.placeholder svg {
+  width: 40px;
+  height: 40px;
+  color: var(--accent);
+}
+.placeholder p {
+  color: var(--secondary);
+  text-align: center;
+}
+.report {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 1200px) {
+  .stationBar {
+    gap: 10px;
+  }
+  .stationBar h1,
+  .backButton span,
+  .stationLink {
+    display: none;
+  }
+}
+@media (max-width: 950px) {
+  .desk.field {
+    padding-inline: 14px;
+  }
+  .fieldBody {
+    gap: 12px;
+    grid-template-columns: minmax(0, 1fr) 306px;
+  }
+  .cycling {
+    padding: 0;
+    border: 0;
+  }
+  .cycling button,
+  .views button {
+    padding-inline: 7px;
+  }
+  .coverage progress {
+    width: 110px;
+  }
+}
+@media (max-width: 800px) {
+  .desk.field {
+    --toolbar: 60px;
+    gap: 10px;
+    padding-inline: 10px;
+  }
+  .fieldBody {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .side {
+    position: static;
+    overflow-y: visible;
+    max-height: none;
+  }
+  .side .panelBox {
+    padding: 13px;
+  }
+  .side:has(.review) .stationPanel {
+    order: -1;
+  }
+  .side:has(.review .decision) .stationPanel {
+    order: 1;
+  }
+  .stationPanel {
+    gap: 9px;
+  }
+  .stationPanel .config {
+    order: -3;
+  }
+  .stationPanel .coordinates {
+    order: -2;
+  }
+  .stationPanel .launchCapture,
+  .stationPanel .arrival,
+  .stationPanel :deep(.task-connect) {
+    order: -1;
+  }
+  .stationPanel .deviceNotice {
+    order: -1;
+  }
+  .config b {
+    font-size: 14px;
+  }
+  .config span {
+    font-size: 12px;
+  }
+  .coordinates {
+    gap: 4px;
+    padding-block: 8px;
+  }
+  .coordinates span {
+    font-size: 12px;
+  }
+  .measure input,
+  .memo {
+    font-size: 16px;
+  }
+  .stationBar {
+    flex-wrap: wrap;
+    padding-block: 7px;
+    gap: 6px;
+  }
+  .stationBar .stop,
+  .backButton {
+    padding: 7px;
+  }
+  .ordinal {
+    gap: 4px;
+  }
+  .stationBar .visitStatus {
+    font-size: 12px;
+    padding: 4px 9px;
+  }
+  .coverage {
+    font-size: 12px;
+  }
+  .stage {
+    gap: 8px;
+  }
+  .field :deep(.stationMap .viewport) {
+    height: clamp(186px, 27svh, 310px);
+  }
+  .field :deep(.stationMap .stationKey),
+  .field :deep(.stationMap .mapNav) {
+    font-size: 12px;
+  }
+  .signal:not(.expanded) {
+    /* Keep one complete spectrum and its axis visible above the review. */
+    max-height: clamp(372px, 44svh, 460px);
+  }
+  .recording ~ .signal:not(.expanded) {
+    max-height: clamp(320px, 52svh, 530px);
+  }
+  .placeholder {
+    min-height: 180px;
+  }
+}
+@media (max-width: 665px) {
+  .stationBar .cycling button {
+    min-width: 40px;
+    padding-inline: 6px;
+  }
+  .cycling .outline span,
+  .views button svg {
+    display: none;
+  }
+  .cycling {
+    gap: 2px;
+  }
+  .views {
+    gap: 1px;
+  }
+  .views button {
+    font-size: 13px;
+  }
+  .switcher select {
+    flex: 1 1 78px;
+    padding-inline: 4px;
+  }
+  .stationBar .coverage {
+    order: 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-basis: 100%;
+  }
+  .coverage progress {
+    flex: 1;
+  }
+  .stationBar .stop {
+    font-size: 12px;
+  }
+  .stationBar .stop svg {
+    display: none;
+  }
+  .views button {
+    padding-inline: 8px;
+  }
+}
+@media (max-width: 405px) {
+  .stationBar {
+    gap: 4px;
+  }
+  .stationBar .backButton {
+    padding-inline: 5px;
+  }
+  .ordinal span {
+    display: none;
+  }
+  .stationBar .visitStatus {
+    padding-inline: 6px;
+  }
+  .stationBar .cycling button {
+    font-size: 14px;
+  }
+  .views button {
+    padding-inline: 5px;
   }
 }
 </style>

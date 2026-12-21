@@ -1,32 +1,58 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, ref, watch } from "vue";
+import { dark } from "./theme";
+import { onMounted, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import * as T from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { Box, Compass, Scan, Move3D } from "lucide-vue-next";
 import type { Scene, Site, XYZ } from "./api";
+import { focusColor, txColor, type MapLabel, type MapSite } from "./mapModel";
 
-const props = defineProps<{
-  scene: Scene;
-  sites: Site[];
-  tx: Site[];
-  draft: Site[];
-  selected?: Site;
-  height: number;
-  surface: boolean;
-  mode: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    scene: Scene;
+    sites?: MapSite[];
+    tx?: MapSite[];
+    draft?: Site[];
+    picks?: XYZ[];
+    pickNames?: string[];
+    marked?: Site[];
+    labels?: MapLabel[];
+    paths?: { points: XYZ[]; color: string }[];
+    selected?: Site;
+    height?: number;
+    surface?: boolean;
+    mode?: string;
+  }>(),
+  {
+    sites: () => [],
+    tx: () => [],
+    draft: () => [],
+    picks: () => [],
+    marked: () => [],
+    labels: () => [],
+    paths: () => [],
+    height: 0,
+    mode: "inspect",
+  },
+);
+const pins = shallowRef<
+  (MapLabel & { x: number; y: number; dy: number; dx: number; width: number })[]
+>([]);
 const emit = defineEmits<{ pick: [point: XYZ]; focus: [site: Site] }>();
 const host = ref<HTMLDivElement>(),
+  toolbar = ref<HTMLDivElement>(),
   hint = ref(""),
   ready = ref(false),
   top = ref(false);
 const world = new T.Scene(),
   camera = new T.OrthographicCamera(-8, 8, 6, -6, 0.01, 10000);
 const group = new T.Group(),
+  highlights = new T.Group(),
   markers = new T.Group();
 const centre = new T.Vector3(3, 1, -3);
+const extent = new T.Vector2(12, 12);
 const ray = new T.Raycaster();
 let controls: OrbitControls,
   renderer: T.WebGLRenderer,
@@ -69,16 +95,69 @@ function drop(o: T.Object3D) {
   o.clear();
 }
 function render() {
-  if (!disposed && renderer) renderer.render(world, camera);
+  if (disposed || !renderer) return;
+  renderer.render(world, camera);
+  // Only the active labels are DOM elements. Dense point clouds are instanced.
+  const labels = [...props.labels];
+  const start = Math.max(0, props.picks.length - 48);
+  for (let i = start; i < props.picks.length; i++) {
+    const xyz_m = props.picks[i];
+    const text = props.pickNames?.[i] ?? String(i + 1);
+    labels.push({ xyz_m, text, color: "var(--map-pick)" });
+  }
+  if (props.selected && props.mode !== "inspect") {
+    labels.push({ xyz_m: props.selected.xyz_m, text: props.selected.code });
+  }
+  const drawn: typeof pins.value = [];
+  const { clientWidth: w, clientHeight: h } = renderer.domElement;
+  const bar = toolbar.value;
+  const barRight = bar ? bar.offsetLeft + bar.offsetWidth + 4 : 0;
+  const barBottom = bar ? bar.offsetTop + bar.offsetHeight + 13 : 0;
+  const labelBottom = h - (props.mode === "inspect" ? 40 : 12);
+  for (const label of labels) {
+    const p = vector(label.xyz_m).project(camera);
+    if (Math.abs(p.x) > 1 || Math.abs(p.y) > 1) continue;
+    const x = ((p.x + 1) * w) / 2;
+    const y = ((1 - p.y) * h) / 2;
+    const width = Math.min(120, 16 + label.text.length * 9);
+    const anchor = Math.max(width / 2 + 3, Math.min(w - width / 2 - 3, x));
+    // Shift labels, not the actual markers. Attach a leader if two labels
+    // would overlap or the pin would fall outside the viewport.
+    const avoidBar = anchor - width / 2 < barRight;
+    let dy =
+      Math.min(labelBottom, Math.max(avoidBar ? barBottom : 12, y - 21)) - y;
+    for (const offset of [-21, 21, -45, 45, -69, 69, 93]) {
+      if (y + offset < 12 || y + offset > labelBottom) continue;
+      if (avoidBar && y + offset < barBottom) continue;
+      if (
+        drawn.some(
+          (t) =>
+            Math.abs(t.y + t.dy - y - offset) < 23 &&
+            Math.abs(t.x + t.dx - anchor) < (width + t.width) / 2,
+        )
+      )
+        continue;
+      dy = offset;
+      break;
+    }
+    drawn.push({ ...label, x, y, dx: anchor - x, dy, width });
+  }
+  pins.value = drawn;
 }
 function resize() {
   const el = host.value;
-  if (!el || !renderer || !el.clientHeight) return;
+  if (!el || !renderer || !el.clientHeight || !el.clientWidth) return;
   renderer.setSize(el.clientWidth, el.clientHeight, false);
-  const aspect = el.clientWidth / el.clientHeight;
-  camera.top = (span / 2) * Math.max(1, 1 / aspect);
+  // Fit the projected model, allowing space for the toolbar and pin labels.
+  const width = el.clientWidth;
+  const height = el.clientHeight;
+  const unit = Math.max(
+    extent.x / Math.max(width - 92, width * 0.6),
+    extent.y / Math.max(height - 118, height * 0.52),
+  );
+  camera.top = (height * unit) / 2;
   camera.bottom = -camera.top;
-  camera.right = camera.top * aspect;
+  camera.right = (width * unit) / 2;
   camera.left = -camera.right;
   camera.updateProjectionMatrix();
   render();
@@ -89,10 +168,14 @@ function fit(overhead = false) {
   const bounds = new T.Box3().setFromObject(group);
   for (const item of [...props.sites, ...props.tx, ...props.draft])
     bounds.expandByPoint(vector(item.xyz_m));
+  for (const p of props.picks) bounds.expandByPoint(vector(p));
   if (!bounds.isEmpty()) {
     bounds.getCenter(centre);
     const size = bounds.getSize(new T.Vector3());
     span = Math.max(2, size.length() * 1.2);
+  } else {
+    centre.set(3, 1, -3);
+    span = 12;
   }
   camera.position
     .copy(centre)
@@ -108,10 +191,37 @@ function fit(overhead = false) {
   controls.target.copy(centre);
   controls.enableRotate = !overhead;
   controls.update();
+  if (bounds.isEmpty()) extent.set(12, 12);
+  else {
+    const size = bounds.getSize(new T.Vector3());
+    // Projection width of an axis-aligned box along a world-space camera axis.
+    const project = (x: number, y: number) => {
+      const a = new T.Vector3(x, y, 0).applyQuaternion(camera.quaternion);
+      return Math.max(
+        2,
+        Math.abs(a.x) * size.x +
+          Math.abs(a.y) * size.y +
+          Math.abs(a.z) * size.z,
+      );
+    };
+    extent.set(project(1, 0), project(0, 1));
+  }
   resize();
+  plot();
+}
+// Three.js needs actual sRGB values. Resolve each CSS variable once per theme,
+// not once per instance in a large sampling grid.
+const colors = new Map<string, string>();
+function swatch(value: string) {
+  if (!value.startsWith("var(")) return value;
+  if (!colors.has(value)) {
+    const css = getComputedStyle(document.documentElement);
+    colors.set(value, css.getPropertyValue(value.slice(4, -1)).trim());
+  }
+  return colors.get(value)!;
 }
 function markersFor(
-  points: Site[],
+  points: MapSite[],
   color: string,
   tag: string,
   radius: number,
@@ -123,48 +233,92 @@ function markersFor(
       : new T.SphereGeometry(radius, 10, 7);
   const mesh = new T.InstancedMesh(
     geometry,
-    new T.MeshBasicMaterial({ color, depthTest: false }),
+    new T.MeshBasicMaterial({
+      depthTest: false,
+      depthWrite: false,
+      transparent: true,
+    }),
     points.length,
   );
-  mesh.userData.points = points;
-  mesh.renderOrder = tag === "selected" ? 6 : 4;
+  // A selected point has a larger halo behind it. The centre remains the
+  // status colour, even while a run is in progress.
+  mesh.renderOrder =
+    tag === "selected" ? 7 : tag === "marked" ? 3 : tag === "tx" ? 5 : 4;
   const transform = new T.Matrix4();
-  points.forEach((p, i) =>
+  const paint = new T.Color(swatch(color));
+  points.forEach((p, i) => {
     mesh.setMatrixAt(
       i,
       transform.makeTranslation(...vector(p.xyz_m).toArray()),
-    ),
+    );
+    mesh.setColorAt(
+      i,
+      tag === "rx" || tag === "tx" ? paint.set(swatch(p.tint || color)) : paint,
+    );
+  });
+  (tag === "marked" ? highlights : markers).add(mesh);
+}
+function path(points: XYZ[], color: string) {
+  if (points.length < 2) return;
+  const line = new T.Line(
+    new T.BufferGeometry().setFromPoints(points.map(vector)),
+    new T.LineBasicMaterial({
+      color: swatch(color),
+      depthTest: false,
+      depthWrite: false,
+      opacity: 0.82,
+      transparent: true,
+    }),
   );
-  markers.add(mesh);
+  line.renderOrder = 2;
+  markers.add(line);
+}
+function markerRadius() {
+  const density = Math.sqrt(
+    Math.max(props.sites.length, props.tx.length, props.draft.length, 1),
+  );
+  const frame = 2 * Math.min(camera.top, camera.right);
+  return (
+    frame * Math.min(props.mode === "inspect" ? 0.013 : 0.005, 0.26 / density)
+  );
+}
+function highlight() {
+  drop(highlights);
+  markersFor(props.marked, focusColor, "marked", markerRadius() * 1.65);
+  render();
 }
 function plot() {
   drop(markers);
-  const radius = Math.min(0.14, Math.max(0.035, span * 0.005));
-  markersFor(props.sites, "#007c86", "rx", radius);
-  markersFor(props.tx, "#ea6b1a", "tx", radius);
-  markersFor(props.draft, "#5654e5", "draft", radius);
+  const radius = markerRadius();
+  markersFor(props.sites, focusColor, "rx", radius);
+  markersFor(props.tx, txColor, "tx", radius);
+  markersFor(props.draft, "var(--map-alt)", "draft", radius);
   if (props.selected)
-    markersFor([props.selected], "#ea315e", "selected", radius * 1.35);
-  if (props.draft.length > 1) {
-    const line = new T.Line(
-      new T.BufferGeometry().setFromPoints(
-        props.draft.map((pt) => vector(pt.xyz_m)),
-      ),
-      new T.LineBasicMaterial({
-        color: "#7476e6",
-        depthTest: false,
-        opacity: 0.65,
-        transparent: true,
-      }),
-    );
-    line.renderOrder = 2;
-    markers.add(line);
+    markersFor([props.selected], "var(--map-pick)", "selected", radius * 1.35);
+  path(
+    props.draft.map((p) => p.xyz_m),
+    "var(--map-alt)",
+  );
+  path(props.picks, "var(--map-pick)");
+  for (const p of props.paths) path(p.points, p.color);
+  if (props.picks.length) {
+    const picked = props.picks.map((xyz_m, i) => ({
+      code: String(i + 1),
+      xyz_m,
+      reference: "",
+    }));
+    markersFor(picked, "var(--map-pick)", "selected", radius * 1.45);
   }
-  render();
+  highlight();
 }
-watch(() => [props.sites, props.tx, props.draft, props.selected], plot, {
+// A visit switch only changes its labels and selection halo. Keep the model,
+// camera, tracks and potentially thousands of other point instances intact.
+watch(() => [props.sites, props.tx, props.paths], plot);
+watch(() => props.marked, highlight);
+watch(() => [props.picks, props.pickNames, props.draft, props.selected], plot, {
   deep: true,
 });
+watch(() => props.labels, render);
 async function model() {
   const { registration, model_asset_id } = props.scene;
   if (!model_asset_id || !registration) return;
@@ -214,13 +368,31 @@ function clicked(e: PointerEvent) {
     ),
     camera,
   );
-  const site = ray
-    .intersectObjects(markers.children)
-    .find((hit) => hit.instanceId !== undefined);
-  if (site && props.mode !== "measure") {
-    emit("focus", site.object.userData.points[site.instanceId!]);
-    return;
+  if (props.mode !== "measure" && props.mode !== "polyline") {
+    // Screen-space hit testing matches the always-visible overlays and avoids
+    // raycasting every triangle of thousands of instanced markers on mobile.
+    let limit = (e.pointerType === "touch" ? 16 : 7) ** 2;
+    let closest: Site | undefined;
+    const p = new T.Vector3();
+    for (const list of [props.draft, props.sites, props.tx]) {
+      for (const site of list) {
+        const [x, y, z] = site.xyz_m;
+        p.set(y, z, -x).project(camera);
+        const dx = ((1 + p.x) * r.width) / 2 + r.left - e.clientX;
+        const dy = ((1 - p.y) * r.height) / 2 + r.top - e.clientY;
+        const d = dx * dx + dy * dy;
+        if (d < limit) {
+          closest = site;
+          limit = d;
+        }
+      }
+    }
+    if (closest) {
+      emit("focus", closest);
+      return;
+    }
   }
+  if (props.mode === "inspect") return;
   const point = props.surface
     ? ray.intersectObjects(group.children, true)[0]?.point
     : ray.ray.intersectPlane(
@@ -233,6 +405,14 @@ function clicked(e: PointerEvent) {
       [-point.z, point.x, point.y].map((v) => Number(v.toFixed(4))) as XYZ,
     );
 }
+let grid: T.GridHelper;
+function updateTheme() {
+  colors.clear();
+  if (!grid) return;
+  grid.material.opacity = dark.value ? 0.16 : 0.56;
+  plot();
+}
+watch(dark, updateTheme);
 onMounted(async () => {
   try {
     renderer = new T.WebGLRenderer({ antialias: true, alpha: true });
@@ -241,21 +421,29 @@ onMounted(async () => {
     controls = new OrbitControls(camera, renderer.domElement);
     controls.addEventListener("change", render);
     controls.maxPolarAngle = Math.PI * 0.49;
-    world.add(new T.HemisphereLight(0xffffff, 0xc3cdd5, 2), group, markers);
+    world.add(
+      new T.HemisphereLight(0xffffff, 0xc3cdd5, 2),
+      group,
+      markers,
+      highlights,
+    );
     const sun = new T.DirectionalLight(0xfffdf9, 2);
     sun.position.set(-5, 12, 6);
     world.add(sun);
-    const grid = new T.GridHelper(100, 100, 0x95abba, 0xd2dce3);
+    grid = new T.GridHelper(
+      100, 100, swatch("var(--bupt-light)"), swatch("var(--map-grid)"),
+    );
+    grid.material.transparent = true;
+    grid.material.opacity = dark.value ? 0.16 : 0.56;
+    grid.material.depthWrite = false;
     grid.position.y = props.scene.frame.ground_z_m - 0.002;
     world.add(grid);
     observer = new ResizeObserver(resize);
     observer.observe(host.value!);
     fit();
-    plot();
     await model();
     if (!disposed) {
       fit();
-      plot();
       ready.value = true;
     }
   } catch (e) {
@@ -270,7 +458,7 @@ onBeforeUnmount(() => {
   drop(world);
   renderer?.dispose();
 });
-defineExpose({ fit });
+defineExpose({ fit, fitCurrent: () => fit(top.value) });
 </script>
 <template>
   <div
@@ -280,15 +468,84 @@ defineExpose({ fit });
     @pointerdown="(e) => (down = [e.clientX, e.clientY])"
     @pointerup="clicked"
   >
-    <div class="floating tools" @pointerdown.stop @pointerup.stop>
-      <button :class="{ on: !top }" @click="fit(false)"><Box />三维</button
-      ><button :class="{ on: top }" @click="fit(true)"><Compass />俯视</button
-      ><button @click="fit(top)" title="适应视图"><Scan /></button>
+    <svg class="pinLinks" aria-hidden="true" v-if="pins.length">
+      <g v-for="(p, i) in pins" :key="i">
+        <line
+          :x1="p.x"
+          :y1="p.y"
+          :x2="p.x + p.dx"
+          :y2="p.y + p.dy"
+          :stroke="p.color || 'var(--map-pick)'"
+        />
+        <circle
+          v-if="p.dot"
+          :cx="p.x"
+          :cy="p.y"
+          r="4.5"
+          :fill="p.color"
+          stroke="var(--on-action)"
+        />
+      </g>
+    </svg>
+    <div
+      v-for="(p, i) in pins"
+      :key="i"
+      class="mapLabel"
+      :style="{
+        left: p.x + 'px',
+        top: p.y + 'px',
+        transform:
+          'translate(-50%,-50%) translate(' + p.dx + 'px,' + p.dy + 'px)',
+        background: p.color,
+      }"
+    >
+      {{ p.text }}
+    </div>
+    <div class="floating tools" ref="toolbar" @pointerdown.stop @pointerup.stop>
+      <button type="button" :class="{ on: !top }" @click="fit(false)">
+        <Box />三维</button
+      ><button type="button" :class="{ on: top }" @click="fit(true)">
+        <Compass />俯视</button
+      ><button type="button" @click="fit(top)" title="适应视图">
+        <Scan />
+      </button>
     </div>
     <div v-if="hint" class="hint">{{ hint }}</div>
-    <div class="floating legend">
+    <div v-if="mode !== 'inspect'" class="floating legend">
       <span><i />Rx</span><span><i />Tx</span><span><i />待保存</span>
     </div>
-    <div class="xyz"><Move3D />X 北 · Y 东 · Z 上 <span>m</span></div>
+    <div class="xyz" :class="{ inspectAxis: mode === 'inspect' }">
+      <Move3D />X 北 · Y 东 · Z 上 <span>m</span>
+    </div>
   </div>
 </template>
+<style scoped>
+.xyz.inspectAxis {
+  top: auto;
+  bottom: 8px;
+}
+.pinLinks {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.mapLabel {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 5px;
+  padding: 2px 6px;
+  line-height: 16px;
+  font-size: 12px;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--map-pick);
+  color: var(--on-action);
+  border: 1px solid var(--on-action);
+  font-weight: 600;
+  box-shadow: 0 1px 4px #20334533;
+}
+</style>

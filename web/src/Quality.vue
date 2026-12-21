@@ -57,13 +57,13 @@ const show = (v?: number) => (v == null ? "未知" : v.toFixed(2));
           >
             <path
               d="M0 2H320 M0 22H320 M0 42H320"
-              stroke="#cee3e4"
+              stroke="var(--line)"
               fill="none"
             />
             <polyline
               :points="points(m.curve)"
               fill="none"
-              stroke="#008680"
+              stroke="var(--signal-correlation)"
               stroke-width="1.7"
               vector-effect="non-scaling-stroke"
             />
@@ -110,7 +110,7 @@ article {
   min-width: 0;
   border-radius: 9px;
   padding: 12px 15px;
-  background: #f1f7f9;
+  background: var(--soft);
   font-size: 13px;
 }
 b {
@@ -118,7 +118,7 @@ b {
 }
 strong {
   font-variant-numeric: tabular-nums;
-  color: #006d6a;
+  color: var(--accent);
 }
 svg {
   display: block;

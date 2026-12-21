@@ -30,6 +30,22 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   }
   await page.locator(".dialog .row button").first().click();
   await expect(page.locator("code")).toHaveCount(0);
+  await click("管理");
+  await expect(page.locator(".boards h3")).toHaveCount(3);
+  await expect(page.locator(".nodes")).toContainText("模拟节点");
+  await expect(page.locator(".people")).toContainText("个人");
+  await expect(page.locator(".boards")).toContainText("RJ45 直连");
+  await click("核验无线缓存");
+  await expect(page.getByText(/应答正常，已结束检测/)).toBeVisible({
+    timeout: 12000,
+  });
+  await expect(page.locator(".boards")).toContainText(
+    "无线缓存目标上限 1024 包",
+  );
+  await expect(page.locator(".boards")).toContainText(
+    "板端容量 1228 包（含冗余空间）",
+  );
+  await page.screenshot({ path: info.outputPath("devices.png") });
   await click("观测");
   await page
     .locator("label")
@@ -49,7 +65,6 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await click("新建项目");
   await page.getByLabel("项目名称").fill("静态信道测试");
   await page.getByPlaceholder("例如 教四 115").fill("教四 115");
-  await click("创建项目");
   await page.getByLabel("场景说明").fill("空房，门窗关闭");
   const model = "../rooms/room01/CSI_Lab_Room_01.glb",
     file = page.locator("input[type=file]");
@@ -64,11 +79,9 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
     });
     await page.getByLabel("模型单位").selectOption("m");
   }
-  const lengths = page.locator('input[min="0.00001"]');
-  await lengths.nth(0).fill("6.4");
-  await lengths.nth(1).fill("12.3");
-  await page.getByLabel("方向核验依据").fill("北侧");
-  await click("保存场景版本");
+  await expect(page.getByText("方向核验依据")).toHaveCount(0);
+  await expect(page.getByText("两段已核对的长度 (m)")).toHaveCount(0);
+  await click("创建项目");
   const canvas = page.locator('.viewport[aria-busy="false"] canvas');
   await expect(canvas).toBeVisible();
   await expect(page.locator(".viewport .hint")).toHaveCount(0);
@@ -86,26 +99,31 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await expect(page.getByLabel("单点X")).not.toHaveValue("0");
   await click("预览发射点列");
   await click("保存 1 个发射点");
-  await expect(page.getByText("已保存 13")).toBeVisible();
+  await expect(page.getByText("已保存 1", { exact: true })).toBeVisible();
   await page.reload();
-  await expect(page.getByText("已保存 13")).toBeVisible();
+  await expect(page.getByText("已保存 12", { exact: true })).toBeVisible();
   await expect(canvas).toBeVisible();
   await expect(
     page.locator(".siteList").getByRole("button").filter({ hasText: "R001" }),
   ).toContainText("1.50");
   await page.screenshot({ path: info.outputPath("room.png") });
   await click("采集计划");
+  await click("锁定并进入采集计划");
   await page.getByLabel("任务组名称").fill("双机固定参考");
-  await page
-    .locator("label")
-    .filter({ hasText: "回传" })
-    .last()
-    .locator("select")
-    .selectOption("cache");
+  await expect(
+    page.getByRole("combobox", { name: /发射控制|回传/ }),
+  ).toHaveCount(0);
   await click("保存任务组并规划站次");
-  await page.getByLabel("每站有效包数").fill("150");
+  const goal = page.getByLabel("每站有效包数");
+  await expect(goal).toHaveAttribute("max", "5000");
+  await goal.fill("1025");
+  await expect(page.getByText(/此任务需要有线接收/)).toBeVisible();
+  await goal.fill("1024");
   await click("预检所选任务");
-  await expect(page.getByText(/B 上限 128/)).toBeVisible();
+  await expect(page.getByText(/11 站 · 22 条接收记录/)).toBeVisible();
+  await click("修改采集配置");
+  await click("保存任务组并规划站次");
+  await expect(goal).toHaveAttribute("max", "5000");
   await page.getByLabel("每站有效包数").fill("100");
   await click("预检所选任务");
   await expect(page.getByText(/11 站 · 22 条接收记录/)).toBeVisible();
@@ -115,11 +133,11 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await page.getByRole("button", { name: "跳过", exact: true }).first().click();
   await page.getByPlaceholder("填写原因").fill("临时遮挡");
   await click("确认");
-  await expect(page.getByText(/跳过 1/)).toBeVisible();
+  await expect(page.getByText(/未到访.*跳过 1/)).toBeVisible();
   await click("恢复");
   await page.getByPlaceholder("填写原因").fill("恢复");
   await click("确认");
-  await expect(page.getByText(/跳过 0/)).toBeVisible();
+  await expect(page.getByText(/未到访.*跳过 0/)).toBeVisible();
   await click("反转站次顺序");
   await page.getByLabel("变更原因").fill("反向复查");
   await click("创建逆序草稿");
@@ -142,6 +160,12 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
     .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
     .toBeLessThanOrEqual(390);
   await first.getByText("进入采集").click();
+  await expect(
+    page.getByRole("checkbox", { name: /本次按现场接法连接/ }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "连接任务设备" }),
+  ).toBeEnabled();
   await click("连接任务设备");
   const confirm = page.getByRole("checkbox", { name: /人员已离场/ });
   await confirm.check();
@@ -149,6 +173,16 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await expect(page.getByText("整组通过")).toBeVisible({ timeout: 20000 });
   await page.reload();
   await expect(page.getByText("待复核", { exact: true })).toBeVisible();
+  const counts = page.getByRole("group", { name: "录制包数" });
+  await expect(counts).toContainText("目标 100 对");
+  await expect(counts).toContainText("已配对 100 对");
+  await expect(counts).toContainText("正式选取 100 对");
+  await expect(counts).toContainText("冗余 0 对");
+  await expect(page.locator(".receipt")).toHaveCount(2);
+  await expect(page.locator(".receipt").first()).toContainText("未配对 0 包");
+  await expect(page.locator(".waves .tools")).toContainText(
+    "正式窗口 · 100 / 100 对",
+  );
   await expect(wave.locator("#common")).toHaveText("100 对");
   await wave.locator("#mode").selectOption("pdp");
   await expect(wave.locator("#pdpLegend")).toContainText("100 包");
@@ -175,6 +209,7 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await evidence();
   await click("整组通过");
   await expect(page.getByText("已通过", { exact: true })).toBeVisible();
+  await click("质检详情");
   await expect(page.getByText("原始频响稳定性")).toBeVisible();
   await page.getByText(/复算质检与现场标注/).click();
   await page.getByLabel("参考包", { exact: true }).fill("23");
@@ -226,6 +261,9 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await click("查看 H5");
   await expect(page.getByText("242 个子载波")).toBeVisible();
   await click("原始包");
+  await expect(page.locator(".source .packet-summary")).toContainText(
+    "正式选取 100 包",
+  );
   await expect(page.locator(".falls canvas")).toBeVisible();
   await click("播放");
   await click("暂停");
@@ -239,6 +277,11 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
   await page.goto(process.env.LAB_VIEW_URL);
   await page.locator("input[type=file]").setInputFiles(h5);
   await expect(page.getByText("242 个子载波")).toBeVisible();
+  const trace = page.locator(".response .trace path").nth(2);
+  await page.getByLabel("外观主题").selectOption("light");
+  await expect(trace).toHaveCSS("stroke", "rgb(0, 120, 117)");
+  await page.getByLabel("外观主题").selectOption("dark");
+  await expect(trace).toHaveCSS("stroke", "rgb(108, 222, 202)");
   await click("关闭文件");
   if (existsSync("../docs/result_000.h5")) {
     await page
@@ -261,5 +304,40 @@ test("PC-A 项目、场景与点位", async ({ page }, info) => {
     await expect(page.locator(".response")).toBeVisible();
     await page.screenshot({ path: info.outputPath("sim.png") });
   }
+  // Inspect the same captured data through the manager, including its published dependency.
+  await page.goto("/");
+  await click("管理 Job");
+  const drawer = page.getByRole("dialog", { name: "数据管理" });
+  const records = drawer.locator("article.record");
+  await expect(records).toHaveCount(1);
+  await records.getByRole("button", { name: "删除" }).click();
+  const warning = page.getByRole("alertdialog");
+  await expect(warning).toContainText("存在采集数据");
+  await expect(warning).toContainText("2 个 Package");
+  await expect(warning).toContainText("4 个 Item");
+  await expect(warning).toContainText("1 个发布版本及其 H5");
+  await page.screenshot({ path: info.outputPath("impact.png") });
+  await warning.getByRole("button", { name: "取消" }).click();
+  await click("2 Package");
+  await expect(records).toHaveCount(2);
+  await drawer.getByLabel("审核状态").selectOption("accepted");
+  await expect(records).toHaveCount(1);
+  await click("回放");
+  await expect(wave.locator("#common")).toHaveText("100 对");
+  await click("关闭回放");
+  await click("查看 Item");
+  await expect(records).toHaveCount(2);
+  await records.first().getByRole("button", { name: "备注" }).click();
+  await page
+    .getByRole("dialog", { name: "修改记录" })
+    .getByLabel("备注")
+    .fill("传感器正常");
+  await click("保存修改");
+  const edited = records.filter({ hasText: "传感器正常" });
+  await edited.getByRole("button", { name: "删除" }).click();
+  await expect(warning).toContainText("同一 Package 内所有接收机的数据");
+  await expect(warning).toContainText("2 个 Item");
+  await warning.getByRole("button", { name: "取消" }).click();
+  await expect(records).toHaveCount(2);
   expect(errors).toEqual([]);
 });

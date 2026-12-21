@@ -1,0 +1,405 @@
+import { test, expect } from "@playwright/test";
+import { randomUUID } from "node:crypto";
+
+async function publish(page, total = 24) {
+  const send = async (path, data, version, method = "POST") => {
+    const res = await page.request.fetch("/api/v1/" + path, {
+      method,
+      data,
+      headers: {
+        "Idempotency-Key": randomUUID(),
+        ...(version && { "If-Match": JSON.stringify(String(version)) }),
+      },
+    });
+    expect(res.ok(), path + " " + (await res.text())).toBeTruthy();
+    return res.json();
+  };
+  const get = async (path) =>
+    (await page.request.get("/api/v1/" + path)).json();
+  const project = await send("projects", {
+    name: "站间切换-" + randomUUID().slice(0, 8),
+    place: "现场终端",
+    owner: "仿真",
+  });
+  const scene = await send(
+    "projects/" + project.project_id + "/scenes",
+    {
+      description: "现场采集",
+      frame: {
+        origin: "西南角",
+        axis_directions: ["north", "east", "up"],
+        handedness: "left",
+        ground_z_m: 0,
+        reference: "底座",
+      },
+    },
+    project.version,
+  );
+  const layout = await send("scenes/" + scene.scene_version_id + "/layouts", {
+    name: "现场采集",
+  });
+  const id = "jobs/" + layout.job_id;
+  const point = (code, x, y) => ({
+    code,
+    xyz_m: [x, y, 1],
+    reference: "天线中心",
+  });
+  await send(id + "/tx-sites", { items: [point("T01", 0, 4)] });
+  await send(id + "/locations", {
+    items: [
+      point("R00", 0, 1),
+      ...Array.from({ length: total }, (_, i) =>
+        point(
+          "R" + String(i + 1).padStart(2, "0"),
+          1 + Math.floor(i / 6),
+          1 + (i % 6),
+        ),
+      ),
+    ],
+  });
+  const tx = await get(id + "/tx-sites"),
+    rx = await get(id + "/locations");
+  const locked = await send(
+    id + "/lock-layout",
+    { tx_hash: tx.layout_hash, rx_hash: rx.layout_hash },
+    (await get(id)).version,
+  );
+  const [a, b, s] = (await get("devices")).items;
+  const setup = await send(
+    id,
+    {
+      name: "现场采集",
+      tx_site_ids: [tx.items[0].tx_site_id],
+      radio_options: [{ channel: 11, mode_id: 4, period_us: 10000 }],
+      device_sets: [
+        {
+          tx_device_id: s.device_id,
+          rx: [
+            {
+              role: "A",
+              device_id: a.device_id,
+              movement: "fixed",
+              purpose: "reference",
+            },
+            { role: "B", device_id: b.device_id },
+          ],
+        },
+      ],
+    },
+    locked.version,
+    "PUT",
+  );
+  const args = {
+    stations: rx.items.slice(1).map((p) => ({
+      rx: [
+        { role: "A", location_id: rx.items[0].location_id },
+        { role: "B", location_id: p.location_id },
+      ],
+    })),
+    combinations: ["0.0.0"],
+    capture: { target_count: 100, settle_ms: 2500 },
+  };
+  const { preview_hash: hash } = await send(id + "/task-preview", args);
+  const task = (
+    await send(id + "/tasks", { ...args, preview_hash: hash }, setup.version)
+  ).items[0];
+  const { plan_version_id, base_plan_version_id, preview_hash } = task;
+  await send(
+    "tasks/" + task.task_id + "/publish-plan",
+    { plan_version_id, base_plan_version_id, preview_hash },
+    task.version,
+  );
+  const stops = (await get("plans/" + plan_version_id + "/stations")).items;
+  return { stops, name: project.name, plan_version_id, send };
+}
+
+test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶段切换", async ({
+  page,
+}, info) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "Uses the disposable open-access Hub");
+  test.setTimeout(80000);
+  const errors = [];
+  const fullMaps = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("request", (r) => {
+    if (r.url().endsWith("/map")) fullMaps.push(r.url());
+  });
+  const { stops } = await publish(page);
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const map = page.locator(".stationMap");
+  const canvas = map.locator(".viewport[aria-busy=false] canvas");
+  const narrow = async (width) => {
+    await page.setViewportSize({ width, height: 844 });
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+      .toBeLessThanOrEqual(width);
+  };
+  await page.goto("/#station/" + stops[0].station_id);
+  await expect(canvas).toBeVisible();
+  await button("俯视").click();
+  await map.getByLabel("移动路线").check();
+  await page.getByText("实测位置与备注", { exact: true }).click();
+  await page.getByLabel("B 实测位置").fill("2 3 1");
+  await expect(
+    map.locator(".mapLabel").filter({ hasText: "B · 实测" }),
+  ).toBeVisible();
+  await canvas.evaluate((el) => {
+    el.dataset.proof = "original";
+  });
+  await button("下一站").click();
+  await expect(page.getByText("第 2 站", { exact: true })).toBeVisible();
+  await expect(
+    map.locator(".mapLabel").filter({ hasText: "B · R02" }),
+  ).toBeVisible();
+  await expect(
+    map.locator(".mapLabel").filter({ hasText: "实测" }),
+  ).toHaveCount(0);
+  await expect(canvas).toHaveAttribute("data-proof", "original");
+  await expect(button("俯视")).toHaveClass(/on/);
+  await expect(map.getByLabel("移动路线")).toBeChecked();
+  await page.screenshot({ path: info.outputPath("position.png") });
+  await narrow(390);
+  await expect(button("连接任务设备")).toBeInViewport();
+  await page.screenshot({ path: info.outputPath("phone-position.png") });
+  await button("上一站").click();
+  await expect(page.getByText("第 1 站", { exact: true })).toBeVisible();
+  await button("连接任务设备").click();
+  const arrived = page.getByRole("checkbox", { name: /人员已离场/ });
+  await arrived.check();
+  await button("下一站").click();
+  await expect(page.getByText("第 2 站", { exact: true })).toBeVisible();
+  await expect(arrived).not.toBeChecked();
+  await arrived.check();
+  await button("开始录制").click();
+  await expect(page.getByLabel("录制状态")).toBeVisible();
+  await expect(button("下一站")).toBeDisabled();
+  await expect(map).toBeHidden();
+  await expect(page.getByLabel("录制状态")).toContainText("B 路使用板端缓存");
+  await expect(page.locator(".waves")).toContainText("实时预览");
+  await expect(button("收起波形")).toHaveAttribute("aria-expanded", "true");
+  const top = async (sel) => (await page.locator(sel).boundingBox()).y;
+  expect(await top(".recording")).toBeLessThan(await top(".waves"));
+  const wave = page.frameLocator('iframe[title="CSI 波形"]');
+  await expect(wave.locator("#paired")).toHaveAttribute(
+    "aria-pressed",
+    "false",
+  );
+  await page.screenshot({ path: info.outputPath("phone-progress.png") });
+  await expect(button("整组通过")).toBeVisible({ timeout: 20000 });
+  await expect(page.locator(".waves")).toContainText("归档回放");
+  await expect(page.getByPlaceholder("A 路判断依据")).toHaveValue(/P05/);
+  await expect(page.getByPlaceholder("B 路判断依据")).toHaveValue(/P05/);
+  await expect(button("整组拒收")).toBeDisabled();
+  await expect(wave.locator("#common")).toHaveText("100 对");
+  const expectFullWave = async () => {
+    await expect(button("收起波形")).toHaveAttribute("aria-expanded", "true");
+    await expect
+      .poll(() =>
+        page.locator(".signal").evaluate((panel) => {
+          const frame = panel.querySelector("iframe").contentDocument;
+          const doc = frame.documentElement;
+          return (
+            panel.scrollHeight <= panel.clientHeight &&
+            doc.scrollHeight <= doc.clientHeight
+          );
+        }),
+      )
+      .toBe(true);
+  };
+  await expectFullWave();
+  await expect(wave.locator("#align")).toBeHidden();
+  await wave.locator("#tune").click();
+  await expect(wave.locator("#align")).toBeVisible();
+  await wave.locator("#tune").click();
+  await page.screenshot({ path: info.outputPath("phone-review.png") });
+  await narrow(345);
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  await expect(button("下一站")).toBeInViewport();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: info.outputPath("review.png") });
+  const theme = page.getByLabel("外观主题");
+  await theme.selectOption("dark");
+  await expect(wave.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(wave.locator("#common")).toHaveText("100 对");
+  await expect(page.locator(".visitStatus")).toHaveCSS("color", "rgb(255, 196, 109)");
+  await expect(wave.locator("#paired")).toHaveCSS("color", "rgb(137, 189, 255)");
+  const key = wave.locator(".pair .scale i").first();
+  const gradient = await key.evaluate((el) => getComputedStyle(el).backgroundImage);
+  expect(gradient).toContain("rgb(68, 1, 84)");
+  expect(gradient).toContain("rgb(253, 231, 37)");
+  await page.screenshot({ path: info.outputPath("review-dark.png") });
+  const axis = wave.locator("#axis");
+  const slider = page.getByRole("slider", { name: "回放至第几包" });
+  const heatmap = wave.locator(".pair canvas").first();
+  await expect(axis).toHaveValue("all");
+  await expect(heatmap).toHaveAttribute("height", "100");
+  await expect(wave.locator(".vertical").first().locator("span")).toHaveText([
+    "1",
+    "25",
+    "50",
+    "75",
+    "100",
+  ]);
+  await expect(slider).toHaveValue("100");
+  await expect(slider).toHaveCSS("padding-right", "0px");
+  await expect(slider).toHaveCSS("--played", "100%");
+  await slider.press("Home");
+  await expect(heatmap).toHaveAttribute("height", "1");
+  await expect(
+    wave.locator(".vertical").first().locator("span:visible"),
+  ).toHaveText(["1"]);
+  await slider.press("End");
+  await expect(heatmap).toHaveAttribute("height", "100");
+  await wave.locator("#showSpace").click();
+  const space = wave.locator("#space");
+  await expect(space).toBeVisible();
+  await expect(space.locator("canvas").first()).toHaveAttribute(
+    "height",
+    "100",
+  );
+  expect(
+    await space.evaluate(
+      (el) =>
+        el.getBoundingClientRect().top >
+        el.ownerDocument.querySelector(".pair").getBoundingClientRect().bottom,
+    ),
+  ).toBe(true);
+  await axis.selectOption("50");
+  await expect(heatmap).toHaveAttribute("height", "50");
+  await expect(space.locator("canvas").first()).toHaveAttribute("height", "50");
+  await expect(wave.locator("#common")).toHaveText("50 对");
+  await axis.selectOption("200");
+  await expect(heatmap).toHaveAttribute("height", "100");
+  await axis.selectOption("time");
+  await expect(heatmap).toHaveAttribute("height", "200");
+  await wave.locator("#showSpace").click();
+  await axis.selectOption("all");
+  await expect(heatmap).toHaveAttribute("height", "100");
+  await wave.locator("#template").click();
+  await expect(wave.locator("#templateInfo")).toBeVisible();
+  await expectFullWave();
+  await button("收起波形").click();
+  await expect(button("展开全部波形")).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+  await button("地图").click();
+  await button("CSI 波形").click();
+  await expectFullWave();
+  await theme.selectOption("system");
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(wave.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(wave.locator("#paired")).toHaveCSS("color", "rgb(1, 58, 137)");
+  await expect(key).toHaveCSS("background-image", gradient);
+  await wave.locator("#mode").selectOption("cir");
+  await expect(wave.locator("#horizontal")).toContainText("相对时延");
+  // Change display and theme together while the new response is still in flight.
+  await wave.locator("#mode").selectOption("polar");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(wave.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(wave.locator("#horizontal")).toContainText("子载波");
+  await expect(key).toHaveCSS("background-image", gradient);
+  await button("整组通过").click();
+  await expect(page.getByText("已通过", { exact: true })).toBeVisible();
+  await expect(page.locator(".visitStatus")).toHaveCSS("color", "rgb(88, 214, 171)");
+  await expect(canvas).toBeVisible();
+  await expect(canvas).toHaveAttribute("data-proof", "original");
+  await expect(button("俯视")).toHaveClass(/on/);
+  await expect(page.getByLabel("全计划已采样站次")).toHaveJSProperty(
+    "value",
+    1,
+  );
+  await button("质检详情").click();
+  await expect(page.getByText("原始频响稳定性")).toBeVisible();
+  await button("停止会话").click();
+  await expect(page.getByText("设备已停发")).toBeVisible();
+  await page.getByText("第 2 站", { exact: true }).click();
+  await page.getByLabel("跳转站号").fill("18");
+  await button("前往").click();
+  await expect(page.getByText("第 18 站", { exact: true })).toBeVisible();
+  await expect(canvas).toHaveAttribute("data-proof", "original");
+  expect(fullMaps).toHaveLength(1);
+
+  // Open the waveform before the archived review finishes loading.
+  let release;
+  const pending = new Promise((resolve) => (release = resolve));
+  await page.route(
+    "**/api/v1/packages/*/reviews",
+    async (route) => {
+      await pending;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  await page.goto("/#station/" + stops[1].station_id);
+  await expect(page.getByText("第 2 站", { exact: true })).toBeVisible();
+  await button("CSI 波形").click();
+  release();
+  await expect(wave.locator("#common")).toHaveText("100 对");
+  await expectFullWave();
+  expect(errors).toEqual([]);
+});
+
+test("筛选跨页站次、连接失败提示与整组接受后切站", async ({ page }, info) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(80000);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  const { stops, name, plan_version_id, send } = await publish(page, 36);
+  for (const s of [stops[0], stops[2]])
+    await send(
+      "stations/" + s.station_id + "/skip",
+      { reason: "绕过障碍", plan_version_id },
+      s.version,
+    );
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await page.locator(".project").filter({ hasText: name }).click();
+  await button("采集计划").click();
+  await page.getByLabel("仅显示未采集").check();
+  await page.getByLabel("接受后自动切换下一站").check();
+  const row = page.locator(".lined.visit");
+  await expect(row.first()).toContainText("#2");
+  await expect(row.nth(1)).toContainText("#4");
+  await button("下一页").click();
+  await expect(row.first()).toContainText("#33");
+  await page.getByLabel("外观主题").selectOption("dark");
+  await page.screenshot({ path: info.outputPath("plan-filter.png") });
+  await button("开始现场采集").click();
+  await expect(page.locator(".ordinal strong")).toHaveText("第 2 站");
+  await expect(button("上一站")).toBeDisabled();
+  await button("下一站").click();
+  await expect(page.locator(".ordinal strong")).toHaveText("第 4 站");
+  await button("上一站").click();
+  await expect(page.locator(".ordinal strong")).toHaveText("第 2 站");
+  await page.route(
+    "**/sessions/preflight",
+    (r) =>
+      r.fulfill({
+        status: 409,
+        json: {
+          error: { message: "无线接收板未应答", code: "DEVICE_OFFLINE" },
+        },
+      }),
+    { times: 1 },
+  );
+  await button("连接任务设备").click();
+  await expect(page.locator(".stationPanel [role=alert]")).toContainText(
+    "无线接收板未应答",
+  );
+  await page.screenshot({ path: info.outputPath("connection-fault.png") });
+  await button("连接任务设备").click();
+  const arrived = page.getByRole("checkbox", { name: /人员已离场/ });
+  await arrived.check();
+  await button("开始录制").click();
+  await expect(button("整组通过")).toBeVisible({ timeout: 20000 });
+  await button("整组通过").click();
+  await expect(page.locator(".ordinal strong")).toHaveText("第 4 站");
+  await expect(button("上一站")).toBeDisabled();
+  await expect(arrived).not.toBeChecked();
+  await expect(button("开始录制")).toBeDisabled();
+  await button("停止会话").click();
+  await expect(page.locator(".stationPanel")).toContainText("设备已停发");
+  expect(errors).toEqual([]);
+});

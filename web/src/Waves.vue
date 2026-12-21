@@ -1,15 +1,32 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted } from "vue";
+import { dark } from "./theme";
+import { computed, ref, watch, onMounted, onUnmounted } from "vue";
 import { Play, Pause } from "lucide-vue-next";
-const props = defineProps<{ path: string; total?: number }>();
+const props = defineProps<{
+  path: string;
+  total?: number;
+  field?: boolean;
+  mixed?: boolean;
+  unit?: string;
+  incomplete?: boolean;
+}>();
 const panel = ref<HTMLIFrameElement>(),
   height = ref(800),
   frozen = ref(false),
   end = ref(props.total || 0),
   play = ref(false);
+const played = computed(() => {
+  const total = props.total || 0;
+  return total > 1 ? ((end.value - 1) / (total - 1)) * 100 + "%" : "100%";
+});
 function sync() {
   panel.value?.contentWindow?.postMessage(
-    { type: "plot", frozen: frozen.value, end: end.value },
+    {
+      type: "plot",
+      theme: dark.value ? "dark" : "light",
+      frozen: frozen.value,
+      end: end.value,
+    },
     location.origin,
   );
 }
@@ -42,24 +59,29 @@ onUnmounted(() => {
   clearInterval(timer);
   window.removeEventListener("message", size);
 });
-watch([frozen, end], sync);
+watch([frozen, end, dark], sync);
 </script>
 <template>
-  <section class="waves">
+  <section class="waves" :class="{ compact: field }">
     <div class="tools">
       <strong>{{ total ? "归档回放" : "实时预览" }}</strong>
       <template v-if="total"
         ><input
           aria-label="回放至第几包"
           type="range"
-          min="1"
+          :min="total === 1 ? 0 : 1"
           :max="total"
+          :disabled="total === 1"
+          :style="{ '--played': played }"
           v-model.number="end"
           @input="play = false"
-        /><span>{{ end }} / {{ total }}</span></template
+        /><span
+          >{{ incomplete ? "未收全" : "正式窗口" }} · {{ end }} / {{ total }}
+          {{ unit }}</span
+        ></template
       >
       <span v-else class="grow">仅影响显示</span>
-      <button @click="toggle">
+      <button class="primary" @click="toggle" :disabled="total === 1">
         <Pause v-if="total ? play : !frozen" /><Play v-else />{{
           total
             ? play
@@ -73,7 +95,12 @@ watch([frozen, end], sync);
     </div>
     <iframe
       title="CSI 波形"
-      :src="'/api/v1/' + path + '/plots'"
+      :src="
+        '/api/v1/' +
+        path +
+        '/plots' +
+        (field ? '?field=1' + (mixed && !total ? '&mixed=1' : '') : '')
+      "
       :style="{ height: height + 'px' }"
       @load="sync"
       ref="panel"
@@ -82,8 +109,9 @@ watch([frozen, end], sync);
 </template>
 <style scoped>
 .waves {
-  background: #0b111b;
-  color: #deebf8;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--ink);
   border-radius: 14px;
   padding: 12px 18px;
   min-width: 0;
@@ -97,18 +125,47 @@ watch([frozen, end], sync);
 .tools input {
   flex: 1;
   min-width: 85px;
-  accent-color: #65dbcc;
+  appearance: none;
+  height: 32px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  --track: linear-gradient(
+    to right,
+    var(--accent) var(--played),
+    var(--line) var(--played)
+  );
+}
+.tools input::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--track);
+}
+.tools input::-moz-range-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--track);
+}
+.tools input::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.tools input::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
 }
 .tools span {
-  color: #9eb4ca;
+  color: var(--secondary);
   font-size: 12px;
-}
-.tools button {
-  color: #66deca;
-  border: 1px solid #335c64;
-}
-.tools button:hover {
-  background: #183638;
 }
 iframe {
   border: none;
@@ -124,6 +181,22 @@ iframe {
   }
   .tools button {
     padding: 5px;
+  }
+  .compact .tools:has(input) {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 2px 6px;
+  }
+  .compact .tools input {
+    grid-column: 1/-1;
+    grid-row: 2;
+    margin: 0;
+  }
+  .compact .tools button {
+    font-size: 12px;
+  }
+  .compact .tools strong {
+    font-size: 13px;
   }
 }
 </style>

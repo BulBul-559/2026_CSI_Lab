@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, nextTick } from "vue";
+import {
+  computed,
+  ref,
+  onMounted,
+  onActivated,
+  onDeactivated,
+  nextTick,
+  watch,
+} from "vue";
 import {
   MapPin,
   RadioTower,
@@ -7,34 +15,43 @@ import {
   Route,
   MousePointer2,
   Ruler,
-  List,
   Plus,
-  Trash2,
-  Save,
-  Undo2,
   ClipboardList,
 } from "lucide-vue-next";
-import {
-  api,
-  allPages,
-  action,
-  busy,
-  type Scene,
-  type Site,
-  type XYZ,
-} from "./api";
+import { action, busy, type Site, type Scene } from "./api";
+import { usePlannedSites, type Role } from "./usePlannedSites";
+import { focusColor, txColor } from "./mapModel";
 import Viewport from "./Viewport.vue";
-const props = defineProps<{ scene: Scene }>();
-const root = "scenes/" + props.scene.scene_version_id + "/";
-const rx = ref<Site[]>([]),
-  tx = ref<Site[]>([]),
-  draft = ref<Site[]>([]);
-const selected = ref<Site>(),
-  view = ref<InstanceType<typeof Viewport>>();
-const height = ref(1.2),
-  surface = ref(false),
-  mode = ref("grid"),
-  target = ref("rx");
+import SiteList from "./SiteList.vue";
+import PickQueue from "./PickQueue.vue";
+
+const props = defineProps<{ scene: Scene; jobId?: string; locked?: boolean }>();
+const root = props.jobId
+  ? "jobs/" + props.jobId + "/"
+  : "scenes/" + props.scene.scene_version_id + "/";
+const sets = {
+  rx: usePlannedSites(root, "rx"),
+  tx: usePlannedSites(root, "tx"),
+};
+let loadingPoints: Promise<void> | undefined;
+defineExpose({
+  async snapshot() {
+    await loadingPoints;
+    if (!sets.tx.fingerprint() || !sets.rx.fingerprint())
+      throw Error("未能读取完整点位，请刷新后再锁定。");
+    return {
+      tx_hash: sets.tx.fingerprint(),
+      rx_hash: sets.rx.fingerprint(),
+      tx: sets.tx.saved.length,
+      rx: sets.rx.saved.length,
+      drafts: sets.rx.draft.length + sets.tx.draft.length,
+    };
+  },
+});
+const target = ref<Role>("rx");
+const model = computed(() => sets[target.value]);
+const picker = computed(() => model.value.picker);
+const view = ref<InstanceType<typeof Viewport>>();
 const modes = [
   ["grid", "网格", Grid2X2],
   ["polyline", "轨迹", Route],
@@ -42,145 +59,86 @@ const modes = [
   ["csv", "导入", ClipboardList],
   ["measure", "测距", Ruler],
 ] as const;
-const a = ref<XYZ>([1, 3, 1.2]),
-  b = ref<XYZ>([4, 5, 1.2]),
-  step = ref<XYZ>([1, 1, 0.5]);
-const clicks = ref<XYZ[]>([]),
-  pathStep = ref(0.5),
-  point = ref<XYZ>([0, 0, 1.2]),
-  corner = ref(0);
-const csv = ref("code,x,y,z\n"),
-  unit = ref("m"),
-  warning = ref("");
-const z = ref(""),
-  page = ref(0),
-  tab = ref("saved");
-const template = ref("");
-const all = computed(() => [...rx.value, ...tx.value]);
+
 const levels = computed(() =>
   Array.from(
-    new Set([...all.value, ...draft.value].map((s) => s.xyz_m[2])),
-  ).sort((x, y) => x - y),
+    new Set(
+      [...sets.rx.saved, ...sets.tx.saved, ...model.value.draft]
+        .map((p) => p.xyz_m[2])
+        .filter(Number.isFinite),
+    ),
+  ).sort((a, b) => a - b),
 );
-const filter = (list: Site[]) =>
-  z.value === "" ? list : list.filter((s) => s.xyz_m[2] === Number(z.value));
-const shown = computed(() =>
-  filter(tab.value === "draft" ? draft.value : all.value),
-);
-const pageCount = computed(() =>
-  Math.max(1, Math.ceil(shown.value.length / 30)),
-);
-const segment = computed(() =>
-  shown.value.slice(page.value * 30, (page.value + 1) * 30),
-);
-const distance = computed(() =>
-  clicks.value.length !== 2
-    ? "—"
-    : Math.hypot(
-        ...clicks.value[1].map((v, i) => v - clicks.value[0][i]),
-      ).toFixed(3) + " m",
-);
-const position = (p: XYZ) =>
-  p.map((x) => (Number.isFinite(x) ? x.toFixed(2) : "—")).join("  /  ");
-async function load() {
-  const values = await Promise.all([
-    allPages<Site>(root + "locations"),
-    allPages<Site>(root + "tx-sites"),
-  ]);
-  rx.value = values[0];
-  tx.value = values[1];
-  await nextTick();
-  view.value?.fit();
+function filter(points: Site[]) {
+  const z = model.value.z;
+  return z === "" ? points : points.filter((p) => p.xyz_m[2] === Number(z));
 }
-onMounted(() => load().catch((e) => (warning.value = e.message)));
-function pick(p: XYZ) {
-  if (mode.value === "grid") {
-    if (!corner.value) a.value = p;
-    else b.value = p;
-    corner.value = 1 - corner.value;
-  } else if (mode.value === "manual") {
-    point.value = p;
-  } else if (mode.value === "polyline" || mode.value === "measure") {
-    if (mode.value === "measure" && clicks.value.length === 2)
-      clicks.value = [];
-    clicks.value.push(p);
+const savedRx = computed(() => filter(sets.rx.saved));
+const savedTx = computed(() => filter(sets.tx.saved));
+const drafts = computed(() => filter(model.value.draft));
+const marked = computed(() => filter(model.value.marked));
+const route = computed(() => {
+  const m = model.value;
+  if (!m.showRoute || m.tab !== "saved" || m.filtered.length < 2) return;
+  const color = m.role === "rx" ? focusColor : txColor;
+  return {
+    lines: [{ points: m.filtered.map((site) => site.xyz_m), color }],
+    labels: [
+      { xyz_m: m.filtered[0].xyz_m, text: "起 · " + m.filtered[0].code, color },
+      {
+        xyz_m: m.filtered.at(-1)!.xyz_m,
+        text: "止 · " + m.filtered.at(-1)!.code,
+        color,
+      },
+    ],
+  };
+});
+watch(target, () => view.value?.fitCurrent(), { flush: "post" });
+watch(levels, () => {
+  if (model.value.z !== "" && !levels.value.includes(Number(model.value.z)))
+    model.value.z = "";
+});
+
+async function refresh(fit = false) {
+  try {
+    await Promise.all([sets.rx.load(), sets.tx.load()]);
+    await nextTick();
+    if (fit) view.value?.fit();
+  } catch (e) {
+    model.value.warning = (e as Error).message;
   }
 }
-function focus(p: Site) {
-  selected.value = p;
-  tab.value = p.location_id || p.tx_site_id ? "saved" : "draft";
-  const index = shown.value.indexOf(p);
-  if (index >= 0) page.value = Math.floor(index / 30);
-}
-function switchTab(next: string) {
-  tab.value = next;
-  page.value = 0;
-  selected.value = undefined;
+onMounted(() => {
+  loadingPoints = refresh(true);
+});
+let inactive = false;
+onDeactivated(() => {
+  inactive = true;
+});
+onActivated(() => {
+  if (inactive) {
+    inactive = false;
+    loadingPoints = refresh();
+  }
+});
+function focus(site: Site) {
+  const z = model.value.z;
+  if (site.tx_site_id) target.value = "tx";
+  else if (site.location_id) target.value = "rx";
+  if (!filter([site]).length) model.value.z = z;
+  model.value.focus(site);
 }
 function preview() {
   action(async () => {
-    const input =
-      mode.value === "grid"
-        ? {
-            kind: "grid",
-            corner_a_m: a.value,
-            corner_b_m: b.value,
-            step_xyz_m: step.value.map((v) =>
-              v == null || String(v) === "" ? null : v,
-            ),
-          }
-        : mode.value === "polyline"
-          ? {
-              kind: "polyline",
-              vertices_m: clicks.value,
-              step_m: pathStep.value,
-            }
-          : mode.value === "csv"
-            ? { kind: "csv", unit: unit.value, content: csv.value }
-            : { kind: "points", points: [{ code: "P", xyz_m: point.value }] };
-    const result = await api(root + "plan-preview", input);
-    const existing = target.value === "rx" ? rx.value : tx.value;
-    const names = new Set(existing.map((p) => p.code));
-    let n = existing.length;
-    draft.value = result.points.map((p: Site) => {
-      let code = p.code;
-      if (mode.value !== "csv") {
-        do {
-          code =
-            (target.value === "rx" ? "R" : "T") + String(++n).padStart(3, "0");
-        } while (names.has(code));
-      }
-      return {
-        code,
-        xyz_m: p.xyz_m,
-        reference: "天线中心",
-        note: p.note || "",
-      };
-    });
-    template.value = target.value;
-    warning.value = result.warnings.length
-      ? "含重复访问，请按位置去重后保存，在计划中安排复访。"
-      : "";
-    switchTab("draft");
-    z.value = "";
+    await model.value.preview();
     await nextTick();
     view.value?.fit(true);
   });
 }
-function save() {
-  action(async () => {
-    if (!draft.value.length) return;
-    const route = template.value === "tx" ? "tx-sites" : "locations";
-    await api(root + route, { items: draft.value });
-    draft.value = [];
-    warning.value = "";
-    switchTab("saved");
-    await load();
-  });
-}
-async function readCsv(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0];
-  if (f) csv.value = await f.text();
+async function readCsv(event: Event) {
+  const file = (event.target as HTMLInputElement).files?.[0],
+    state = picker.value;
+  if (file) state.csv = await file.text();
 }
 </script>
 <template>
@@ -191,127 +149,174 @@ async function readCsv(e: Event) {
         <span class="grow" /><small>米 · m</small>
       </div>
       <div class="switch">
-        <button :class="{ on: target === 'rx' }" @click="target = 'rx'">
-          <MapPin />接收点</button
-        ><button :class="{ on: target === 'tx' }" @click="target = 'tx'">
-          <RadioTower />发射点
-        </button>
-      </div>
-      <div class="modes">
         <button
-          v-for="[id, name, icon] in modes"
-          :key="id"
-          :class="{ on: mode === id }"
-          @click="
-            mode = id;
-            clicks = [];
-            corner = 0;
-          "
+          :class="{ on: target === 'rx' }"
+          :disabled="busy"
+          @click="target = 'rx'"
         >
-          <component :is="icon" />{{ name }}
+          <MapPin />接收点<i
+            v-if="sets.rx.draft.length"
+            title="有未保存的接收点"
+            aria-hidden="true"
+          />
+        </button>
+        <button
+          :class="{ on: target === 'tx' }"
+          :disabled="busy"
+          @click="target = 'tx'"
+        >
+          <RadioTower />发射点<i
+            v-if="sets.tx.draft.length"
+            title="有未保存的发射点"
+            aria-hidden="true"
+          />
         </button>
       </div>
-      <label
-        >拾取方式<select v-model="surface">
-          <option :value="false">指定高度平面</option>
-          <option :value="true">模型表面</option>
-        </select></label
-      >
-      <label v-if="!surface"
-        >拾取高度 Z (m)<input type="number" step=".1" v-model.number="height"
-      /></label>
-      <template v-if="mode === 'grid' || mode === 'manual'">
-        <div class="trio axes">
-          <span>X · 北</span><span>Y · 东</span><span>Z · 上</span>
+      <template v-if="locked">
+        <div class="stamp">点位已锁定 · 仅浏览</div>
+        <p>本 Job 已进入采集计划。需要调整点位时，请新建 Job 并复制点位。</p>
+        <small>可在清单中定位，或在图中切换高度、查看点序。</small>
+      </template>
+      <template v-else
+        ><div class="modes">
+          <button
+            v-for="[id, name, icon] in modes"
+            :key="id"
+            :class="{ on: picker.mode === id }"
+            @click="picker.mode = id"
+          >
+            <component :is="icon" />{{ name }}
+          </button>
         </div>
-        <template v-if="mode === 'grid'">
-          <div v-for="(coords, k) in [a, b, step]" :key="k">
-            <button v-if="k < 2" class="link" @click="corner = k">
-              {{ k === 0 ? "角点 A" : "角点 B"
-              }}<small v-if="corner === k"> · 点击图中选取</small></button
-            ><small v-else>步长</small>
-            <div class="trio">
-              <input
-                v-for="(_, i) in coords"
-                :key="i"
-                :aria-label="'坐标' + k + i"
-                type="number"
-                step="any"
-                v-model.number="coords[i]"
-              />
-            </div></div
-        ></template>
-        <div v-else class="trio">
-          <input
-            v-for="(_, i) in point"
-            :key="i"
-            type="number"
-            step="any"
-            v-model.number="point[i]"
-            :aria-label="'单点' + 'XYZ'[i]"
+        <label v-if="picker.mode !== 'csv'"
+          >拾取方式
+          <select v-model="picker.surface">
+            <option :value="false">指定高度平面</option>
+            <option :value="true">模型表面</option>
+          </select>
+        </label>
+        <label v-if="!picker.surface && picker.mode !== 'csv'"
+          >拾取高度 Z (m)
+          <input type="number" step=".1" v-model.number="picker.height" />
+        </label>
+        <template v-if="picker.mode === 'grid' || picker.mode === 'manual'">
+          <div class="trio axes">
+            <span>X · 北</span><span>Y · 东</span><span>Z · 上</span>
+          </div>
+          <template v-if="picker.mode === 'grid'">
+            <div
+              v-for="(coords, k) in [...picker.corners, picker.step]"
+              :key="k"
+            >
+              <button v-if="k < 2" class="link" @click="picker.corner = k">
+                {{ k === 0 ? "角点 A" : "角点 B"
+                }}<small v-if="picker.corner === k"> · 点击图中选取</small>
+              </button>
+              <small v-else>步长</small>
+              <div class="trio">
+                <input
+                  v-for="(_, i) in coords"
+                  :key="i"
+                  :aria-label="'坐标' + k + i"
+                  type="number"
+                  step="any"
+                  v-model.number="coords[i]"
+                />
+              </div>
+            </div>
+          </template>
+          <div v-else class="trio">
+            <input
+              v-for="(_, i) in picker.point"
+              :key="i"
+              :aria-label="'单点' + 'XYZ'[i]"
+              type="number"
+              step="any"
+              v-model.number="picker.point[i]"
+            />
+          </div>
+        </template>
+        <template
+          v-if="picker.mode === 'measure' || picker.mode === 'polyline'"
+        >
+          <PickQueue
+            :key="target + picker.mode"
+            :points="model.queue"
+            :measure="picker.mode === 'measure'"
           />
-        </div>
+          <label v-if="picker.mode === 'polyline'"
+            >沿路径步长
+            <input type="number" v-model.number="picker.pathStep" step=".1" />
+          </label>
+        </template>
+        <template v-if="picker.mode === 'csv'">
+          <label
+            >点列 CSV<input
+              :key="target"
+              type="file"
+              accept=".csv"
+              @change="readCsv"
+          /></label>
+          <textarea aria-label="CSV 内容" v-model="picker.csv" rows="6" />
+          <label
+            >单位<select v-model="picker.unit">
+              <option>m</option>
+              <option>cm</option>
+              <option>mm</option>
+            </select></label
+          >
+        </template>
+        <template v-if="picker.mode !== 'measure'">
+          <label v-if="model.draft.length" class="append">
+            <input type="checkbox" v-model="picker.append" />追加到现有预览
+          </label>
+          <button class="primary" :disabled="busy" @click="preview">
+            <Plus />预览{{ model.name }}点列
+          </button>
+        </template>
       </template>
-      <template v-if="mode === 'polyline' || mode === 'measure'">
-        <p>在图中点击{{ mode === "measure" ? "两个位置" : "折线顶点" }}。</p>
-        <small v-for="(p, i) in clicks" :key="i"
-          >{{ i + 1 }} · {{ position(p) }}</small
-        >
-        <button class="outline" v-if="clicks.length" @click="clicks.pop()">
-          <Undo2 />撤销末点
-        </button>
-        <label v-if="mode === 'polyline'"
-          >沿路径步长<input type="number" v-model.number="pathStep" step=".1"
-        /></label>
-        <h2 v-else>距离 {{ distance }}</h2>
-      </template>
-      <template v-if="mode === 'csv'">
-        <label
-          >点列 CSV<input type="file" accept=".csv" @change="readCsv" /></label
-        ><textarea v-model="csv" rows="6" />
-        <label
-          >单位<select v-model="unit">
-            <option>m</option>
-            <option>cm</option>
-            <option>mm</option>
-          </select></label
-        >
-      </template>
-      <button
-        v-if="mode !== 'measure'"
-        class="primary"
-        :disabled="busy"
-        @click="preview"
-      >
-        <Plus />预览{{ target === "rx" ? "接收" : "发射" }}点列
-      </button>
-      <p v-if="warning">{{ warning }}</p>
+      <p v-if="model.warning">{{ model.warning }}</p>
     </aside>
     <div class="visual">
       <Viewport
         ref="view"
         :scene="scene"
-        :sites="filter(rx)"
-        :tx="filter(tx)"
-        :draft="filter(draft)"
-        :selected="selected"
-        :height="height"
-        :surface="surface"
-        :mode="mode"
-        @pick="pick"
+        :sites="savedRx"
+        :tx="savedTx"
+        :draft="drafts"
+        :selected="model.selected"
+        :picks="model.picks"
+        :pick-names="
+          picker.mode === 'grid'
+            ? ['A', 'B'].filter(
+                (_, i) =>
+                  picker.cornerPicked[i] &&
+                  picker.corners[i].every(Number.isFinite),
+              )
+            : undefined
+        "
+        :marked="marked"
+        :paths="route?.lines"
+        :labels="route?.labels"
+        :height="picker.height"
+        :surface="picker.surface"
+        :mode="locked ? 'inspect' : picker.mode"
+        @pick="!locked && model.pick($event)"
         @focus="focus"
       />
       <footer class="row">
-        <b>{{ rx.length }}</b> 接收点 <b>{{ tx.length }}</b> 发射点<span
-          class="grow"
-        /><select
-          v-model="z"
-          aria-label="高度分层"
-          @change="
-            page = 0;
-            selected = undefined;
-          "
+        <b>{{ sets.rx.saved.length }}</b> 接收点
+        <b>{{ sets.tx.saved.length }}</b> 发射点
+        <span class="grow" />
+        <label
+          v-if="model.tab === 'saved' && model.filtered.length > 1"
+          class="append"
         >
+          <input type="checkbox" v-model="model.showRoute" />显示{{
+            model.name
+          }}点顺序
+        </label>
+        <select v-model="model.z" aria-label="高度分层" @change="model.reset()">
           <option value="">全部高度</option>
           <option v-for="l in levels" :key="l" :value="String(l)">
             Z {{ l }} m
@@ -319,70 +324,31 @@ async function readCsv(e: Event) {
         </select>
       </footer>
     </div>
-    <aside class="panel records">
-      <div class="row">
-        <List />
-        <h2>位置清单</h2>
-      </div>
-      <div class="switch">
-        <button :class="{ on: tab === 'saved' }" @click="switchTab('saved')">
-          已保存 {{ all.length }}</button
-        ><button :class="{ on: tab === 'draft' }" @click="switchTab('draft')">
-          预览 {{ draft.length }}
-        </button>
-      </div>
-      <div class="siteList">
-        <div v-if="!segment.length" class="muted">暂无点位</div>
-        <button
-          v-for="(p, i) in segment"
-          :key="i"
-          :class="{ on: selected === p }"
-          @click="focus(p)"
-        >
-          <b>{{ p.code }}</b><small>{{ position(p.xyz_m) }}</small>
-        </button>
-      </div>
-      <div class="row pager" v-if="pageCount > 1">
-        <button :disabled="page === 0" @click="page--">上一页</button
-        >{{ page + 1 }} / {{ pageCount
-        }}<button :disabled="page + 1 >= pageCount" @click="page++">
-          下一页
-        </button>
-      </div>
-      <template v-if="selected && tab === 'draft'">
-        <div class="row">
-          <input aria-label="点名" v-model="selected.code" /><button
-            title="移除预览点"
-            @click="
-              draft.splice(draft.indexOf(selected), 1);
-              selected = undefined;
-              page = 0;
-            "
-          >
-            <Trash2 />
-          </button>
-        </div>
-        <div class="trio">
-          <input
-            v-for="(_, i) in selected.xyz_m"
-            :key="i"
-            v-model.number="selected.xyz_m[i]"
-            :aria-label="'预览点' + 'XYZ'[i]"
-            type="number"
-            step="any"
-          />
-        </div>
-      </template>
-      <button
-        class="primary"
-        v-if="draft.length"
-        @click="save"
-        :disabled="busy"
-      >
-        <Save />保存 {{ draft.length }} 个{{
-          template === "tx" ? "发射" : "接收"
-        }}点
-      </button>
-    </aside>
+    <SiteList :key="target" :model="model" :locked="locked" />
   </div>
 </template>
+<style scoped>
+.switch button {
+  padding-inline: 5px;
+  gap: 5px;
+}
+.switch i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--map-alt);
+}
+.append {
+  display: flex;
+  align-items: center;
+  font-weight: 400;
+  color: var(--muted);
+}
+.append input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+footer {
+  flex-wrap: wrap;
+}
+</style>

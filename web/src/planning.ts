@@ -20,17 +20,28 @@ export type Radio = {
   ltf: string;
 };
 export type Mode = Radio & { phy: string; bandwidth_hz: number };
+export type Capabilities = {
+  modes: Mode[];
+  count_limit: number;
+  cache_limit: number;
+};
 export type Job = {
   job_id: string;
+  independent_layout: number;
+  layout_locked: number;
+  scene_version_id: string;
   name: string;
   version: number;
   scope: {
     tx_site_ids: string[];
     radio_options: Radio[];
     device_sets: Setup[];
+    required_combinations?: string[];
+    exceptions?: Record<string, string>;
   };
 };
 export type Task = {
+  name: string;
   task_id: string;
   version: number;
   active_plan_version_id: string | null;

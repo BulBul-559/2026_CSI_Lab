@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { ref, onMounted, computed, defineAsyncComponent } from "vue";
+import ThemePicker from "./ThemePicker.vue";
+import { ref, nextTick, onMounted, computed, defineAsyncComponent } from "vue";
 import {
   Activity,
+  Settings2,
+  LockKeyhole,
+  ListTree,
+  ScanLine,
   Plus,
   X,
   ChevronRight,
@@ -25,6 +30,10 @@ import {
   type Scene,
   type Operator,
 } from "./api";
+import type { CatalogMode, CatalogRow } from "./catalog";
+const DataManager = defineAsyncComponent(() => import("./DataManager.vue"));
+import type { Job } from "./planning";
+const Management = defineAsyncComponent(() => import("./Management.vue"));
 import SceneEditor from "./SceneEditor.vue";
 import Terminals from "./Terminals.vue";
 const Room = defineAsyncComponent(() => import("./Room.vue"));
@@ -36,8 +45,15 @@ window.addEventListener("hashchange", () => {
   route.value = location.hash;
   error.value = "";
 });
-function observe() {
-  location.hash = "#observe";
+const mode = computed(() =>
+  route.value === "#manage"
+    ? "manage"
+    : route.value === "#observe"
+      ? "observe"
+      : "collect",
+);
+function go(next: string) {
+  if (mode.value !== next) location.hash = next === "collect" ? "" : next;
 }
 const planning = ref<boolean | "datasets">(false);
 const code = ref(""),
@@ -51,11 +67,149 @@ const loading = ref(true),
   scenes = ref<Scene[]>([]),
   scene = ref<Scene>();
 const isLocal = local.value;
-function selectVersion(e: Event) {
-  localStorage.csiScene = (e.target as HTMLSelectElement).value;
-  scene.value = scenes.value.find(
-    (s) => s.scene_version_id === localStorage.csiScene,
+const jobs = ref<Job[]>([]);
+const selectedJob = ref("");
+const manager = ref<CatalogMode>();
+const taskChoice = ref("");
+const planRefresh = ref(0);
+type LayoutSnapshot = {
+  tx: number;
+  rx: number;
+  drafts: number;
+  rx_hash: string;
+  tx_hash: string;
+};
+const room = ref<{ snapshot: () => Promise<LayoutSnapshot> }>();
+const lock = ref<LayoutSnapshot>();
+function enterPlan() {
+  if (!currentJob.value) return;
+  if (currentJob.value.layout_locked) {
+    planning.value = true;
+    return;
+  }
+  action(async () => {
+    if (!room.value) {
+      await import("./Room.vue");
+      planning.value = false;
+      await nextTick();
+    }
+    const view = await room.value?.snapshot();
+    if (!view) throw Error("点位列表仍在加载，请稍后再试。");
+    if (!view.tx || !view.rx)
+      throw Error("请先保存至少一个发射点和一个接收点。");
+    if (view.drafts)
+      throw Error("还有未保存的预览点，请先保存或移除后再锁定。");
+    lock.value = view;
+  });
+}
+function seal() {
+  action(async () => {
+    const j = currentJob.value!,
+      snapshot = lock.value!;
+    await api(
+      "jobs/" + j.job_id + "/lock-layout",
+      { rx_hash: snapshot.rx_hash, tx_hash: snapshot.tx_hash },
+      "POST",
+      j.version,
+    );
+    lock.value = undefined;
+    await selectScene(scene.value, j.job_id);
+    planning.value = true;
+  });
+}
+async function refreshCatalog() {
+  projects.value = await allPages<Project>("projects");
+  if (!project.value) return;
+  const p = projects.value.find(
+    (x) => x.project_id === project.value?.project_id,
   );
+  if (!p) {
+    home();
+    return;
+  }
+  const id = selectedJob.value;
+  project.value = p;
+  await selectScene(scene.value, id);
+  if (id !== selectedJob.value) {
+    planning.value = false;
+    taskChoice.value = "";
+  }
+  planRefresh.value++;
+}
+function openRow(row: CatalogRow) {
+  action(async () => {
+    const p = await api<Project>("projects/" + row.project_id);
+    await select(p, row.scene_version_id);
+    if (row.job_id) switchJob(row.job_id);
+    taskChoice.value = row.task_id || "";
+    planRefresh.value++;
+    planning.value = !!row.task_id;
+    manager.value = undefined;
+    if (row.station_id) location.hash = "station/" + row.station_id;
+  });
+}
+const currentJob = computed(() =>
+  jobs.value.find((j) => j.job_id === selectedJob.value),
+);
+const addingJob = ref(false);
+const proposedName = ref("");
+const copyLayout = ref(false);
+
+async function selectScene(s: Scene | undefined, preferred?: string) {
+  const list: Job[] = s
+    ? (await api("scenes/" + s.scene_version_id + "/jobs")).items
+    : [];
+  const key = "job-" + s?.scene_version_id;
+  const active =
+    list.find((j) => j.job_id === (preferred || localStorage.getItem(key))) ||
+    list[0];
+  scene.value = s;
+  jobs.value = list;
+  selectedJob.value = active?.job_id || "";
+  if (s) {
+    localStorage.csiScene = s.scene_version_id;
+    localStorage.setItem(key, selectedJob.value);
+  }
+}
+function switchJob(id: string) {
+  taskChoice.value = "";
+  selectedJob.value = id;
+  localStorage.setItem("job-" + scene.value!.scene_version_id, id);
+  planning.value = false;
+}
+function switchScene(event: Event) {
+  const id = (event.target as HTMLSelectElement).value;
+  action(async () => {
+    await selectScene(scenes.value.find((s) => s.scene_version_id === id));
+    planning.value = false;
+  });
+}
+function promptJob() {
+  let num = 1;
+  const names = new Set(jobs.value.map((j) => j.name));
+  do {
+    proposedName.value = "Job " + String(num++).padStart(2, "0");
+  } while (names.has(proposedName.value));
+  copyLayout.value = false;
+  addingJob.value = true;
+}
+function createJob() {
+  action(async () => {
+    const data = await api(
+      "scenes/" + scene.value!.scene_version_id + "/layouts",
+      {
+        name: proposedName.value,
+        copy_job_id: copyLayout.value ? currentJob.value?.job_id : undefined,
+        copy_scene_points: copyLayout.value && !currentJob.value,
+      },
+    );
+    await selectScene(scene.value, data.job_id);
+    planning.value = false;
+    addingJob.value = false;
+  });
+}
+function jobChanged(j: Job) {
+  jobs.value = jobs.value.map((old) => (old.job_id === j.job_id ? j : old));
 }
 const form = ref(false),
   editor = ref(false),
@@ -89,6 +243,9 @@ function enter() {
   });
 }
 function home() {
+  taskChoice.value = "";
+  jobs.value = [];
+  selectedJob.value = "";
   location.hash = "";
   planning.value = false;
   project.value = undefined;
@@ -105,10 +262,11 @@ async function select(p: Project, sid?: string) {
   project.value = current;
   localStorage.csiProject = current.project_id;
   scenes.value = versions.items;
-  scene.value =
+  await selectScene(
     scenes.value.find(
       (s) => s.scene_version_id === (sid || localStorage.csiScene),
-    ) || scenes.value[0];
+    ) || scenes.value[0],
+  );
 }
 function add() {
   details.value = {
@@ -119,16 +277,16 @@ function add() {
   };
   form.value = true;
 }
-function save() {
-  action(async () => {
-    const p = await api<Project>("projects", details.value);
-    projects.value.unshift(p);
-    await select(p);
-    form.value = false;
-    editor.value = true;
+async function initialize(data: object) {
+  const p = await api<Project>("projects/initialize", {
+    project: details.value,
+    scene: data,
   });
+  projects.value.unshift(p);
+  await select(p);
+  form.value = false;
 }
-async function created(data: unknown) {
+async function created(data: object) {
   if (!project.value) return;
   const v = await api<Scene>(
     base.value + "/scenes",
@@ -161,17 +319,26 @@ function addPerson() {
 }
 </script>
 <template>
-  <header class="bar">
+  <header class="bar" :inert="!!manager">
     <button class="brand" @click="home" aria-label="项目首页">
       <Activity /> CSI <strong>Lab</strong></button
-    ><span class="divider"></span><span>静态信道采集</span>
+    ><span class="divider"></span>
+    <div class="modeNav" v-if="who" aria-label="功能导航">
+      <button :aria-pressed="mode === 'collect'" @click="go('collect')">
+        <ScanLine />采集
+      </button>
+      <button :aria-pressed="mode === 'observe'" @click="go('observe')">
+        <Activity />观测
+      </button>
+      <button :aria-pressed="mode === 'manage'" @click="go('manage')">
+        <Settings2 />管理
+      </button>
+    </div>
     <div class="grow"></div>
-    <button v-if="who" class="watchBtn" @click="observe">
-      <Activity />观测
-    </button>
     <span class="status"
       ><i /> PC-A · Hub{{ who?.open_access ? " · 免登录" : "" }}</span
     >
+    <ThemePicker/>
     <button v-if="who" class="person" @click="account = true">
       <UserRound />{{ who.display_name }}
     </button>
@@ -191,7 +358,7 @@ function addPerson() {
           stroke-width="1.25"
           aria-hidden="true"
         >
-          <g stroke="#5a839c">
+          <g stroke="var(--bupt-light)">
             <path
               d="M20 141 140 206 336 105 215 43Z M20 141V91L215 0 336 56V105 M140 206v-49l196-101M20 91l120 66"
             />
@@ -200,7 +367,7 @@ function addPerson() {
               d="M215 0v43M20 163l120 66 196-101 M140 157 215 43"
             />
           </g>
-          <g stroke="#38e0c3">
+          <g stroke="var(--nav-mark)">
             <path d="M93 144l70-36 45 23 66-33" stroke-dasharray="5 4" />
             <g
               v-for="(p, i) in [
@@ -215,7 +382,7 @@ function addPerson() {
               <ellipse rx="9" ry="5" />
               <ellipse rx="17" ry="9" opacity=".5" />
               <path d="M0 0v-28" />
-              <circle cy="-28" r="3.5" fill="#38e0c3" />
+              <circle cy="-28" r="3.5" fill="var(--nav-mark)" />
             </g>
           </g>
         </svg>
@@ -252,10 +419,11 @@ function addPerson() {
       </form>
     </div>
   </main>
-  <template v-else>
+  <div v-else :inert="!!manager" style="display: contents">
+    <Management v-if="mode === 'manage'" />
     <ConsolePage
-      v-if="/^#(observe|station\/[\da-f-]{36})$/.test(route)"
-      :key="route"
+      v-else-if="/^#(observe|station\/[\da-f-]{36})$/.test(route)"
+      :key="mode"
       :stationId="route.split('/')[1]"
     />
     <main v-else-if="!project" class="library">
@@ -270,6 +438,8 @@ function addPerson() {
           @click="action(setup)"
         >
           <RefreshCw /></button
+        ><button class="outline" @click="manager = 'projects'">
+          <ListTree />项目管理</button
         ><button class="primary" @click="add"><Plus /> 新建项目</button>
       </div>
       <section v-if="!projects.length" class="empty">
@@ -295,15 +465,15 @@ function addPerson() {
       </div>
     </main>
     <template v-else>
-      <nav class="bar">
+      <nav class="bar projectNav">
         <button class="link" @click="home"><FolderOpen />项目</button
         ><ChevronRight /><strong>{{ project.name }}</strong
         ><span class="divider" />
         <select
-          v-if="scenes.length"
-          aria-label="场景版本"
+          v-if="scenes.length > 1"
+          aria-label="历史项目场景"
           :value="scene?.scene_version_id"
-          @change="selectVersion"
+          @change="switchScene"
         >
           <option
             v-for="s in scenes"
@@ -313,6 +483,28 @@ function addPerson() {
             V{{ s.revision_no }} · {{ s.description }}
           </option>
         </select>
+        <select
+          v-if="jobs.length"
+          aria-label="当前 Job"
+          :value="selectedJob"
+          :disabled="busy"
+          @change="switchJob(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="j in jobs" :key="j.job_id" :value="j.job_id">
+            {{ j.name }}{{ j.independent_layout ? "" : " · 旧版共享点位" }}
+          </option>
+        </select>
+        <button
+          v-if="scene"
+          class="outline"
+          :disabled="busy"
+          @click="promptJob"
+        >
+          <Plus /> 新建 Job
+        </button>
+        <button v-if="scene" class="outline" @click="manager = 'jobs'">
+          <ListTree />管理 Job
+        </button>
         <div class="grow" />
         <div class="switch" v-if="scene">
           <button
@@ -324,8 +516,8 @@ function addPerson() {
           </button>
           <button
             :class="{ on: planning === true }"
-            :disabled="busy"
-            @click="planning = true"
+            :disabled="busy || !currentJob"
+            @click="enterPlan"
           >
             采集计划
           </button>
@@ -337,55 +529,151 @@ function addPerson() {
             数据集
           </button>
         </div>
-        <button class="outline" @click="editor = true">
-          <Plus /> 新建场景版本
-        </button>
       </nav>
-      <Datasets
-        v-if="scene && planning === 'datasets'"
-        :scene="scene"
-        :key="scene.scene_version_id"
-      />
-      <Jobs
-        v-else-if="scene && planning"
-        :scene="scene"
-        :key="scene.scene_version_id"
-      />
-      <Room v-else-if="scene" :scene="scene" :key="scene.scene_version_id" />
+      <template v-if="scene">
+        <Datasets
+          v-if="planning === 'datasets'"
+          :scene="scene"
+          :key="scene.scene_version_id + ':' + planRefresh"
+        />
+        <Jobs
+          v-else-if="planning"
+          :scene="scene"
+          :job-id="selectedJob"
+          :key="selectedJob + ':' + planRefresh"
+          :preferred-task="taskChoice"
+          @select="taskChoice = $event"
+          @manage="manager = 'tasks'"
+          @changed="jobChanged"
+          @created="selectScene(scene, $event.job_id)"
+        />
+        <section v-if="!planning && !currentJob" class="empty">
+          <h2>此场景暂无 Job</h2>
+          <button class="primary" @click="promptJob">
+            <Plus />创建第一个 Job
+          </button>
+        </section>
+        <KeepAlive :max="2">
+          <Room
+            v-if="!planning && currentJob"
+            ref="room"
+            :locked="!!currentJob.layout_locked"
+            :scene="scene"
+            :job-id="selectedJob || undefined"
+            :key="selectedJob + ':' + currentJob.layout_locked"
+          />
+        </KeepAlive>
+      </template>
       <section v-else class="empty">
         <Box />
         <h2>为 {{ project.name }} 添加场景</h2>
         <p>导入房间模型，也可以从空白坐标系开始。</p>
         <button class="primary" @click="editor = true">建立场景</button>
       </section>
+      <div v-if="addingJob && scene" class="overlay">
+        <form class="dialog stack" @submit.prevent="createJob">
+          <div class="row">
+            <h2>新建 Job</h2>
+            <span class="grow" /><button
+              type="button"
+              aria-label="关闭"
+              @click="addingJob = false"
+            >
+              <X />
+            </button>
+          </div>
+          <p>
+            沿用「{{ project.name }}」的模型与坐标系。新 Job
+            独立规划点位、设备和采集任务。
+          </p>
+          <div class="stamp">
+            <Box />{{ scene.description }} ·
+            {{ scene.model_asset_id ? "已关联项目模型" : "空白坐标系" }}
+          </div>
+          <label
+            >Job 名称<input
+              required
+              maxlength="100"
+              v-model.trim="proposedName"
+          /></label>
+          <label class="inline"
+            ><input type="checkbox" v-model="copyLayout" />复制「{{
+              currentJob?.name || "原场景"
+            }}」已保存的收发点位</label
+          >
+          <small>{{
+            copyLayout
+              ? "只复制点位和顺序，后续编辑互不影响。"
+              : "从空布局开始，不需要重新上传模型。"
+          }}</small>
+          <button class="primary" :disabled="busy || !proposedName">
+            创建并布点
+          </button>
+        </form>
+      </div>
       <SceneEditor v-if="editor" :save="created" @close="editor = false" />
     </template>
-  </template>
-  <div v-if="form" class="overlay">
-    <form class="dialog stack" @submit.prevent="save">
-      <div class="row">
-        <h2>新建项目</h2>
-        <span class="grow" /><button type="button" @click="form = false">
-          <X />
-        </button>
-      </div>
+  </div>
+  <SceneEditor
+    v-if="form"
+    initializing
+    :save="initialize"
+    @close="form = false"
+  >
+    <div class="pair">
       <label
         >项目名称<input
-          v-model="details.name"
+          v-model.trim="details.name"
           required
+          maxlength="160"
           placeholder="例如 静态信道定位实验"
       /></label>
       <label
         >地点<input
-          v-model="details.place"
+          v-model.trim="details.place"
           required
+          maxlength="160"
           placeholder="例如 教四 115"
       /></label>
-      <label>负责人<input v-model="details.owner" required /></label
-      ><label>项目说明<textarea v-model="details.description" /></label
-      ><button class="primary" :disabled="busy">创建项目</button>
-    </form>
+    </div>
+    <label
+      >负责人<input v-model.trim="details.owner" maxlength="160" required
+    /></label>
+    <label>项目说明<textarea v-model="details.description" rows="2" /></label>
+  </SceneEditor>
+  <div v-if="lock" class="overlay">
+    <section class="dialog stack" role="dialog" aria-label="确认点位规划">
+      <h2 class="row"><LockKeyhole />锁定「{{ currentJob?.name }}」的点位？</h2>
+      <div class="stamp">{{ lock.tx }} 个发射点 · {{ lock.rx }} 个接收点</div>
+      <p>
+        进入采集计划后，所有点位和顺序都只能浏览，即使删除全部任务也不能解锁。之后仍可为已有发射点追加任务。
+      </p>
+      <p v-if="!currentJob?.independent_layout">
+        此旧版布局由同一场景的多个 Job 共用，锁定对它们同时生效。
+      </p>
+      <p>如需调整点位，可新建 Job 并复制当前点位。</p>
+      <div class="row">
+        <button :disabled="busy" @click="lock = undefined">继续布点</button
+        ><span class="grow" /><button
+          class="primary"
+          :disabled="busy"
+          @click="seal"
+        >
+          锁定并进入采集计划
+        </button>
+      </div>
+    </section>
   </div>
+  <DataManager
+    v-if="manager"
+    :initial="manager"
+    :project="project"
+    :scene="scene"
+    :job="currentJob"
+    :refresh="refreshCatalog"
+    @close="manager = undefined"
+    @open="openRow"
+  />
   <div v-if="account && who" class="overlay">
     <div class="dialog stack">
       <div class="row">

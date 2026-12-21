@@ -5,58 +5,92 @@
 <title>CSI 实验台 · C5 / S31</title>
 <style>
 *{box-sizing:border-box}
-:root{color-scheme:dark;--ink:#e6eef7;--dim:#9bacbf;--line:#2b3b4d;--mint:#78e6ca;--panel:#121e2b}
-body{margin:0;background:#0a121c;color:var(--ink);font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+/* Standalone bench defaults. The Hub supplies the current UI tokens below. */
+:root{
+ color-scheme:dark;--page:#0b1424;--panel:#142339;--ink:#e7effc;--secondary:#a9beda;--line:#2c415d;
+ --action:#89bdff;--on-action:#081d3d;--action-hover:#add2ff;--shade:#203d63;--selection-edge:#8aa5c9;
+ --success:#58d6ab;--warm:#ffc46d;--bad:#ff98a5;
+ --dim:var(--secondary);--canvas:var(--page);--grid:var(--line);--axis:var(--secondary)
+}
+/* Signal colours and missing-data grey must not follow the brand palette. */
+:root{--first:#74e7d1;--second:#ffb467;--gap:#2e3b49}
+:root[data-theme=light]{color-scheme:light;--first:#007875;--second:#b3570d;--gap:#c6d3df}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+[data-theme] body{background:var(--panel)}
 main{max-width:1560px;margin:auto;padding:24px clamp(10px,3.3vw,54px)}
 header,.bar,.row,.controls,.axis,.stats,.right{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 header,.bar,.row,.axis{justify-content:space-between}
 h1,h2,p{margin:0}h1{font-size:clamp(24px,2vw,32px);letter-spacing:.03em}h2{font-size:17px}
 p,.dim,.stats,footer{color:var(--dim)}
 strong,b{color:var(--ink)}
-#state{color:var(--mint)}#state:before{content:"";display:inline-block;width:8px;height:8px;margin-right:8px;border-radius:50%;background:currentColor}
-#state[data-live="false"]{color:#ffbf85}
-button,input,select{font:inherit;color:inherit;background:#162332;border:1px solid #3a4c60;padding:6px 12px;border-radius:7px}
+#state{color:var(--success)}#state:before{content:"";display:inline-block;width:8px;height:8px;margin-right:8px;border-radius:50%;background:currentColor}
+#state[data-live="false"]{color:var(--warm)}
+button,input,select{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);padding:6px 12px;border-radius:7px}
 button,select{cursor:pointer}
-button:hover,select:hover{border-color:var(--mint)}
-button[aria-pressed=true],#pause{background:#163839;color:var(--mint);border-color:#396763}
+button:enabled:hover,select:hover,button[aria-pressed=true],#pause{background:var(--shade);color:var(--action);border-color:var(--selection-edge)}
+:is(button,input,select,a):focus-visible{outline:2px solid var(--action);outline-offset:1px}
+#apply{background:var(--action);color:var(--on-action);font-weight:bold}
+#apply:hover{background:var(--action-hover)}
+a{color:var(--action)}
 #pause{min-width:82px}
 #template:disabled{opacity:.5;cursor:not-allowed}
-#templateInfo{font-size:13px;margin-bottom:12px;color:var(--mint)}
+#templateInfo{font-size:13px;margin-bottom:12px;color:var(--action)}
 #templateInfo.dim{color:var(--dim)}
 input{width:72px;padding:6px}
 .bar{border-block:1px solid var(--line);margin:18px 0 14px;padding:12px 0}
 .controls{gap:7px}
 .pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 article{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
-.tag{font:600 13px Consolas,monospace;letter-spacing:.08em;color:var(--mint);margin-right:9px}
-article+article .tag{color:#87bcff}
+.tag{font:600 13px Consolas,monospace;letter-spacing:.08em;color:var(--action);margin-right:9px}
 .stats{gap:6px 18px;margin:7px 0 14px;font-size:13px}
 figcaption{display:flex;align-items:center;justify-content:space-between;font-size:14px;margin:11px 0 6px;gap:4px;flex-wrap:wrap}
-.scale{font:12px Consolas,monospace;color:#bfd0df;display:flex;align-items:center;gap:6px}
+.scale{font:12px Consolas,monospace;color:var(--axis);display:flex;align-items:center;gap:6px}
 .scale i{display:inline-block;width:clamp(50px,9vw,144px);height:8px;border-radius:2px}
 figure{margin:0}
 #pdp{background:var(--panel);padding:16px;border:1px solid var(--line);border-radius:12px}
-#pdp canvas{height:clamp(260px,43vh,520px);margin:12px 0;background:#0b1521;image-rendering:auto}
+#pdp canvas{height:clamp(260px,43vh,520px);margin:12px 0;background:var(--canvas);image-rendering:auto}
 #pdpLegend{display:flex;gap:10px 26px;flex-wrap:wrap;margin-top:10px}
 .pair[hidden],footer[hidden]{display:none}
-.chart{display:grid;grid-template-columns:40px 1fr;position:relative}
+.chart{display:grid;grid-template-columns:40px minmax(0,1fr);position:relative}
 .vertical,.axis{font-size:12px;color:var(--dim)}
 .vertical{display:flex;flex-direction:column;justify-content:space-between;align-items:end;margin-right:8px}
-canvas{background:#273442;display:block;width:100%;height:clamp(178px,28vh,430px);image-rendering:pixelated}
+canvas{background:var(--gap);display:block;width:100%;height:clamp(178px,28vh,430px);image-rendering:pixelated}
 .axis{margin-left:40px;flex-wrap:nowrap;gap:0}
 footer{display:flex;justify-content:space-between;gap:8px 20px;flex-wrap:wrap;margin-top:13px;font-size:13px}
-#error{color:#ffb580;margin-bottom:10px}
-#tip{position:fixed;pointer-events:none;background:#080e17ef;border:1px solid #536a81;border-radius:7px;padding:8px 12px;font-size:13px}
+#error{color:var(--bad);margin-bottom:10px}
+#tip{position:fixed;pointer-events:none;background:var(--panel);border:1px solid var(--selection-edge);border-radius:7px;padding:8px 12px;font-size:13px}
 @media(max-width:850px){article{padding:10px}.pair{gap:8px}.stats{gap:4px 10px}main{padding-top:14px}}
 @media(max-width:600px){.pair{grid-template-columns:1fr}button,select{padding:6px 8px}body{font-size:13px}}
-#space{margin-bottom:22px}
+#space{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}
 #spaceGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(480px,100%),1fr));gap:14px;margin:12px 0}
 #spaceGrid section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
 #spaceGrid canvas{height:240px;margin:9px 0}
 #spaceGrid small,#spaceInfo{color:var(--dim)}
-#space input{width:auto;accent-color:var(--mint)}
+#space input{width:auto;accent-color:var(--action)}
 #space .controls{gap:16px}
 #spaceGrid .scale i{border-radius:5px;box-shadow:0 0 0 1px #ffffff30}
+/* Field mode shares the plot engine, with less chrome on phones. */
+.fieldPlot .bar {gap:6px;margin-bottom:8px;padding-block:6px}
+.fieldPlot .pair canvas {height:clamp(135px,16vw,245px)}
+.fieldPlot .pair .stats {margin-block:4px;font-size:12px}
+.fieldPlot .pair article {padding:10px}
+.fieldPlot .pair h2 {font-size:14px}
+.fieldPlot .pair .row {gap:2px}
+.fieldPlot .pair .port {font-size:12px}
+.fieldPlot .pair figcaption {margin-block:6px 4px}
+#tune {display:none}
+@media(max-width:680px) {
+ .fieldPlot #tune {display:inline-flex;margin-left:auto;color:var(--action)}
+ .fieldPlot .bar .controls {width:100%}
+ .fieldPlot:not(.tuning) .bar .controls>:not(#mode,#tune),
+ .fieldPlot:not(.tuning) .bar .right,
+ .fieldPlot:not(.tuning) .stats>span:not(:first-child,:nth-child(2)){display:none}
+ .fieldPlot .pair canvas {height:112px}
+ .fieldPlot .pair article {padding:8px}
+ .fieldPlot .pair .row {gap:2px 8px}
+}
+
+button,select,input[type=number]{box-sizing:border-box;min-height:36px;padding-block:5px}
 </style>
 <main>
 <header>
@@ -69,8 +103,8 @@ footer{display:flex;justify-content:space-between;gap:8px 20px;flex-wrap:wrap;ma
 <label>模式 <select id="phy"></select></label>
 <select id="ltf" aria-label="训练字段"><option value="0">按帧选择 LTF</option><option value="1">强制 L-LTF</option></select>
 <label>间隔 <select id="us"><option value="500" >0.5 ms</option><option value="1000" >1 ms</option><option value="2000" >2 ms</option><option value="5000" >5 ms</option><option value="10000" selected>10 ms</option><option value="20000" >20 ms</option><option value="50000" >50 ms</option></select></label>
-<button id="apply" style="background:#80e4c7;color:#08212b;font-weight:bold">应用并开始</button>
-<a href="/matrix.csv" download style="color:#92bfe9">实测表 ↓</a>
+<button id="apply">应用并开始</button>
+<a href="/matrix.csv" download>实测表 ↓</a>
 </section>
 <p id="hint" style="margin-top:10px;font-size:13px"></p>
 <div class="bar">
@@ -86,19 +120,10 @@ footer{display:flex;justify-content:space-between;gap:8px 20px;flex-wrap:wrap;ma
  <span id="range"><select id="scale" aria-label="相位色标"><option value="auto">自动色标</option><option value="fixed">固定色标</option></select>
  <label id="fixed" hidden>± <input type="number" min="1" max="3600" value="120" aria-label="相位上限"> °</label></span>
  </div>
- <div class="right dim"><span>发包 <strong id="period">—</strong></span><span>近 2 秒配对 <strong id="common">—</strong></span></div>
+ <div class="right dim"><span>发包 <strong id="period">—</strong></span><span><span id="pairScope">近 2 秒配对</span> <strong id="common">—</strong></span></div>
 </div>
 <p id="templateInfo" aria-live="polite" hidden></p>
 <div id="error" role="alert" hidden></div>
-<section id="space" hidden>
- <div class="row"><strong>COM6 板载 − COM9 外置　·　同包相位差</strong><span id="spaceInfo"></span></div>
- <div class="controls" style="margin-top:10px">
- <label><input type="checkbox" checked> 原始相位差</label><label><input type="checkbox" checked> 公共相位</label>
- <label><input type="checkbox" checked> 补偿后相位差</label><label><input type="checkbox" checked> 频域曲线</label>
- </div>
- <div id="spaceGrid"></div>
- <p>仅取最近 200 对同包，独立于下方校正和填充。逐包减去公共旋转，保留相位斜率。公共项包含空间相位和本振漂移，无法据此直接测角。</p>
-</section>
 <section id="pdp" hidden>
  <div class="row"><strong>PDP · 平均相对功率 (dB)</strong><label>相对时延 <select id="zoom"><option value="750">±750 ns</option><option value="250">±250 ns</option><option value="0">完整窗口</option></select></label></div>
  <div id="pdpLegend"></div><canvas id="profile"></canvas>
@@ -106,6 +131,15 @@ footer{display:flex;justify-content:space-between;gap:8px 20px;flex-wrap:wrap;ma
 </section>
 <div class="pair"></div>
 <footer><span><span id="horizontal">横轴为子载波索引。</span><span id="axisInfo"></span>灰色表示无有效数据。<span id="fillInfo"></span></span><span id="note"></span></footer>
+<section id="space" hidden>
+ <div class="row"><strong>COM6 板载 − COM9 外置　·　同包相位差</strong><span id="spaceInfo"></span></div>
+ <div class="controls" style="margin-top:10px">
+ <label><input type="checkbox" checked> 原始相位差</label><label><input type="checkbox" checked> 公共相位</label>
+ <label><input type="checkbox" checked> 补偿后相位差</label><label><input type="checkbox" checked> 频域曲线</label>
+ </div>
+ <div id="spaceGrid"></div>
+ <p><span id="spaceScope"></span>相位差独立于上方的校正和填充。逐包减去公共旋转，保留相位斜率。公共项包含空间相位和本振漂移，无法据此直接测角。</p>
+</section>
 </main>
 <div id="tip" hidden></div>
 <script>
@@ -128,10 +162,28 @@ for(let i=0;i<255;i++){
  const x=i*(colors.length-1)/254,j=Math.min(colors.length-2,Math.floor(x))
  lut.set([...colors[j].map((v,k)=>v+(colors[j+1][k]-v)*(x-j)),255],4*i)
 }
-lut.set([46,59,73,255],1020)
+lut.set(document.documentElement.dataset.theme==='light'?[198,211,223,255]:[46,59,73,255],1020)
 return new Uint32Array(lut.buffer)
 }
-const palette=makePalette(stops),phasePalette=makePalette(cyclicStops)
+let palette=makePalette(stops),phasePalette=makePalette(cyclicStops),lastFrame,lastMode
+const tone=key=>getComputedStyle(document.documentElement).getPropertyValue('--'+key).trim()
+function appearance(theme){
+ if(!['light','dark'].includes(theme)||theme===document.documentElement.dataset.theme)return
+ // Embedded plots share the same-origin parent's UI palette, never its data colours.
+ const css=parent.getComputedStyle(parent.document.documentElement)
+ for(const key of ['page','panel','ink','secondary','line','action','on-action','action-hover','shade','selection-edge','success','warm','bad']){
+  const name='--'+key, value=css.getPropertyValue(name)
+  if(value)document.documentElement.style.setProperty(name,value)
+ }
+ document.documentElement.dataset.theme=theme
+ palette=makePalette(stops);phasePalette=makePalette(cyclicStops)
+ // A mode change may still be awaiting its response. Never interpret CIR as CFR.
+ if(lastFrame && lastMode===$('#mode').value)draw(...lastFrame)
+ else if(lastFrame)previous=''
+}
+if(hubPlot && window.parent!==window){
+ try{appearance(parent.document.documentElement.dataset.theme)}catch{}
+}
 const plot='<figure><figcaption><b></b><span class="scale"><span></span><i></i><span></span></span></figcaption><div class="chart"><div class="vertical">'+[0,500,1000,1500,2000].map(v=>'<span>'+v+'</span>').join('')+'</div><canvas width="53" height="200"></canvas></div><div class="axis">'+['−26','−13','0','+13','+26'].map(v=>'<span>'+v+'</span>').join('')+'</div></figure>'
 $('.pair').innerHTML=['板载天线','外置天线'].map((name,i)=>'<article><div class="row"><h2><span class="tag">RX 0'+(i+1)+'</span>C5 · '+name+'</h2><span class="port dim">—</span></div><div class="stats"></div>'+plot+plot+'</article>').join('')
 const gradient=colors=>'linear-gradient(90deg,'+colors.map(c=>'rgb('+c+')').join(',')+')'
@@ -142,8 +194,8 @@ function change(){
  generation++
  const pdp=$('#mode').value==='pdp'
  $('#axisTitle').textContent=pdp?'平均窗口':'纵轴'
- $('#axis').options[1].textContent=pdp?'最近 200 包':'逐包 · 200 包'
- $('#continuous').hidden=pdp||$('#axis').value==='packet'
+ if(!replay)$('#axis').options[1].textContent=pdp?'最近 200 包':'逐包 · 200 包'
+ $('#continuous').hidden=pdp||$('#axis').value!=='time'
  $('#tip').hidden=true
  const cir=pdp||$('#mode').value==='cir'
  $('#align').hidden=$('#slope').hidden=cir
@@ -183,12 +235,12 @@ async function apply(){
 $('#apply').onclick=apply
 $('#pause').onclick=async()=>{if(paused)return apply();await fetch('/api/pause',{method:'POST'});paused=true;generation++}
 // Rows run from newest to oldest. Only use measured rows as sources.
-function sourceRows(data,w,period,continuous){
- const rows=Uint16Array.from({length:200},(_,i)=>i)
+function sourceRows(data,w,height,period,continuous){
+ const rows=Uint32Array.from({length:height},(_,i)=>i)
  if(!continuous)return rows
  const step=Math.max(1,Math.ceil(period/10000)),limit=Math.max(6,4*step)
  let prev=-1
- for(let y=0;y<200;y++){
+ for(let y=0;y<height;y++){
   if(!data.subarray(y*w,(y+1)*w).some(v=>v!==255))continue
   if(prev<0){
    if(y<step)rows.fill(y,0,y)
@@ -197,7 +249,7 @@ function sourceRows(data,w,period,continuous){
   }
   prev=y
  }
- if(prev>=0)rows.fill(prev,prev+1,Math.min(200,prev+step))
+ if(prev>=0)rows.fill(prev,prev+1,Math.min(height,prev+step))
  return rows
 }
 const spatialTitles=['01　原始相位差','02　公共相位差随时间变化','03　逐包跟踪补偿后','04　最新同包的频域曲线']
@@ -207,7 +259,10 @@ $('#spaceGrid').innerHTML=spatialTitles.map((t,i)=>{
  return '<section><div class="row"><strong>'+t+'</strong>'+key+'</div><canvas></canvas><small></small></section>'
 }).join('')
 const spatialCards=items('#spaceGrid section')
-items('#space input').forEach((box,i)=>box.onchange=()=>{spatialCards[i].hidden=!box.checked})
+items('#space input').forEach((box,i)=>box.onchange=()=>{
+ spatialCards[i].hidden=!box.checked
+ if(lastFrame)drawSpatial(lastFrame[0])
+})
 function drawSpatial(meta){
  const eligible=meta.links.length===2&&$('#mode').value!=='pdp'&&meta.settings[0]===2&&[1,6,11].includes(meta.settings[1])
  if(hubPlot&&eligible)$('#space strong').textContent=meta.links.map(l=>l.name).join(' − ')+' · 同包相位差'
@@ -215,6 +270,7 @@ function drawSpatial(meta){
  $('#space').hidden=!eligible||!enabled('showSpace')
  if($('#space').hidden)return
  const d=meta.spatial
+ $('#spaceScope').textContent=meta.packetPairs!=null?'仅使用回放窗口内的同包数据。':'仅取最近 200 对同包。'
  $('#spaceGrid').style.display=d?'grid':'none'
  $('#spaceInfo').textContent=d?d.seq.length+' 对 · '+d.age[0].toFixed(1)+' ms · 最新 #'+d.seq.at(-1)+' · 相位集中度 '+d.quality:'等待双路同包'
  if(!d)return
@@ -225,14 +281,13 @@ function drawSpatial(meta){
   if(i===0||i===2){
    const data=i===0?d.raw:d.clean
    const colors=i===0?phasePalette:palette
-   c.width=w;c.height=200
-   const img=ctx.createImageData(w,200),dst=new Uint32Array(img.data.buffer)
-   dst.fill(palette[255])
+   c.width=w;c.height=n
+   const img=ctx.createImageData(w,n),dst=new Uint32Array(img.data.buffer)
    for(let y=0;y<n;y++)for(let k=0;k<w;k++)dst[y*w+k]=colors[data[n-1-y][k]]
    ctx.putImageData(img,0,0)
    label.textContent='子载波 −'+mid+' 至 +'+mid+'　·　最新在上，每行一对报文'
    c.onmousemove=e=>{
-    const j=n-1-Math.floor(e.offsetY*200/c.clientHeight),k=Math.floor(e.offsetX*w/c.clientWidth)
+    const j=n-1-Math.min(n-1,Math.floor(e.offsetY*n/c.clientHeight)),k=Math.floor(e.offsetX*w/c.clientWidth)
     const v=data[j]?.[k]
     c.title=v==null?'':'#'+d.seq[j]+' · k='+ (k-mid)+' · '+(v===255?'无有效值':((v-127)*180/127).toFixed(1)+'°')
    }
@@ -241,10 +296,10 @@ function drawSpatial(meta){
   c.width=Math.max(350,c.clientWidth)*2;c.height=480
   ctx.scale(2,2)
   const W=c.width/2,L=45,R=W-24,Y=v=>109-v/2
-  ctx.fillStyle='#0c1621';ctx.fillRect(0,0,W,240)
-  ctx.font='12px Segoe UI';ctx.fillStyle='#abc0d0'
+  ctx.fillStyle=tone('canvas');ctx.fillRect(0,0,W,240)
+  ctx.font='12px Segoe UI';ctx.fillStyle=tone('axis')
   for(const v of [-180,-90,0,90,180]){
-   ctx.fillText(v+'°',6,Y(v)+4);ctx.fillStyle='#263748';ctx.fillRect(L,Y(v),R-L,1);ctx.fillStyle='#abc0d0'
+   ctx.fillText(v+'°',6,Y(v)+4);ctx.fillStyle=tone('grid');ctx.fillRect(L,Y(v),R-L,1);ctx.fillStyle=tone('axis')
   }
   const X=j=>L+(R-L)*(i===1?1-d.age[j]/Math.max(d.age[0],.001):j/(w-1))
   function curve(vals,color){
@@ -259,11 +314,11 @@ function drawSpatial(meta){
   const ticks=i===1?['−'+d.age[0].toFixed(0)+' ms','−'+(d.age[0]/2).toFixed(0)+' ms','0 ms']:['−'+mid,'0','+'+mid]
   ticks.forEach((v,j)=>{ctx.textAlign=['left','center','right'][j];ctx.fillText(v,L+(R-L)*j/2,225)})
   if(i===1){
-   curve(d.phase,'#74e7d1')
+   curve(d.phase,tone('first'))
    label.textContent='相对最新包的时间 · 超过 ±180° 折返，缺包处断线'
   }else{
-   for(const [a,color] of [[d.raw,'#ffb467'],[d.clean,'#74e7d1']])curve(a.at(-1).map(v=>v===255?null:(v-127)*180/127),color)
-   label.innerHTML='子载波索引　<span style="color:#ffb467">● 原始</span>　<span style="color:#74e7d1">● 补偿后</span>'
+   for(const [a,color] of [[d.raw,tone('second')],[d.clean,tone('first')]])curve(a.at(-1).map(v=>v===255?null:(v-127)*180/127),color)
+   label.innerHTML='子载波索引　<span style="color:var(--second)">● 原始</span>　<span style="color:var(--first)">● 补偿后</span>'
   }
  })
 }
@@ -276,7 +331,7 @@ function drawPdp(meta){
  const c=$('#profile'),ctx=c.getContext('2d'),w=c.clientWidth,h=c.clientHeight
  const ratio=window.devicePixelRatio||1
  c.width=w*ratio;c.height=h*ratio;ctx.scale(ratio,ratio)
- const colors=['#74e7d1','#ffb467'],rx=meta.receivers||[]
+ const colors=[tone('first'),tone('second')],rx=meta.receivers||[]
  const legend=$('#pdpLegend')
  legend.replaceChildren()
  c.onmousemove=null
@@ -284,7 +339,7 @@ function drawPdp(meta){
  const step=meta.delayNs,mid=meta.taps/2,zoom=Number($('#zoom').value)/step
  const lo=zoom?-zoom:-mid,hi=zoom||mid-1
  const X=k=>46+(w-76)*(k-lo)/(hi-lo),Y=v=>18+(h-62)*Math.min(60,-v)/60
- ctx.font='12px sans-serif';ctx.fillStyle='#b4c6db';ctx.strokeStyle='#263747'
+ ctx.font='12px sans-serif';ctx.fillStyle=tone('axis');ctx.strokeStyle=tone('grid')
  ctx.textAlign='right'
  for(let v=0;v>=-60;v-=10){
   ctx.fillText(v,38,Y(v)+4);ctx.beginPath();ctx.moveTo(46,Y(v));ctx.lineTo(w-30,Y(v));ctx.stroke()
@@ -316,6 +371,7 @@ function drawPdp(meta){
  c.onmouseleave=()=>$('#tip').hidden=true
 }
 function draw(meta,pixels){
+ if(hubPlot){lastFrame=[meta,pixels];lastMode=$('#mode').value}
  drawSpatial(meta)
  paused=meta.paused
  $('#pause').textContent=paused?'开始':'暂停'
@@ -339,7 +395,16 @@ function draw(meta,pixels){
  items('article')[1].hidden=single
  $('.pair').style.gridTemplateColumns=single?'1fr':''
  $('#paired').disabled=single
- $('#common').textContent=single?'单路':'—'
+ const archiveRows=meta.packetPairs!=null
+ const pairCount=archiveRows?meta.packetPairs:meta.paired
+ $('#pairScope').textContent=single?'':archiveRows?'窗口内配对':'近 2 秒配对'
+ $('#common').textContent=single?'单路':(pairCount||0).toLocaleString()+' 对'
+ const axis=$('#axis')
+ if(replay){
+  const count=single?meta.receivers?.[0]?.total:meta.packetPairs
+  axis.options[0].textContent=axis.value==='all'&&archiveRows&&(single||enabled('paired'))
+    ?'全部 · '+count+(single?' 包':' 对'):'全部逐包'
+ }
  meta.links.forEach((r,i)=>{
   items('h2')[i].textContent=r.name+' · '+r.port
   items('.port')[i].textContent=r.fmt||'等待数据'
@@ -350,20 +415,26 @@ function draw(meta,pixels){
  $('.pair').hidden=$('footer').hidden=pdp
  if(pdp){
   frame=null
-  $('#common').textContent=single?'单路':(meta.paired||0)+' 对'
   drawPdp(meta)
   return
  }
- const packet=$('#axis').value==='packet'
+ const packet=axis.value!=='time',height=meta.rows||200
  $('#axisInfo').textContent=packet?'纵轴为报文顺序，1 为最新包，每包一行，不补齐。':'纵轴为距最新报文的时间（ms），每行 10 ms。'
- items('.vertical').forEach(axis=>Array.from(axis.children).forEach((el,j)=>el.textContent=packet?[1,50,100,150,200][j]:j*500))
+ const ticksY=packet?Array.from({length:Math.min(5,height)},(_,i)=>height<5?i+1:Math.max(1,Math.round(height*i/4))):[0,500,1000,1500,2000]
+ items('.vertical').forEach(axis=>Array.from(axis.children).forEach((el,j)=>{
+  el.hidden=j>=ticksY.length
+  el.textContent=ticksY[j]??''
+ }))
  if(!meta.receivers){frame=null;canvases.forEach(c=>c.getContext('2d').clearRect(0,0,c.width,c.height));items('.stats').forEach(e=>e.textContent='');return}
  const cir=!!meta.delayNs
  if(cir!==($('#mode').value==='cir'))throw Error('CIR server version')
  const w=cir?meta.taps:meta.width,mid=cir?w/2:(w-1)/2
  $('#horizontal').textContent=cir?'横轴为相对时延（ns），每格 '+meta.delayNs+' ns。':'横轴为子载波索引。'
  canvases.forEach((c,i)=>{
-  if(c.width!==w){c.width=w;images[i]=c.getContext('2d').createImageData(w,200)}
+  if(c.width!==w||c.height!==height){
+   c.width=w;c.height=height
+   images[i]=c.getContext('2d').createImageData(w,height)
+  }
   const ticks=cir?[-mid,-mid/2,0,mid/2,mid-1].map(v=>v*meta.delayNs):[-mid,-Math.round(mid/2),0,Math.round(mid/2),mid]
   items('.axis')[i].innerHTML=ticks.map(v=>'<span>'+v+'</span>').join('')
  })
@@ -372,22 +443,22 @@ function draw(meta,pixels){
  const units=iq?['','']:[' dB','°']
  if(cir)names.splice(0,2,'CIR · 相对功率（时延 ns）','CIR · 抽头相位（时延 ns）')
  const continuous=!packet&&enabled('continuous')
- const sources=meta.receivers.map((_,i)=>sourceRows(pixels.subarray(i*400*w),w,meta.period,continuous))
+ const sources=meta.receivers.map((_,i)=>sourceRows(pixels.subarray(i*2*height*w),w,height,meta.period,continuous))
  frame={meta,pixels,names,units,sources,packet}
  $('#fillInfo').textContent=continuous?'短空档沿用最近实测行，长中断留空。':'仅显示实测行。'
- $('#common').textContent=single?'单路':meta.paired.toLocaleString()+' 对'
  $('#note').textContent=(enabled('paired')?'按发射序号与时间戳配对':'各路独立显示')+' · '+(align?'逐路对齐后取复均值':'相位及 I/Q 取每行末包')+(!iq&&align&&$('#scale').value==='auto'?' · 相位共用 P98 色标':'')
  if(packet)$('#note').textContent=(single?'单路':enabled('paired')?'左右同一行为同一报文':'各路独立排序，同一行可能不同包')+' · 悬停查看发射序号与相对时间'
  if(cir)$('#note').textContent='每行取末包原始 CFR 做 IFFT，峰值归一至 0 dB。时延相对接收窗口，弱于或等于 −60 dB 的相位留空。'
  meta.receivers.forEach((r,i)=>{
   items('.port')[i].textContent=meta.links[i].fmt+(r.live||paused?'':' · 等待数据')
   const signal=signalValues(r).map(([label,v])=>'<span title="'+signalHint+'">'+label+' <b>'+v+'</b></span>').join('')
-  items('.stats')[i].innerHTML='<span>近 2 秒 <b>'+r.packets.toLocaleString()+' 包</b></span>'+signal+'<span>板端丢弃 <b>'+r.drops+'</b></span>'+(r.bad==null?'':'<span>CRC 错误 <b>'+r.bad+'</b></span>')
+  const scope=archiveRows?'图中':'近 2 秒',count=archiveRows?r.packetRows.length:r.packets
+  items('.stats')[i].innerHTML='<span>'+scope+' <b>'+count.toLocaleString()+' 包</b></span>'+signal+'<span>板端丢弃 <b>'+r.drops+'</b></span>'+(r.bad==null?'':'<span>CRC 错误 <b>'+r.bad+'</b></span>')
   if(continuous)items('.stats')[i].insertAdjacentHTML('beforeend','<span>显示补齐 <b>'+sources[i].filter((v,j)=>v!==j).length+' 行</b></span>')
   if(packet){
    const rows=r.packetRows
    const span=rows.length?(rows[rows.length-1][1]-rows[0][1]).toFixed(1):0
-   items('.stats')[i].insertAdjacentHTML('beforeend','<span>图中 <b>'+rows.length+' 包 · '+span+' ms</b></span>')
+   items('.stats')[i].insertAdjacentHTML('beforeend','<span>'+(archiveRows?'跨度 <b>':'图中 <b>'+rows.length+' 包 · ')+span+' ms</b></span>')
   }
  })
  plots.forEach((el,i)=>{if(single&&i>=2)return;
@@ -400,7 +471,7 @@ function draw(meta,pixels){
   el.querySelector('.scale span:last-child').textContent=cir&&!k?'0 dB':'+'+limit+units[k]
   const dest=new Uint32Array(images[i].data.buffer)
   const rows=sources[Math.floor(i/2)]
-  for(let y=0;y<200;y++){
+  for(let y=0;y<height;y++){
    const offset=i*dest.length+rows[y]*w
    for(let x=0;x<w;x++)dest[y*w+x]=colors[pixels[offset+x]]
   }
@@ -411,10 +482,10 @@ canvases.forEach((c,i)=>{
  c.onmouseleave=()=>$('#tip').hidden=true
  c.onmousemove=e=>{
   if(!frame)return
-  const {meta,pixels,names,units}=frame,k=i%2,x=Math.min(c.width-1,Math.floor(e.offsetX*c.width/c.clientWidth)),y=Math.min(199,Math.floor(e.offsetY*200/c.clientHeight))
+  const {meta,pixels,names,units}=frame,k=i%2,x=Math.min(c.width-1,Math.floor(e.offsetX*c.width/c.clientWidth)),y=Math.min(c.height-1,Math.floor(e.offsetY*c.height/c.clientHeight))
   const tip=$('#tip'),vals=(meta.links.length===1?[k]:[k,k+2]).map(j=>{
    const row=frame.sources[Math.floor(j/2)][y]
-   const v=pixels[(j*200+row)*c.width+x]
+   const v=pixels[(j*c.height+row)*c.width+x]
    const value=meta.delayNs&&!k?(v-254)*60/254:(v-127)*meta.limits[k]/127
    return v===255?'—':value.toFixed(2)+units[k]+(row===y?'':'（补齐自 '+row*10+' ms）')
   })
@@ -429,11 +500,33 @@ canvases.forEach((c,i)=>{
 })
 let frozen=false, previous='', endpoint=''
 if(hubPlot){
- if(replay)$('#axis').value='packet'
+ if(replay){
+  const axis=$('#axis')
+  axis.replaceChildren(new Option('全部逐包','all'),...[50,100,200,500,1000].map(n=>new Option('最近 '+n+' 包',String(n))),new Option('时间 · 2 秒','time'))
+  axis.value='all'
+ }
  $('#showSpace').setAttribute('aria-pressed','false')
+ const settings=new URLSearchParams(location.search)
+ if(settings.has('field')){
+  document.body.classList.add('fieldPlot')
+  const tune=document.createElement('button')
+  tune.id='tune'
+  tune.textContent='波形设置'
+  tune.setAttribute('aria-expanded','false')
+  tune.onclick=()=>{
+   const open=document.body.classList.toggle('tuning')
+   tune.textContent=open?'收起设置':'波形设置'
+   tune.setAttribute('aria-expanded',String(open))
+  }
+  $('#mode').after(tune)
+  // A cached receiver has no live stream for matching. Keep the wired
+  // receiver visible until both lanes are available in the archive.
+  if(!replay&&settings.has('mixed'))$('#paired').setAttribute('aria-pressed','false')
+ }
  change()
  window.addEventListener('message', e=>{
   if(e.source!==parent||e.origin!==location.origin||e.data?.type!=='plot')return
+  appearance(e.data.theme)
   frozen=!!e.data.frozen;endpoint=e.data.end||'';generation++
  })
  new ResizeObserver(()=>parent.postMessage({type:'plot-height',height:document.querySelector('main').offsetHeight},location.origin)).observe(document.querySelector('main'))
@@ -443,7 +536,9 @@ async function poll(){
  const g=generation, q=new URLSearchParams({mode:$('#mode').value,align:+enabled('align'),slope:+enabled('slope'),paired:+enabled('paired'),limit:$('#scale').value==='auto'?'':Math.min(3600,Math.max(1,Math.round($('#fixed input').valueAsNumber||120)))})
  try{
   if(!enabled('align'))q.delete('limit')
-  q.set('axis',$('#axis').value)
+  const axis=$('#axis').value
+  q.set('axis',axis==='time'?'time':'packet')
+  if(replay&&axis!=='time')q.set('window',axis)
   q.set('template',enabled('template')?'1':'0')
   q.set('spatial',enabled('showSpace')&&$('#mode').value!=='pdp'?'1':'0')
   if(replay&&endpoint)q.set('end',endpoint)

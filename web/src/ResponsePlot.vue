@@ -96,12 +96,12 @@ function cursor(e: PointerEvent) {
         @pointermove="cursor"
         @pointerdown="cursor"
       >
-        <path d="M0 4H500 M0 64H500 M0 124H500" stroke="#dce3e8" />
-        <path :d="line(a)" stroke="#ce782f" />
-        <path :d="line(b)" stroke="#00837e" />
+        <path d="M0 4H500 M0 64H500 M0 124H500" stroke="var(--line)" />
+        <path :d="line(a)" stroke="var(--signal-raw)" />
+        <path :d="line(b)" stroke="var(--signal-result)" />
         <path
           :d="'M' + x(index) + ' 0v128'"
-          stroke="#627483"
+          stroke="var(--muted)"
           stroke-dasharray="3 4"
         />
       </svg>
@@ -148,9 +148,9 @@ path {
   stroke-width: 1.5;
 }
 .raw {
-  color: #a64b00;
+  color: var(--signal-raw);
 }
 b {
-  color: #087b72;
+  color: var(--signal-result);
 }
 </style>

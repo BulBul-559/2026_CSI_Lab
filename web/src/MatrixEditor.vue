@@ -1,23 +1,32 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { api, action, busy, type Site } from "./api";
-import type { Job, Task, Mode, Estimate, Device } from "./planning";
+import { api, action, busy, type Site, type Scene } from "./api";
+import MatrixMap from "./MatrixMap.vue";
+import type { Job, Task, Capabilities, Estimate, Device } from "./planning";
 const props = defineProps<{
+  scene: Scene;
   job: Job;
   sites: Site[];
   tx: Site[];
   devices: Device[];
-  modes: Mode[];
+  capabilities: Capabilities;
   tasks: Task[];
-  done: () => Promise<void>;
+  done: (id: string) => Promise<void>;
 }>();
 const { scope } = props.job;
 const group = ref(0),
   count = ref(100),
   settle = ref(3);
 const receivers = computed(() => scope.device_sets[group.value].rx);
+const limit = computed(() => props.capabilities.count_limit);
 const paths = ref<Record<string, string>>({}),
   selected = ref<string[]>([]);
+const transmitters = computed(() => {
+  const ids = new Set(
+    selected.value.map((v) => scope.tx_site_ids[Number(v.split(".")[0])]),
+  );
+  return props.tx.filter((p) => ids.has(p.tx_site_id!));
+});
 const result = ref<Estimate>();
 const byName = new Map(props.sites.map((p) => [p.code, p.location_id!]));
 const sample = ref<{
@@ -27,6 +36,8 @@ const sample = ref<{
   plan_input: object;
 }>();
 function reset() {
+  // The layout API stores the planner's visit order independently of the
+  // name, including custom prefixes or numbers beyond 999.
   const fixed = receivers.value.filter((r) => r.movement === "fixed");
   const movable = props.sites.slice(fixed.length).map((p) => p.code);
   const moving = receivers.value.filter((r) => r.movement === "moving");
@@ -68,7 +79,7 @@ const rows = computed(() =>
           "CH " +
           o.channel +
           " · " +
-          props.modes.find((m) => m.mode_id === o.mode_id)?.phy,
+          props.capabilities.modes.find((m) => m.mode_id === o.mode_id)?.phy,
         created: props.tasks.some((t) => t.combination === key),
         error: row?.error?.message,
         extra: extra?.limit
@@ -126,13 +137,13 @@ function preview() {
 }
 function create() {
   action(async () => {
-    await api(
+    const created = await api(
       "jobs/" + props.job.job_id + "/tasks",
       { ...sample.value, preview_hash: result.value!.preview_hash },
       "POST",
       props.job.version,
     );
-    await props.done();
+    await props.done(created.items[0].task_id);
   });
 }
 </script>
@@ -154,8 +165,16 @@ function create() {
           <option v-for="(set, i) in scope.device_sets" :value="i" :key="i">
             {{ i + 1 }} ·
             {{ devices.find((d) => d.device_id === set.tx_device_id)?.label }}
-            ({{ set.tx_path }}) →
-            {{ set.rx.map((r) => r.role + " (" + r.path + ")").join(" + ") }}
+            →
+            {{
+              set.rx
+                .map(
+                  (r) =>
+                    devices.find((d) => d.device_id === r.device_id)?.label ??
+                    r.role,
+                )
+                .join(" + ")
+            }}
           </option>
         </select></label
       >
@@ -178,13 +197,20 @@ function create() {
       <small
         >移动点列每行一个点名，允许复访。双路移动时按行配对，默认依次交替分给两路，请核实实际布置。</small
       >
+      <MatrixMap
+        :scene="scene"
+        :tx="transmitters"
+        :sites="sites"
+        :receivers="receivers"
+        v-model:paths="paths"
+      />
       <div class="pair">
         <label
           >每站有效包数<input
             type="number"
             v-model.number="count"
             min="1"
-            max="5000"
+            :max="limit"
             required /></label
         ><label
           >稳定等待 (秒)<input
@@ -195,6 +221,19 @@ function create() {
             required
         /></label>
       </div>
+      <small :class="{ issue: count > limit }" aria-live="polite">
+        有线目标上限 {{ limit }} 包，无线缓存上限
+        {{ capabilities.cache_limit }} 包。
+        <template v-if="count > limit">请减少包数。</template>
+        <template v-else-if="count > capabilities.cache_limit"
+          >此任务需要有线接收。</template
+        >
+        <template v-else
+          >{{
+            receivers.length > 1 ? "双路按成功配对数计算。" : ""
+          }}多收的有效包保留在原始记录中。</template
+        >
+      </small>
     </fieldset>
     <fieldset :disabled="busy" class="paper stack">
       <h2>选择任务</h2>

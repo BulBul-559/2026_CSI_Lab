@@ -1,0 +1,482 @@
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+  type Ref,
+} from "vue";
+import { api, action, busy, error, type Site } from "./api";
+import type { Task, Stop, Device, Mode, Capabilities } from "./planning";
+import type { Report } from "./Quality.vue";
+import type { Note } from "./ReviewTools.vue";
+import { sealedCounts, type ItemCounts } from "./captureCounts";
+
+type Visit = Stop & { tx: Site; task: Task; plan_version_id: string };
+type Item = ItemCounts & {
+  item_id: string;
+  missing_reason?: string;
+};
+export type Group = {
+  package_id: string;
+  station_id: string;
+  triggered_at: number;
+  status: string;
+  version: number;
+  matched: number;
+  target_count: number;
+  items: Item[];
+  failure: string;
+};
+export type Run = {
+  run_id: string;
+  count_unit: "packet" | "pair";
+  state: string;
+  station_id: string;
+  remaining_ms: number;
+  settle_ms: number;
+  matched: number;
+  target_count: number;
+  version: number;
+  intent: string;
+  package_id: string | null;
+  items: Pick<Item, "role" | "record_count">[];
+};
+type Session = {
+  session_id: string;
+  task_id?: string;
+  state: string;
+  version: number;
+  generation: number;
+  fault?: string;
+  config: Mode;
+  devices: Record<string, { port: string; path: string }>;
+};
+type NodeInfo = {
+  name: string;
+  online: boolean;
+  revoked_at?: number;
+  devices: { port: string }[];
+};
+type View = {
+  session: Session | null;
+  active_run: Run | null;
+  pending_review: Group[];
+  nodes: NodeInfo[];
+};
+export const labels: Record<string, string> = {
+  configuring: "配置设备",
+  ready: "会话就绪",
+  stopping: "正在停发",
+  settling: "静置等待",
+  arming: "准备接收",
+  recording: "正在录制",
+  draining: "回传与核对",
+  finalizing: "正在封存",
+  accepted: "已通过",
+  rejected: "已拒收",
+  incomplete: "未收全",
+  pending_review: "待复核",
+  collecting: "采集中",
+  interrupted: "录制中断",
+  cancelled: "已取消",
+  failed: "录制失败",
+  completed: "已封存",
+};
+
+export type Review = {
+  review_id: string;
+  decision: string;
+  reason: string;
+  evidence: Record<string, string>;
+};
+export type Decision = {
+  decision: "accepted" | "rejected";
+  evidence: Record<string, string>;
+  reason: string;
+};
+
+export function useFieldConsole(stationId: Ref<string | undefined>) {
+  const devices = ref<Device[]>([]),
+    cacheLimit = ref<number>(),
+    modes = ref<Mode[]>([]),
+    station = ref<Visit>();
+  const view = ref<View>(),
+    session = ref<Session>(),
+    pending = ref<Group>(),
+    online = ref(false),
+    run = computed(() => view.value?.active_run),
+    here = computed(() =>
+      run.value?.station_id === stationId.value ? run.value : undefined,
+    ),
+    ready = computed(
+      () =>
+        online.value &&
+        station.value?.station_id === stationId.value &&
+        !changing.value,
+    );
+  const history = ref<Group[]>([]),
+    group = ref<Group>(),
+    note = ref(""),
+    arrival = ref(false);
+  const stateMessage = ref(""),
+    actual = ref<Record<string, string>>({}),
+    log = ref<Review[]>([]),
+    notes = ref<Note[]>([]),
+    reports = ref<Report[]>([]),
+    gaps = ref(0);
+  const activeForTask = computed(
+    () =>
+      station.value &&
+      session.value?.task_id === station.value.task.task_id &&
+      session.value.state === "ready",
+  );
+  const latest = computed(() => history.value[0]?.package_id);
+  const counts = computed(() =>
+    group.value?.items.length ? sealedCounts(group.value) : undefined,
+  );
+  const roles = computed(() =>
+    Object.entries(session.value?.devices ?? {}).filter(
+      ([role]) => role !== "tx",
+    ),
+  );
+  const cached = computed(() =>
+    roles.value.filter(([, d]) => d.path === "cache").map(([role]) => role),
+  );
+  const visible = computed(() => {
+    if (group.value)
+      return counts.value?.replay ? "packages/" + group.value.package_id : "";
+    if (
+      session.value?.state !== "ready" ||
+      (stationId.value && !activeForTask.value)
+    )
+      return "";
+    return roles.value.some(([, d]) => d.path === "usb")
+      ? "sessions/" + session.value.session_id
+      : "";
+  });
+  const changing = ref(false),
+    mapRevision = ref(0);
+  // Station navigation is independent of device/session state. Monotonic IDs
+  // prevent a slow history, package or poll response from overwriting a newer station.
+  let alive = true,
+    timer: number,
+    lastLease = 0,
+    request = 0,
+    selection = 0,
+    seen = "";
+  async function selectGroup(id?: string) {
+    const n = ++selection;
+    if (!id) {
+      group.value = undefined;
+      reports.value = [];
+      log.value = [];
+      notes.value = [];
+      return;
+    }
+    const path = "packages/" + id;
+    const [g, r, q, a] = await Promise.all([
+      api<Group>(path),
+      api(path + "/reviews"),
+      api(path + "/quality"),
+      api(path + "/annotations"),
+    ]);
+    if (n !== selection || !alive || g.station_id !== stationId.value) return;
+    group.value = g;
+    reports.value = q.items;
+    gaps.value = q.sequence_gaps;
+    log.value = r.items;
+    notes.value = a.items;
+  }
+  async function refresh(focusId?: string) {
+    const seq = ++request;
+    const current = () => alive && seq === request;
+    const id = stationId.value;
+    try {
+      const snap = await api<View>("snapshot");
+      if (!current()) return;
+      const old = session.value,
+        s = snap.session,
+        r = snap.active_run;
+      const was = run.value;
+      if (!online.value) stateMessage.value = "";
+      view.value = snap;
+      if (s) {
+        if (old?.session_id !== s.session_id || old?.version !== s.version) {
+          const detail = await api<Session>("sessions/" + s.session_id);
+          if (!current()) return;
+          session.value = detail;
+        }
+        if (s.state !== "stopping" && Date.now() - lastLease > 4500) {
+          await api("sessions/" + s.session_id + "/lease", {
+            generation: s.generation,
+          });
+          if (!current()) return;
+          lastLease = Date.now();
+        }
+      } else if (old) {
+        session.value = undefined;
+        const closed = await api("sessions/" + old.session_id);
+        if (!current()) return;
+        stateMessage.value = closed.fault
+          ? "会话异常 · " + closed.fault
+          : "设备已停发";
+      }
+      const waiting = snap.pending_review[0]?.package_id;
+      if (waiting !== pending.value?.package_id) {
+        const p = waiting ? await api<Group>("packages/" + waiting) : undefined;
+        if (!current()) return;
+        pending.value = p;
+      }
+      online.value = true;
+      if (!id) return;
+      if (r?.station_id === id && was?.run_id !== r.run_id) {
+        arrival.value = false;
+        stateMessage.value = "";
+        await selectGroup();
+      }
+      if (!changing.value && r?.station_id === id) return;
+      const root = "stations/" + id;
+      const last = (await api(root + "/history?limit=1")).items[0];
+      if (!current()) return;
+      const key = [
+        last?.run_id,
+        last?.state,
+        last?.status,
+        last?.package_id,
+      ].join("/");
+      if (seen === key && !changing.value && !focusId) return;
+      const [v, list] = await Promise.all([
+        api<Visit>(root),
+        api("packages?station_id=" + id),
+      ]);
+      if (!current()) return;
+      if (seen) {
+        arrival.value = false;
+        note.value = "";
+        mapRevision.value++;
+      }
+      station.value = v;
+      history.value = list.items.filter(
+        (p: Group) => p.status !== "collecting",
+      );
+      if (last && !last.package_id && r?.station_id !== id)
+        stateMessage.value =
+          labels[last.state] + (last.failure ? " · " + last.failure : "");
+      if (r?.station_id !== id) await selectGroup(focusId ?? latest.value);
+      if (!current()) return;
+      changing.value = false;
+      seen = key;
+    } catch (e) {
+      if (!current()) return;
+      online.value = false;
+      stateMessage.value = (e as Error).message;
+    }
+  }
+  async function poll() {
+    clearTimeout(timer);
+    if (!alive) return;
+    if (!busy.value) await refresh();
+    clearTimeout(timer);
+    if (alive)
+      timer = window.setTimeout(
+        poll,
+        run.value || changing.value || session.value?.state === "configuring"
+          ? 350
+          : 1150,
+      );
+  }
+  watch(stationId, () => {
+    request++;
+    changing.value = true;
+    seen = "";
+    actual.value = {};
+    note.value = "";
+    arrival.value = false;
+    stateMessage.value = "";
+    selectGroup();
+    poll();
+  });
+  onMounted(async () => {
+    changing.value = !!stationId.value;
+    poll();
+    try {
+      devices.value = (await api("devices")).items;
+      const capabilities = await api<Capabilities>("capabilities");
+      modes.value = capabilities.modes;
+      cacheLimit.value = capabilities.cache_limit;
+    } catch (e) {
+      error.value = (e as Error).message;
+    }
+  });
+  onBeforeUnmount(() => {
+    alive = false;
+    clearTimeout(timer);
+  });
+  function start(data: object) {
+    action(async () => {
+      const id = stationId.value;
+      request++;
+      stateMessage.value = "";
+      try {
+        await api("sessions/preflight", data);
+        if (!alive || id !== stationId.value) return;
+        session.value = await api("sessions", data);
+      } catch (e) {
+        if (!id) throw e;
+        if (alive && id === stationId.value)
+          stateMessage.value = "连接失败 · " + (e as Error).message;
+        return;
+      }
+      await refresh();
+    });
+  }
+  function stop() {
+    action(async () => {
+      request++;
+      const s = session.value!;
+      await api(
+        "sessions/" + s.session_id + "/stop",
+        { generation: s.generation },
+        "POST",
+        s.version,
+      );
+      await refresh();
+    });
+  }
+  function position(role: string) {
+    const txt = actual.value[role]?.trim();
+    if (!txt) return { source: "planned" };
+    const xyz = txt.split(/[，,\s]+/).map(Number);
+    if (xyz.length !== 3 || xyz.some((n) => !Number.isFinite(n)))
+      throw Error(role + " 请填写三个以空格分隔的坐标");
+    return { source: "measured", xyz_m: xyz };
+  }
+  function record() {
+    action(async () => {
+      if (
+        !ready.value ||
+        !activeForTask.value ||
+        !arrival.value ||
+        run.value ||
+        pending.value
+      )
+        return;
+      request++;
+      const root = "stations/" + stationId.value;
+      const s = session.value!,
+        v = station.value!;
+      const args = {
+        plan_version_id: v.plan_version_id,
+        session_id: s.session_id,
+        generation: s.generation,
+        previous_package_id: latest.value || null,
+        reason: note.value.trim() || (latest.value ? "原站复采" : "按计划采集"),
+        capture: v.task.capture,
+        arrival: {
+          confirmed: arrival.value,
+          tx: position("tx"),
+          rx: v.rx.map((r) => ({ role: r.role, ...position(r.role) })),
+        },
+      };
+      try {
+        await api(root + "/preflight", args);
+        if (!alive || stationId.value !== v.station_id) return;
+        await api(root + "/runs", args, "POST", v.version);
+      } catch (e) {
+        if (alive && stationId.value === v.station_id)
+          stateMessage.value = "录制启动失败 · " + (e as Error).message;
+        return;
+      }
+      stateMessage.value = "";
+      await selectGroup();
+      arrival.value = false;
+      await refresh();
+    });
+  }
+
+  function cancel(reason: string) {
+    action(async () => {
+      request++;
+      const r = here.value!;
+      await api(
+        "runs/" + r.run_id + "/cancel",
+        { package_id: r.package_id, reason: reason.trim() },
+        "POST",
+        r.version,
+      );
+      await refresh();
+    });
+  }
+  function decide(data: Decision, accepted?: () => Promise<void>) {
+    action(async () => {
+      if (!ready.value || run.value || !group.value) return;
+      request++;
+      const g = group.value;
+      const args = {
+        ...data,
+        prior_review_id: log.value.at(-1)?.review_id || null,
+        quality_ids: Object.fromEntries(
+          reports.value.map((q) => [q.item_id, q.quality_id]),
+        ),
+      };
+      await api(
+        "packages/" + g.package_id + "/reviews",
+        args,
+        "POST",
+        g.version,
+      );
+      if (stationId.value === g.station_id && alive) {
+        await refresh(g.package_id);
+        if (
+          alive &&
+          stationId.value === g.station_id &&
+          g.status === "pending_review" &&
+          data.decision === "accepted" &&
+          group.value?.status === "accepted" &&
+          group.value.package_id === g.package_id &&
+          latest.value === g.package_id &&
+          !pending.value &&
+          !run.value
+        )
+          await accepted?.();
+      }
+    });
+  }
+  return {
+    devices,
+    cacheLimit,
+    modes,
+    station,
+    view,
+    session,
+    pending,
+    online,
+    run,
+    here,
+    ready,
+    history,
+    group,
+    note,
+    arrival,
+    stateMessage,
+    actual,
+    log,
+    notes,
+    reports,
+    gaps,
+    activeForTask,
+    latest,
+    counts,
+    cached,
+    visible,
+    changing,
+    mapRevision,
+    selectGroup,
+    start,
+    stop,
+    record,
+    cancel,
+    decide,
+  };
+}

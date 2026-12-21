@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import ThemePicker from "./ThemePicker.vue";
 import { ref, computed, onMounted, onUnmounted, shallowRef } from "vue";
 import { ArrowLeft, FolderOpen, Play, Pause } from "lucide-vue-next";
 import { api } from "./api";
 import Waterfall from "./Waterfall.vue";
+import PacketSummary from "./PacketSummary.vue";
+import { publishedCounts } from "./captureCounts";
 import ResponsePlot from "./ResponsePlot.vue";
 const props = defineProps<{ release?: string }>();
 const emit = defineEmits<{ close: [] }>();
@@ -65,6 +68,9 @@ const first = ref(1),
   count = ref(0),
   fileName = ref("");
 const info = computed(() => data.value?.provenance);
+const counts = computed(() =>
+  publishedCounts(info.value?.item, info.value?.target_count),
+);
 const frequency = computed(() => data.value?.frequencies_hz);
 const limit = computed(() =>
   Math.floor(65536 / group.value.frequencies_hz.length),
@@ -244,6 +250,7 @@ function active(p: any) {
 <template>
   <header class="bar" v-if="!release">
     <strong>CSI Lab　/　H5 查看器</strong><span class="grow" />本机只读
+    <ThemePicker />
   </header>
   <main class="viewer">
     <div class="row">
@@ -307,7 +314,7 @@ function active(p: any) {
                 :cx="p.x"
                 :cy="p.y"
                 :r="active(p) ? 5 : 3"
-                :fill="p.a === 'tx' ? '#ec8528' : '#007875'"
+                :fill="p.a === 'tx' ? 'var(--map-tx)' : 'var(--map-rx)'"
                 :opacity="active(p) ? 1 : 0.4"
                 @click="target !== 'link' && shift(p.axis, p.i + 1)"
               >
@@ -315,7 +322,7 @@ function active(p: any) {
               </circle>
             </g>
           </svg>
-          <small>橙色 Tx · 青色目标 Rx · 纵向 +X，横向 +Y</small>
+          <small>橙色 Tx · 蓝色目标 Rx · 纵向 +X，横向 +Y</small>
           <div class="fields">
             <label v-for="a in axes" :key="a"
               >{{ names[a] }} / {{ size(a)
@@ -401,6 +408,9 @@ function active(p: any) {
             /></label>
             <button class="outline" @click="read(true)">查看范围</button
             ><span>共 {{ count }} 包 · 每页至多 {{ limit }} 包</span>
+            <small v-if="counts && count > counts.target"
+              >原始包包含正式窗口外的有效记录。</small
+            >
           </div>
           <template v-if="data">
             <div class="row">
@@ -423,7 +433,7 @@ function active(p: any) {
             <p v-else class="warn">无有效记录 · 补位或无效包</p>
             <template v-if="series"
               ><div class="play">
-                <button @click="play">
+                <button class="primary" @click="play">
                   <Pause v-if="playing" /><Play v-else />{{
                     playing ? "暂停" : "播放"
                   }}</button
@@ -440,6 +450,12 @@ function active(p: any) {
             <template v-if="!sim">
               <div class="source">
                 <b>来源 · {{ info.role }} 路</b>
+                <PacketSummary v-if="counts" :stats="counts" />
+                <small v-if="counts && info.item.unmatched_count"
+                  >另有
+                  {{ info.item.unmatched_count }}
+                  个有效包未配对，未计入冗余。</small
+                >
                 <p>Package　{{ info.package_id }}</p>
                 <p>Item　{{ info.item.item_id }}</p>
                 <p>
@@ -494,7 +510,7 @@ fieldset {
   align-items: start;
 }
 section {
-  background: white;
+  background: var(--panel);
   padding: 20px;
   border-radius: 12px;
   border: 1px solid var(--line);
@@ -522,11 +538,18 @@ section {
   gap: 10px;
 }
 .pick {
-  background: var(--accent);
-  color: white;
+  background: var(--action);
+  color: var(--on-action);
   border-radius: 7px;
   padding: 10px 14px;
   cursor: pointer;
+}
+.pick:hover {
+  background: var(--action-hover);
+}
+.pick:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .pick input {
   position: absolute;
@@ -539,7 +562,7 @@ section {
 .map {
   width: 100%;
   max-height: 190px;
-  background: #eff6f9;
+  background: var(--soft);
   border-radius: 8px;
 }
 circle,
@@ -548,10 +571,14 @@ summary {
 }
 .source,
 .coord {
-  background: #f1f6f9;
+  background: var(--soft);
   padding: 14px;
   border-radius: 8px;
   font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.source .packet-summary {
+  margin-top: 8px;
 }
 b,
 summary {
@@ -560,9 +587,13 @@ summary {
 .warn {
   padding: 12px;
   border-radius: 8px;
-  color: #965211;
-  background: #ffefda;
+  color: var(--warm);
+  background: var(--warn-bg);
   margin: 10px 0;
+}
+.warn[role="alert"] {
+  color: var(--bad);
+  background: var(--bad-bg);
 }
 pre {
   white-space: pre-wrap;

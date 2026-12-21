@@ -1,0 +1,88 @@
+/* CSI Lab · see docs/界面与设备状态配色规范.md */
+:root {
+  color-scheme: light;
+  --bupt: #013a89;
+  --bupt-hover: #305d9f;
+  --bupt-mid: #5f82b3;
+  --bupt-light: #8aa5c9;
+  --nav: var(--bupt);
+  --nav-ink: #fff;
+  --nav-muted: #d3e3ff;
+  --nav-mark: #bbd9ff;
+  --nav-highlight: #ffffff27;
+  --nav-line: #ffffff40;
+  --nav-live: #58d6ab;
+
+  --page: #f2f6fc;
+  --panel: #fff;
+  --soft: #edf3fb;
+  --ink: #142a46;
+  --secondary: #526783;
+  --muted: var(--secondary);
+  --line: #d9e3f0;
+  --action: var(--bupt);
+  --on-action: #fff;
+  --action-hover: var(--bupt-hover);
+  --accent: var(--action);
+  --shade: #e6efff;
+  --selection-edge: var(--bupt-mid);
+  --success: #087552;
+  --success-bg: #e1f5ec;
+  --warm: #965400;
+  --warn-bg: #fff1db;
+  --bad: #b52942;
+  --bad-bg: #ffebef;
+  --bad-hover: #971d33;
+  --status-unvisited: #72849d;
+  --status-running: #b52064;
+  --status-pending: var(--warm);
+  --status-accepted: var(--success);
+  --status-retry: #8844a3;
+  --status-skipped: #b3bfce;
+
+  /* These also feed the Three.js markers and their HTML legends. */
+  --map-rx: var(--action);
+  --map-tx: #ae4c08;
+  --map-alt: #6450ba;
+  --map-pick: #a92253;
+  --map-measured: var(--ink);
+  --map-inactive: #a3b2c6;
+  --map-grid: #d3dfef;
+
+  /* Signal colours are independent of the controls, even when values coincide. */
+  --signal-raw: #965211;
+  --signal-result: #007875;
+  --signal-correlation: #008680;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --nav: #0c2e5f;
+  --page: #0b1424;
+  --panel: #142339;
+  --soft: #1b2d47;
+  --ink: #e7effc;
+  --secondary: #a9beda;
+  --line: #2c415d;
+  --action: #89bdff;
+  --on-action: #081d3d;
+  --action-hover: #add2ff;
+  --shade: #203d63;
+  --selection-edge: var(--bupt-light);
+  --success: #58d6ab;
+  --success-bg: #123e39;
+  --warm: #ffc46d;
+  --warn-bg: #422f18;
+  --bad: #ff98a5;
+  --bad-bg: #452533;
+  --bad-hover: #ffb7c2;
+  --status-unvisited: #90a5c3;
+  --status-running: #ff92c3;
+  --status-retry: #dda7f6;
+  --status-skipped: #657991;
+  --map-tx: #ffaf68;
+  --map-alt: #b9a8ff;
+  --map-pick: #ff94b5;
+  --map-inactive: #7185a1;
+  --signal-raw: #ffbf7e;
+  --signal-result: #6cdeca;
+}

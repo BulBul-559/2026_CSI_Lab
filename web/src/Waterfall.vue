@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { dark } from "./theme";
 import { ref, watchEffect } from "vue";
 const props = defineProps<{ data: any; row: number }>();
 const emit = defineEmits<{ jump: [number] }>();
@@ -43,7 +44,9 @@ watchEffect(() => {
     for (let k = 0; k < 3; k++)
       im.data[4 * i + k] = d.tone_mask[i]
         ? colors[j][k] + (colors[j + 1][k] - colors[j][k]) * (4 * t - j)
-        : 192;
+        : dark.value
+          ? 55
+          : 192;
     im.data[4 * i + 3] = 255;
   }
   ctx.putImageData(im, 0, 0);

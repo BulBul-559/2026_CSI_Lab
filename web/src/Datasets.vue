@@ -178,12 +178,26 @@ onMounted(async () => {
   try {
     const [jobs, t, r] = await Promise.all([
       api(root + "jobs"),
-      allPages<Site>(root + "tx-sites"),
-      allPages<Site>(root + "locations"),
+      allPages<Site>(root + "tx-sites?all_jobs=true"),
+      allPages<Site>(root + "locations?all_jobs=true"),
       refresh(),
     ]);
-    tx.value = Object.fromEntries(t.map((a) => [a.tx_site_id!, a.code]));
-    sites.value = r;
+    const names = new Map((jobs.items as Job[]).map((j) => [j.job_id, j.name]));
+    function labels(points: Site[]) {
+      const count = new Map<string, number>();
+      for (const s of points) count.set(s.code, (count.get(s.code) ?? 0) + 1);
+      return points.map((s) => {
+        if (count.get(s.code) === 1) return s;
+        const layout = s.job_id
+          ? (names.get(s.job_id) ?? "Job") + " · " + s.job_id.slice(0, 6)
+          : "原共享布局";
+        return { ...s, code: s.code + " · " + layout };
+      });
+    }
+    tx.value = Object.fromEntries(
+      labels(t).map((a) => [a.tx_site_id!, a.code]),
+    );
+    sites.value = labels(r);
     for (const j of jobs.items as Job[]) {
       const data = await api("jobs/" + j.job_id + "/tasks");
       tasks.value.push(
@@ -340,7 +354,8 @@ function stage(i: number) {
                 <b>{{ t.radio.phy }} · CH {{ t.radio.channel }}</b>
                 <small
                   >{{ t.radio.rx.map((r) => r.role).join(" + ") }} ·
-                  {{ t.capture.target_count }} 包 ·
+                  {{ t.capture.target_count }}
+                  {{ t.radio.rx.length > 1 ? "对" : "包" }} ·
                   {{ t.task_id.slice(-6) }}</small
                 ></label
               >
@@ -678,7 +693,7 @@ function stage(i: number) {
 }
 section,
 aside {
-  background: white;
+  background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 12px;
   min-width: 0;
@@ -762,7 +777,7 @@ progress {
   height: 8px;
 }
 .warn {
-  color: #a24a13;
+  color: var(--warm);
 }
 @media (max-width: 850px) {
   .workspace {
