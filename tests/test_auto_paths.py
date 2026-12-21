@@ -132,6 +132,43 @@ def test_existing_plan_uses_second_bridge_without_changing_order(monkeypatch, hu
         assert compatible(stored["radio"], buffered["config"])
 
 
+@pytest.mark.parametrize("busy", [1, 2])
+def test_busy_bridge_or_remote_never_receives_cleanup(monkeypatch, busy):
+    inventory = simulated_scan(monkeypatch, [1])
+    routes = {d["path"]: d for d in inventory if d["firmware_id"] in (1, 2)}
+    actions = []
+    port = SimpleNamespace(close=lambda: actions.append("close"))
+    monkeypatch.setattr(board, "open_port", lambda *_: port)
+
+    def cmd(lab, bridge, line):
+        actions.append(line.split()[0])
+        fid = bridge if line == "INFO" else int(line.split()[1])
+        lab.extra = info_reply(fid)
+        if fid == busy:
+            lab.extra = lab.extra.replace(b" 1 |", b" 0 |")
+        return [bridge, 0]
+
+    monkeypatch.setattr(board.Lab, "cmd", cmd)
+    driver = board.Driver(inventory)
+    settings = {
+        "config": {
+            "tx_path": "air",
+            "rx": [{"role": "B", "path": "usb"}],
+            "channel": 11,
+            "mode_id": 4,
+            "ltf": "auto",
+            "period_us": 10000,
+        },
+        "devices": {"tx": routes["air"], "B": routes["usb"]},
+        "assigned_roles": ["tx", "B"],
+        "frame_epoch": 42,
+    }
+    with pytest.raises(ValueError, match="空闲"):
+        driver.configure(settings, observation=True)
+    driver.close()
+    assert actions == (["INFO", "close"] if busy == 1 else ["INFO", "WHO", "close"])
+
+
 @pytest.mark.parametrize("bad,secondary", [(0, 0), (1, 0), (0, 2)])
 def test_air_needs_valid_preview_before_ready(monkeypatch, bad, secondary):
     inventory = simulated_scan(monkeypatch, [1])
@@ -193,7 +230,7 @@ def test_air_needs_valid_preview_before_ready(monkeypatch, bad, secondary):
         else:
             with pytest.raises(ValueError, match="有效 CSI"):
                 driver.configure(payload, observation=True)
-        assert actions[:6] == ["INFO", "HOME", "WHO", "AIR", "CFG", "KEEP"]
+        assert actions[:6] == ["INFO", "WHO", "HOME", "AIR", "CFG", "KEEP"]
     finally:
         driver.close()
     assert "HALT" in actions

@@ -1,7 +1,9 @@
 """Device assignment, one session per Hub and durable ordered command delivery."""
 
 import json
+import os
 import secrets
+import shutil
 from typing import Literal
 
 from fastapi import APIRouter, Request
@@ -293,6 +295,22 @@ def preflight(request: Request, data: Open):
         return preset(cx, data, request.app.state.store.epoch)
 
 
+def storage_status(store, profile):
+    try:
+        free = shutil.disk_usage(store.root).free
+        floor = (
+            profile["target_count"] * len(profile["config"]["rx"]) * 1024 + 1024 * 1024
+        )
+        writable = all(
+            os.access(store.root / name, os.W_OK) for name in ("objects", "staging")
+        )
+    except OSError:
+        return False, "无法核对存储空间"
+    if not writable or free < floor:
+        return False, "请检查写入权限与剩余空间"
+    return True, f"可用 {free // 1048576} MiB"
+
+
 def reserve(cx, who, hub, data, profile, *, trial=False, queue_id=None):
     joint_lock.guard(cx, queue_id)
     require(
@@ -304,7 +322,14 @@ def reserve(cx, who, hub, data, profile, *, trial=False, queue_id=None):
         "RECOVERING",
         "上次试发尚未确认清场，请在设备管理查看恢复状态",
     )
-    wiring.confirm(profile, data)
+    for role, board in profile["devices"].items():
+        require(
+            board["info"]["idle"],
+            409,
+            "DEVICE_BUSY",
+            f"{role} 板端仍有操作，请等待空闲后重新检查",
+        )
+    wiring.confirm(cx, who, profile, data, trial=trial)
     key = uid()
     generation = one(cx, "SELECT coalesce(max(generation),0)+1 n FROM session")["n"]
     cx.execute(
@@ -348,9 +373,17 @@ def start(request: Request, data: Open):
             "SESSION_BUSY",
             "请先停止当前会话",
         )
-        hub = request.app.state.store.epoch
-        profile = preset(cx, data, hub)
-        key = reserve(cx, who, hub, data, profile)
+        store = request.app.state.store
+        profile = preset(cx, data, store.epoch)
+        require(
+            data.task_id or all(r["path"] == "usb" for r in profile["config"]["rx"]),
+            409,
+            "BAD_PATH",
+            "独立观测需要 USB 接收板。无线缓存请使用任务录制或试发自检",
+        )
+        ready, reason = storage_status(store, profile)
+        require(ready, 409, "STORAGE_UNAVAILABLE", reason)
+        key = reserve(cx, who, store.epoch, data, profile)
         queue(cx, find(cx, "session", key), "configure")
         return Change("session.configuring", key, detail(cx, key), 202)
 

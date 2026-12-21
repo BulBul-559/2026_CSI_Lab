@@ -4,10 +4,10 @@ from contextlib import ExitStack
 
 import pytest
 from test_control import Node, info, info_reply
-from test_hub import headers
+from test_hub import auth, client, headers
 from test_hub import hub as hub_fixture
-from test_inventory import ETH, TX, A
-from test_plans import checked
+from test_inventory import CACHE, ETH, TX, A
+from test_plans import checked, create_plans
 
 from csi_lab.agent import Agent, Rejected
 from csi_lab.board_info import parse_info, verify_identity
@@ -131,7 +131,102 @@ def post(hub, url, values):
     return hub.post(url, json=values, headers=headers(uid()))
 
 
-def test_inspect_does_not_transmit_and_wiring_is_not_binding(hub):
+def test_trial_requires_a_fresh_inspection_from_this_client(hub):
+    with ExitStack() as stack:
+        n = Node(hub, stack, "PC-A", [0, 2])
+        advertise(n, {**A, "info": info(0)}, {**TX, "info": info(2)})
+        body = spec(hub)
+        pre = checked(post(hub, "sessions/preflight", body))
+        args = {**body, "target_count": 1, "kind": "trial"}
+
+        def reject(c, token):
+            res = post(c, "checks", {**args, "confirm_trial": token})
+            assert (
+                res.status_code == 409
+                and res.json()["error"]["code"] == "CONFIRM_TRIAL"
+            )
+            assert not n.poll()
+
+        reject(hub, pre["fingerprint"])
+        ro = checked(post(hub, "checks", {**args, "kind": "inspect"}))
+        assert ro["profile"]["fingerprint"] == pre["fingerprint"]
+        assert ro["fingerprint"] != pre["fingerprint"]
+        other = client(hub.app)
+        stack.callback(other.close)
+        invitation = checked(
+            post(hub, "access/invitations", {"name": "PC-A", "kind": "client"})
+        )
+        auth(other, invitation["code"], "pair")
+        reject(other, ro["fingerprint"])
+        with hub.app.state.store.transaction(True) as cx:
+            cx.execute("UPDATE device_check SET finished_at=finished_at-901000")
+        assert checked(hub.get("checks/" + ro["device_check_id"]))["state"] == "expired"
+        reject(hub, ro["fingerprint"])
+        fresh = checked(post(hub, "checks", {**args, "kind": "inspect"}))
+        assert fresh["fingerprint"] != ro["fingerprint"]
+        reject(hub, ro["fingerprint"])
+        advertise(
+            n, {**A, "info": info(0, "1122334455667788")}, {**TX, "info": info(2)}
+        )
+        reject(hub, fresh["fingerprint"])
+
+
+@pytest.mark.parametrize("fault", ["busy", "storage"])
+def test_task_start_rechecks_critical_conditions(hub, monkeypatch, fault):
+    with ExitStack() as stack:
+        _, plans = create_plans(hub)
+        args = {"task_id": plans[0]["task_id"], "task_version": 2}
+        n = Node(hub, stack, "PC-A", [0, 1, 2])
+        b = {"firmware_id": 1, "hardware_id": "usb-1", "port": "COM9", "info": info(1)}
+        a = {**A, "info": info(0)}
+        tx = {**TX, "info": info(2)}
+        advertise(n, a, b, tx)
+        ro = checked(post(hub, "checks", {**args, "kind": "inspect"}))
+        assert ro["can_trial"]
+        if fault == "busy":
+            advertise(n, {**a, "info": dict(info(0), idle=False)}, b, tx)
+            code = "DEVICE_BUSY"
+        else:
+            monkeypatch.setattr("csi_lab.control.os.access", lambda *_: False)
+            code = "STORAGE_UNAVAILABLE"
+        assert (
+            checked(post(hub, "checks", {**args, "kind": "inspect"}))["state"]
+            == "blocked"
+        )
+        assert post(hub, "sessions", args).json()["error"]["code"] == code
+        assert not n.poll()
+
+
+def test_cache_is_available_for_checks_but_not_standalone_observation(hub):
+    with ExitStack() as stack:
+        n = Node(hub, stack, "PC-A", [0, 2])
+        advertise(n, {**CACHE, "info": info(0)}, {**TX, "info": info(2)})
+        body = spec(hub)
+        assert post(hub, "sessions", body).json()["error"]["code"] == "BAD_PATH"
+        assert not n.poll()
+        wiring = checked(
+            post(
+                hub,
+                "wiring",
+                {"name": "USB 接收", "rules": [{"role": "A", "path": "usb"}]},
+            )
+        )
+        body["wiring_id"] = wiring["wiring_id"]
+        ro = checked(post(hub, "checks", {**body, "kind": "inspect"}))
+        assert ro["can_trial"]
+        trial = {**body, "kind": "trial", "confirm_trial": ro["fingerprint"]}
+        assert post(hub, "checks", trial).json()["error"]["code"] == "CONFIRM_PATH"
+        assert not n.poll()
+        trial["confirmed_path"] = ro["fingerprint"]
+        key = headers(uid())
+        started = hub.post("checks", headers=key, json=trial)
+        assert started.status_code == 202
+        assert checked(hub.post("checks", headers=key, json=trial)) == started.json()
+        assert n.get("trial_prepare")["payload"]["devices"]["A"]["path"] == "cache"
+
+
+@pytest.mark.parametrize("source", ["preflight", "inspect"])
+def test_inspect_does_not_transmit_and_wiring_is_not_binding(hub, source):
     with ExitStack() as stack:
         n = Node(hub, stack, "PC-A", [0, 2])
         body = spec(hub)
@@ -173,7 +268,13 @@ def test_inspect_does_not_transmit_and_wiring_is_not_binding(hub):
         assert (
             checked(hub.get("checks/" + trial["device_check_id"]))["state"] == "expired"
         )
-        new = checked(post(hub, "sessions/preflight", body))
+        new = (
+            checked(post(hub, "sessions/preflight", body))
+            if source == "preflight"
+            else checked(
+                post(hub, "checks", {**body, "kind": "inspect", "target_count": 1})
+            )
+        )
         assert (
             post(
                 hub, "sessions", {**body, "confirmed_path": new["fingerprint"]}
@@ -233,6 +334,11 @@ def test_trial_without_package(hub, fault):
         ro = checked(post(hub, "checks", {**body, "kind": "inspect"}))
         args = {**body, "kind": "trial", "confirm_trial": ro["fingerprint"]}
         check = checked(post(hub, "checks", args))
+        session = checked(hub.get("snapshot"))["session"]
+        assert session["device_check_id"] == check["device_check_id"]
+        assert session["queue_id"] is None
+        previous = checked(hub.get("checks/" + ro["device_check_id"]))
+        assert previous["state"] == "expired" and not previous["can_trial"]
         assert post(hub, "sessions", body).status_code == 409
         assert post(hub, "checks", args).status_code == 409
         agent = Agent(
@@ -262,10 +368,21 @@ def test_trial_without_package(hub, fault):
         assert not agent.session and not agent.trial
         if fault == "lost_release":
             assert post(hub, "sessions", body).json()["error"]["code"] == "RECOVERING"
+            old = Node(hub, stack, "MiniHost", [0], readout=None)
+            advertise(old, boards[0])
+            advertise(n, *boards[1:])
+            assert checked(hub.get(url))["state"] == "recovering"
+            advertise(n, *boards)
+            assert checked(hub.get(url))["state"] == "recovering"
+            advertise(old)
+            mixed = {**boards[0], "info": dict(info(0), protocols=[1, 2, 3])}
+            advertise(n, mixed, *boards[1:])
+            assert checked(hub.get(url))["state"] == "recovering"
             advertise(n, *boards)
             assert checked(hub.get(url))["state"] == "failed"
         if not fault:
             assert result["matched"] == 22
+            assert post(hub, "checks", args).json()["error"]["code"] == "CONFIRM_TRIAL"
             advertise(
                 n, {**boards[0], "info": info(0, "1122334455667788")}, *boards[1:]
             )

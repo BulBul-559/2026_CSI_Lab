@@ -7,9 +7,10 @@ from fastapi import APIRouter, Request
 from pydantic import Field
 
 from .http import Body, Change, Label, command, find, match, read, require
-from .store import digest, encode, now, rows, uid
+from .store import digest, emit, encode, now, one, rows, uid
 
 router = APIRouter()
+FRESH = 15 * 60 * 1000
 
 
 class Rule(Body):
@@ -125,15 +126,64 @@ def compare(cx, data, epoch, profile):
     }
 
 
-def confirm(profile, data):
+def inspection_key(key, who, fingerprint):
+    # A path alone is reproducible by /sessions/preflight. A trial additionally
+    # requires a particular completed inspection by this operator and client.
+    return digest(encode([key, who["operator_id"], who["client_id"], fingerprint]))
+
+
+def expired(cx, finished_at):
+    if now() - finished_at > FRESH:
+        return "超过 15 分钟，请重新检查"
+    if one(
+        cx,
+        "SELECT 1 FROM session WHERE fault IS NOT NULL AND ended_at>?",
+        finished_at,
+    ):
+        return "后续会话异常，请重新检查"
+    return None
+
+
+def confirm(cx, who, profile, data, *, trial=False):
+    path = profile["fingerprint"]
+    confirmation = data.confirmed_path
+    if trial or (confirmation and confirmation != path):
+        token = data.confirm_trial if trial else confirmation
+        row = one(
+            cx,
+            """SELECT device_check_id,version,finished_at,report FROM device_check
+            WHERE kind='inspect' AND state='checked' AND fingerprint=? AND operator_id=?""",
+            token,
+            who["operator_id"],
+        )
+        require(
+            row
+            and token == inspection_key(row["device_check_id"], who, path)
+            and not expired(cx, row["finished_at"])
+            and (not trial or json.loads(row["report"])["can_trial"]),
+            409,
+            "CONFIRM_TRIAL" if trial else "PATH_CHANGED",
+            "请重新检查当前接法，并由本次检查的操作人确认",
+        )
+        if confirmation == token:
+            confirmation = path
+        if trial:
+            # The claim, reservation and command are committed together. An
+            # idempotent retry replays the original result at the HTTP layer.
+            cx.execute(
+                """UPDATE device_check SET state='expired',invalid_reason='已用于试发，请重新检查',
+                version=version+1 WHERE device_check_id=?""",
+                (row["device_check_id"],),
+            )
+            emit(cx, "check.expired", row["device_check_id"], row["version"] + 1)
     require(
-        not data.confirmed_path or data.confirmed_path == profile["fingerprint"],
+        not confirmation or confirmation == path,
         409,
         "PATH_CHANGED",
         "接法、节点实例或设备启动状态已变，请重新检查",
     )
     require(
-        not profile["differences"] or data.confirmed_path == profile["fingerprint"],
+        not profile["differences"] or confirmation == path,
         409,
         "CONFIRM_PATH",
         "请核对差异后确认按当前接法继续",

@@ -15,10 +15,31 @@ test("设备身份、接法差异、只读检查与独立试发", async ({ page 
   await expect(page.locator(".boards h3").first()).toHaveText("窗边参考机");
   await button("建预设").click();
   await page.getByLabel("预设名称").fill("网口与双 USB");
+  await page.getByLabel("tx 预期板卡").selectOption("");
   await page.getByLabel("tx 预期接口").selectOption("ethernet");
   await page.getByLabel("B 预期接口").selectOption("usb");
   await button("保存预设").click();
   await expect(page.getByLabel("期望接法")).not.toHaveValue("");
+  const setup = page.locator(".checker .configure");
+  await setup.locator("summary").click();
+  const second = setup.getByRole("checkbox").last();
+  await second.uncheck();
+  await page.locator(".checker").getByRole("button", { name: "编辑" }).click();
+  await expect(page.getByLabel("tx 预期板卡")).toHaveValue("");
+  await expect(page.getByLabel("B 预期接口")).toHaveValue("usb");
+  const update = page.waitForRequest(
+    (req) => req.method() === "PUT" && req.url().includes("/wiring/"),
+  );
+  await button("保存预设").click();
+  const rules = (await update).postDataJSON().rules;
+  expect(rules.find((r) => r.role === "tx")).toEqual({
+    role: "tx",
+    path: "ethernet",
+  });
+  expect(rules.find((r) => r.role === "B").path).toBe("usb");
+  await expect(page.locator(".checker .edit")).toHaveCount(0);
+  await second.check();
+  await setup.locator("summary").click();
   await button("只读检查").click();
   await expect(page.locator(".checker .report")).toContainText("未试发");
   await expect(button("试发自检")).toBeDisabled();

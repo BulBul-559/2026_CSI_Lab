@@ -1,8 +1,6 @@
 """Read-only radio assessment and explicitly authorized, isolated trial sessions."""
 
 import json
-import os
-import shutil
 from typing import Literal
 
 from fastapi import APIRouter, Request
@@ -11,12 +9,11 @@ from pydantic import Field
 from . import control, wiring
 from .capacity import WIRED_TARGET, cache_duration_ms
 from .http import Change, Label, Problem, command, find, read, require
-from .inventory import directory
+from .inventory import status
 from .store import emit, encode, now, one, rows, uid
 from .trial import TARGET
 
 router = APIRouter()
-FRESH = 15 * 60 * 1000
 
 
 class Check(control.Open):
@@ -68,23 +65,8 @@ def assess(cx, store, data):
             add(role, "fail", "缓存空间无法完成试发")
         else:
             add(role, "pass", f"{d['port']} · 固件 {info['firmware']} · CSI4")
-    try:
-        free = shutil.disk_usage(store.root).free
-        floor = (
-            profile["target_count"] * len(profile["config"]["rx"]) * 1024 + 1024 * 1024
-        )
-        writable = os.access(store.root / "objects", os.W_OK) and os.access(
-            store.root / "staging", os.W_OK
-        )
-        add(
-            "Hub 存储",
-            "pass" if writable and free >= floor else "fail",
-            f"可用 {free // 1048576} MiB"
-            if writable and free >= floor
-            else "请检查写入权限与剩余空间",
-        )
-    except OSError:
-        add("Hub 存储", "fail", "无法核对存储空间")
+    ready, reason = control.storage_status(store, profile)
+    add("Hub 存储", "pass" if ready else "fail", reason)
     add("试发与回读", "skipped", "未试发")
     return {
         "items": items,
@@ -100,28 +82,24 @@ def view(cx, store, key):
     report = json.loads(row.pop("report"))
     data = Check.model_validate_json(row.pop("request"))
     if row["state"] in ("passed", "checked"):
-        why = None
-        if now() - row["finished_at"] > FRESH:
-            why = "超过 15 分钟，请重新检查"
-        elif one(
-            cx,
-            "SELECT 1 FROM session WHERE fault IS NOT NULL AND ended_at>?",
-            row["finished_at"],
-        ):
-            why = "后续会话异常，请重新检查"
-        else:
+        why = wiring.expired(cx, row["finished_at"])
+        if not why:
             try:
                 current = control.preset(
                     cx, data, store.epoch, default_target=data.target_count
                 )
-                if current["fingerprint"] != row["fingerprint"]:
+                if current["fingerprint"] != report["profile"]["fingerprint"]:
                     why = "接法、配置、实例或板端启动状态已变"
             except Problem as exc:
                 why = exc.error["message"]
         if why:
             row.update(state="expired", invalid_reason=why)
             report["can_trial"] = False
-    if row["state"] != "checked" or control.current(cx):
+    if (
+        row["state"] != "checked"
+        or control.current(cx)
+        or one(cx, "SELECT 1 FROM device_check WHERE state='recovering'")
+    ):
         report["can_trial"] = False
     return {**row, **report}
 
@@ -147,13 +125,9 @@ def create(request: Request, data: Check):
             if any(i["state"] == "fail" for i in report["items"])
             else "checked"
         )
+        if data.kind == "inspect" and fingerprint:
+            fingerprint = wiring.inspection_key(key, who, fingerprint)
         if data.kind == "trial":
-            require(
-                data.confirm_trial and data.confirm_trial == fingerprint,
-                409,
-                "CONFIRM_TRIAL",
-                "请核对最新检查结果并单独确认试发范围",
-            )
             require(
                 report["can_trial"],
                 409,
@@ -161,7 +135,6 @@ def create(request: Request, data: Check):
                 "请先解决占用、能力或存储问题",
                 items=report["items"],
             )
-            wiring.confirm(profile, data)
             sid = control.reserve(cx, who, store.epoch, data, profile, trial=True)
             state = "preparing"
             report["items"][-1].update(state="running", reason="准备并核对所有接收端")
@@ -214,12 +187,21 @@ def recover_released(cx, epoch):
         expected = {
             b["info"]["physical_id"] for b in report["profile"]["devices"].values()
         }
-        idle = {
-            b["info"]["physical_id"]
-            for n in directory(cx, epoch)
+        inventory = status(cx, epoch)
+        fresh = {
+            n["node_id"]
+            for n in inventory["nodes"]
             if n["online"] and (n["scanned_at"] or 0) > row["finished_at"]
-            for b in n["devices"]
-            if b.get("info") and b["info"]["idle"] and not b.get("identity_conflict")
+        }
+        idle = {
+            link["info"]["physical_id"]
+            for board in inventory["devices"]
+            if board["state"] != "conflict"
+            for link in board["links"]
+            if link["node_id"] in fresh
+            and link["state"] != "offline"
+            and not link["protocol_issue"]
+            and link["info"]["idle"]
         }
         if expected <= idle:
             save(

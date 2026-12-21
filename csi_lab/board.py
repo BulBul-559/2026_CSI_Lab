@@ -1,7 +1,7 @@
 """CSI4 adapter. All port operations run on one thread, no autonomous re-arming."""
 
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 
 from serial.tools import list_ports
 
@@ -9,7 +9,7 @@ from modes import Lab
 from radio import open_port
 from transport import ETH, Burst, Ethernet, wire_row
 
-from .board_info import parse_info, query, verify_identity
+from .board_info import query, verify_identity
 from .capacity import CACHE_TARGET, cache_duration_ms
 from .readout import Reader, transfer_stats
 
@@ -153,6 +153,46 @@ class Driver:
             raise ValueError("配置应答不匹配")
         return st
 
+    def open_idle(self, mine):
+        # A failed probe must only close handles. Driver.close() also sends
+        # STOP / HOME, so publish the Lab to the driver only after all checks.
+        lab = Lab()
+        lab.gen = self.c["gen"]
+
+        def check(board, bridge):
+            fid = board["firmware_id"]
+            info = query(lab, bridge, fid)
+            verify_identity(board, info)
+            if not info["idle"]:
+                raise ValueError(f"板卡 {fid} 仍有操作，请等待空闲后重新检查")
+
+        with ExitStack() as cleanup:
+            cleanup.callback(lab.close)
+            for d in mine.values():
+                i = d["firmware_id"]
+                if d["path"] in ("air", "cache"):
+                    continue
+                if d["path"] == "ethernet":
+                    port = Ethernet()
+                else:
+                    if not any(
+                        port.device == d["port"]
+                        and port.serial_number == d["hardware_id"]
+                        for port in list_ports.comports()
+                    ):
+                        raise ValueError("USB 序列号或端口发生变化")
+                    port = open_port(d["port"], 921600 if i == 2 else 4000000)
+                    port.timeout = 0.01
+                lab.ports[i] = port
+                lab.buf[i] = bytearray()
+                lab.crc[i] = 0
+                check(d, i)
+            for d in mine.values():
+                if d["path"] in ("cache", "air"):
+                    check(d, self.tx if d["path"] == "cache" else self.bridge)
+            cleanup.pop_all()
+        return lab
+
     def configure(self, p, observation=False):
         self.close()
         self.tele = {}
@@ -191,34 +231,10 @@ class Driver:
             "gen": p["frame_epoch"],
             "cache": cache,
         }
-        self.lab = Lab()
-        self.lab.gen = self.c["gen"]
+        self.lab = self.open_idle(mine)
         self.line = "CFG {src} {ch} {mode} {force} {period} {gen}".format(**self.c)
-        for d in mine.values():
-            i = d["firmware_id"]
-            if d["path"] in ("air", "cache"):
-                continue
-            if d["path"] == "ethernet":
-                port = Ethernet()
-            else:
-                if not any(
-                    port.device == d["port"] and port.serial_number == d["hardware_id"]
-                    for port in list_ports.comports()
-                ):
-                    raise ValueError("USB 序列号或端口发生变化")
-                port = open_port(d["port"], 921600 if i == 2 else 4000000)
-                port.timeout = 0.01
-            self.lab.ports[i] = port
-            self.lab.buf[i] = bytearray()
-            self.lab.crc[i] = 0
-            _, extra = self.cmd(i, "INFO")
-            verify_identity(d, parse_info(extra, i))
+        for i in self.lab.ports:
             self.cmd(i, "HOME")
-        for d in mine.values():
-            if d["path"] in ("cache", "air"):
-                bridge = self.tx if d["path"] == "cache" else self.bridge
-                i = d["firmware_id"]
-                verify_identity(d, query(self.lab, bridge, i))
         if cache:
             time.sleep(0.45)
             self.burst = Burst(self.c, self.cmd, self.lab.ports[src])

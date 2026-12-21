@@ -250,11 +250,19 @@ function check(trial = false) {
     });
 }
 function edit() {
-  name.value = wired.value?.name || "";
-  rules.value = roles.value.map((item) => ({
-    ...item,
-    ...wired.value?.rules.find((r) => r.role === item.role),
-  }));
+  const preset = wired.value;
+  name.value = preset?.name || "";
+  // Empty fields in an existing preset are wildcards, even when an actual
+  // board fills the role today. Keep rules for currently absent roles too.
+  if (preset) {
+    const saved = new Map(preset.rules.map((rule) => [rule.role, rule]));
+    const all = new Set([...roles.value.map((r) => r.role), ...saved.keys()]);
+    rules.value = [...all].map((role) => ({
+      role,
+      device_id: "",
+      ...saved.get(role),
+    }));
+  } else rules.value = roles.value.map((item) => ({ ...item }));
   editing.value = true;
 }
 function save(asNew: boolean) {
