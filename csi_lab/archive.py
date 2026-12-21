@@ -207,6 +207,17 @@ def finish(store, context, item_id, data: End):
                 **ack(row),
             )
             cx.execute("INSERT INTO item_end VALUES(?,?,?)", (item_id, summary, now()))
+            if data.end_reason == "receiver_failed" and not row["intent"]:
+                # A receiver can lose its USB port between commands, even
+                # before the transmitter is released. Stop the other nodes now.
+                progress(
+                    cx,
+                    row["run_id"],
+                    {"recording", "draining"},
+                    "draining",
+                    intent="interrupted",
+                    failure="接收节点读取失败，请检查供电和接线后重新核验",
+                )
             tracing.lane(cx, item_id)
             return ack(lane(cx, item_id, context))
     raise Problem(409, "CHUNK_CONFLICT", "末批摘要冲突")

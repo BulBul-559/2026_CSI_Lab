@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import __version__
-from .board import SERIALS, Driver, scan_links
+from .board import SERIALS, Driver, PartialReadError, scan_links
 from .board_info import enrich
 from .capacity import RANGE_PROTOCOL
 from .frames import Frame, pack
@@ -313,6 +313,7 @@ class Agent:
         self.allowed = None
         self.revoked = set()
         self.drained_run = None
+        self.read_failure = None
         self.trial = None
         self.showing = None
         self.preview = None
@@ -374,6 +375,27 @@ class Agent:
         self.upload = None
         self.active_run = None
         self.session = None
+
+    def read_session(self):
+        try:
+            return self.driver.read()
+        except (OSError, ValueError, RuntimeError) as exc:
+            if not self.upload or not self.upload.paths or not self.alive():
+                raise
+            # A broken port cannot process the next trigger or drain. Stop local
+            # radios before waiting for the final short block to reach the Hub.
+            self.read_failure = self.active_run
+            self.driver.close()
+            deadline = time.monotonic() + 4
+            try:
+                if isinstance(exc, PartialReadError):
+                    self.upload.append(exc.rows)
+                self.upload.end(
+                    {}, "receiver_failed", lambda: time.monotonic() < deadline
+                )
+            finally:
+                self.close()
+            return {}
 
     def process(self, c, deadline):
         if c["type"] == "void":
@@ -482,19 +504,17 @@ class Agent:
                     summary = self.driver.drain(c, self.upload.append, active)
                 except InterruptedError:
                     raise
-                except (RuntimeError, OSError, ValueError):
-                    if (
-                        isinstance(self.driver, Driver)
-                        and self.driver.burst
-                        and kind == "drain"
-                        and active()
-                    ):
+                except (RuntimeError, OSError, ValueError) as exc:
+                    if active():
                         # Retain even the last short contiguous prefix. A failing
                         # end reason prevents publication as a complete capture.
-                        totals = self.driver.transfer.get("lanes", {})
+                        totals = getattr(self.driver, "transfer", {}).get("lanes", {})
+                        self.driver.close()
+                        if isinstance(exc, PartialReadError):
+                            self.upload.append(exc.rows)
                         self.upload.end(
                             {r: {"cache_count": v["total"]} for r, v in totals.items()},
-                            "readout_failed",
+                            "readout_failed" if kind == "drain" else "cancelled",
                             active,
                         )
                     raise
@@ -536,8 +556,23 @@ class Agent:
     def perform(self, c, deadline):
         if c["command_no"] != self.last + 1:
             raise Rejected("命令乱序")
+        if (
+            self.read_failure
+            and c["run_id"] == self.read_failure
+            and c["type"] in ("trigger", "drain")
+        ):
+            # The failed end marker revokes outstanding trigger/drain commands.
+            # Acknowledge only the ensuing abort, without claiming cleanup.
+            self.last = c["command_no"]
+            return
         data = {**self.peer, "command_no": c["command_no"], "ok": True}
         try:
+            if (
+                self.read_failure
+                and c["run_id"] == self.read_failure
+                and c["type"] == "abort"
+            ):
+                raise Rejected("接收节点读取失败，请检查供电和接线后重新核验")
             data["evidence"] = self.process(c, deadline)
         except Exception as exc:  # noqa: BLE001 - driver errors must stop radios and fail the command
             if (
@@ -601,7 +636,7 @@ class Agent:
                         )
                     except queue.Empty:
                         if self.session:
-                            rows = self.driver.read()
+                            rows = self.read_session()
                             if self.trial:
                                 self.trial.append(rows)
                             if self.upload:

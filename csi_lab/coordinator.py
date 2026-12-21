@@ -99,6 +99,32 @@ def step(cx, s, r, elapsed):
         if cmd["result"]:
             result = json.loads(cmd["result"])
             if not result["ok"]:
+                if (
+                    cmd["type"] == "drain"
+                    and state == "draining"
+                    and not r["intent"]
+                    and any(
+                        c["type"] == "drain" and c["state"] == "queued"
+                        for c in commands
+                    )
+                ):
+                    # Another worker may still be collecting its last block.
+                    # Interrupt it via the normal bounded abort on the next tick.
+                    progress(
+                        cx,
+                        key,
+                        {"draining"},
+                        "draining",
+                        intent="interrupted",
+                        failure=result.get("error") or "DRAIN_FAILED",
+                    )
+                    return None
+                if cmd["type"] in ("drain", "abort") and any(
+                    c["type"] == "abort" and c["state"] == "queued" for c in commands
+                ):
+                    # Keep checking deadlines, and let healthy peers stop and
+                    # send their buffered records before sealing the package.
+                    continue
                 return fault(cx, s, r, result.get("error") or "COMMAND_FAILED")
     if s["state"] == "stopping":
         if complete(commands, "stop"):

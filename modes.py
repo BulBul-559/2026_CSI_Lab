@@ -28,8 +28,12 @@ class Lab:
         self.buf={}
         self.crc={}
     def close(self):
-        for p in self.ports.values():
-            p.close()
+        for i, p in self.ports.items():
+            try:
+                p.close()
+            except Exception as exc:
+                # A removed USB handle must not prevent peer cleanup or upload.
+                print(f"Board {i} close failed: {exc}", file=sys.stderr)
         self.ports.clear()
     def cmd(self,i,cmd):
         self.extra=b''

@@ -2,8 +2,9 @@
 
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
+import pytest
 from fastapi.testclient import TestClient
 from test_hub import headers
 from test_hub import hub as hub_fixture
@@ -19,6 +20,9 @@ hub = hub_fixture
 
 class Fake:
     bridge = None
+
+    def set_inventory(self, boards):
+        self.inventory = boards
 
     def configure(self, p, observation):
         self.p = p
@@ -205,11 +209,12 @@ def test_cache_ready(monkeypatch):
     assert coordinator.cache_ready(commands, 100, 10000)
 
 
-def test_agent(hub):
-    gate = threading.Event()
-    _, plans = create_plans(hub)
+@contextmanager
+def two_nodes(hub, drivers):
     with ExitStack() as stack:
-        for name, ids in [("PC-A", [0, 2]), ("MiniHost", [1])]:
+        for (name, ids), driver in zip(
+            [("PC-A", [0, 2]), ("MiniHost", [1])], drivers, strict=True
+        ):
             c = stack.enter_context(
                 TestClient(
                     node_app(hub.app.state.store), base_url="https://localhost/node/v1/"
@@ -242,15 +247,37 @@ def test_agent(hub):
                 }
                 for i in ids
             ]
-            agent = Agent(call, cred["node_id"], boards, Generator(gate))
+            agent = Agent(
+                call,
+                cred["node_id"],
+                boards,
+                driver,
+                scanner=lambda bs=boards: {"devices": bs},
+                describe=lambda scan: None,
+            )
             thread = threading.Thread(target=agent.run)
             thread.start()
             stack.callback(thread.join, 4)
             stack.callback(agent.exit.set)
         for _ in range(50):
-            if sum(x["online"] for x in checked(hub.get("nodes"))["items"]) == 2:
+            if (
+                sum(
+                    bool(x["online"] and x.get("scanned_at"))
+                    for x in checked(hub.get("inventory"))["nodes"]
+                )
+                == 2
+            ):
                 break
             time.sleep(0.1)
+        else:
+            raise TimeoutError("two Agents not ready")
+        yield
+
+
+def test_agent(hub):
+    gate = threading.Event()
+    _, plans = create_plans(hub)
+    with two_nodes(hub, [Generator(gate), Generator(gate)]):
         package = cycle(hub, plans[0], False)[0]
         assert package["status"] == "accepted"
         trace = checked(hub.get(f"runs/{package['run_id']}/trace"))
@@ -269,3 +296,133 @@ def test_agent(hub):
             a = node["transfer"]
             assert a["trace_id"] == trace["trace_id"]
             assert a["upload_peak"] and a["acks"] and a["upload_bytes"] > 0
+
+
+@pytest.mark.parametrize("stage", ["read", "drain"])
+def test_wired_loss_keeps_last_block_and_requires_new_visit(hub, stage):
+    from test_joint import begin, post, save, selection, six, wait_review
+
+    gate = threading.Event()
+    first_lane = threading.Event()
+    failures = []
+    transmissions = []
+
+    class Wire(Generator):
+        def configure(self, p, observation):
+            self.gate.clear()
+            return super().configure(p, observation)
+
+        def transmit(self, n):
+            transmissions.append(self.p["frame_epoch"])
+            super().transmit(n)
+
+        def read(self):
+            if (
+                self.sent
+                and not failures
+                and "B" in self.p["assigned_roles"]
+                and stage == "read"
+            ):
+                assert first_lane.wait(3)
+                failures.append(stage)
+                raise OSError("模拟 B 接收口断开")
+            rows = super().read()
+            if rows.get("A"):
+                first_lane.set()
+            if rows.get("B") and stage == "read" and not failures:
+                rows["B"] = rows["B"][:7]
+            return rows
+
+        def drain(self, c, append, alive):
+            if c["type"] == "abort":
+                # Give the failing peer time to return its negative ACK.
+                time.sleep(0.4)
+                assert alive()
+            elif (
+                stage == "drain"
+                and "A" in self.p["assigned_roles"]
+                and len(transmissions) == 1
+            ):
+                # A is still draining when B fails. Its records must survive
+                # whether the Hub has already delivered the drain command or not.
+                time.sleep(0.8)
+                alive()
+            elif "B" in self.p["assigned_roles"] and stage == "drain" and not failures:
+                failures.append(stage)
+                append(
+                    {
+                        "B": [
+                            Frame(
+                                100,
+                                100,
+                                1000000,
+                                0,
+                                None,
+                                4,
+                                1,
+                                0,
+                                0,
+                                -37,
+                                None,
+                                b"\x01\x09" * 245,
+                            ).wire()
+                        ]
+                    }
+                )
+                raise OSError("模拟 B 末批断开")
+            return {}
+
+        def release_trial(self, p):
+            self.close()
+
+    with two_nodes(hub, [Wire(gate), Wire(gate)]):
+        base, scope = six(hub, points=1, n=1)
+        path = save(hub, base, scope)
+        token = begin(hub, path, checked(hub.get(path)))
+        q = wait_for(hub, path, {"faulted"})
+        line = q["visits"][0]["lines"][0]
+        assert failures == [stage] and len(transmissions) == 1
+        assert q["accepted"] == q["pending"] == 0 and line["state"] == "failed"
+        assert post(hub, path + "/lease", {"token": token}).status_code == 409
+        run = checked(hub.get("runs/" + line["run_id"]))
+        assert run["state"] == "interrupted" and run["status"] == "incomplete", run
+        a, b = run["items"]
+        assert a["record_count"] == 100 and a["end_received"], run
+        assert b["end_received"] and b["missing_reason"] == (
+            "receiver_failed" if stage == "read" else "readout_failed"
+        )
+        raw = checked(hub.get("items/" + b["item_id"] + "/frames?limit=200"))
+        assert [r["source_index"] for r in raw["items"]] == list(
+            range(7 if stage == "read" else 101)
+        )
+        assert all(
+            row["wire"][:2] == [i, i * 10000] for i, row in enumerate(raw["items"])
+        )
+        incomplete = "packages/" + run["package_id"]
+        revision = checked(hub.get(incomplete))["version"]
+        decision = {
+            "decision": "accepted",
+            "reason": "模拟误收",
+            "evidence": {lane["item_id"]: "已查看" for lane in (a, b)},
+        }
+        denied = post(hub, incomplete + "/reviews", decision, revision)
+        assert denied.status_code == 409, denied.text
+        assert checked(hub.get(incomplete))["status"] == "incomplete"
+        assert checked(hub.post(base + "/preview", json=scope))["groups"] == 1
+        retry = begin(hub, path, q)
+        review = wait_review(hub, path, retry)
+        fresh = review["visits"][0]["lines"][0]
+        assert fresh["attempts"] == 2 and fresh["package_id"] != run["package_id"]
+        assert len(set(transmissions)) == 2
+        checked(
+            post(
+                hub,
+                path + "/reviews",
+                selection(hub, review["visits"][0], retry),
+                review["version"],
+            )
+        )
+        assert checked(hub.get(path))["state"] == "completed"
+        assert (
+            checked(hub.get("packages/" + run["package_id"]))["status"] == "incomplete"
+        )

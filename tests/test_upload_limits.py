@@ -41,6 +41,51 @@ def new_upload(call, executor, alive=lambda: True):
     )
 
 
+def test_failed_listener_rejects_already_queued_transmission():
+    calls = []
+
+    def call(path, data, headers=None, method="POST"):
+        if path.endswith("/end"):
+            assert calls[0] == "stop" and data["record_count"] == 0
+            calls.append(data["end_reason"])
+            return {"sealed": True}
+        assert path == "commands/abort/ack" and not data["ok"]
+        calls.append("negative ack")
+
+    def unplug():
+        raise OSError("接收板已断开")
+
+    driver = SimpleNamespace(
+        read=unplug,
+        close=lambda: calls.append("stop"),
+        transmit=lambda n: calls.append("transmit"),
+    )
+    agent = Agent(call, "pc", [], driver)
+    agent.session = agent.allowed = "s"
+    agent.active_run = "r"
+    agent.expires = time.monotonic() + 15
+    agent.upload = new_upload(call, None, agent.alive)
+    assert agent.read_session() == {}
+    assert agent.session is None and agent.upload is None
+    for i, kind in enumerate(("trigger", "drain", "abort"), 1):
+        agent.perform(
+            {
+                **command(),
+                "command_no": i,
+                "type": kind,
+                "command_id": kind,
+                "stage": "transmit",
+            },
+            agent.expires,
+        )
+    assert agent.last == 3
+    assert [value for value in calls if value != "stop"] == [
+        "receiver_failed",
+        "receiver_failed",
+        "negative ack",
+    ]
+
+
 def test_slow_commit_stops_waiting_and_cancels_backlog_on_disconnect():
     entered, release, online = threading.Event(), threading.Event(), threading.Event()
     online.set()
@@ -246,3 +291,54 @@ def test_live_preview_preserves_cursor_over_backpressure_and_recovers(monkeypatc
     clock.now += 0.3
     preview.append({"A": list(range(48, 68))})
     assert shown[-1]["first"] == 39 and shown[-1]["frames"] == list(range(38, 68))
+
+
+def test_second_usb_loss_preserves_consumed_rows(monkeypatch):
+    from csi_lab.board import Driver
+
+    calls = []
+
+    def read(port, raw):
+        if port == 2:
+            raise OSError("USB B disconnected")
+        return [1, 2, 3]
+
+    monkeypatch.setattr("csi_lab.board.wire_row", lambda f: f)
+    driver = SimpleNamespace(
+        lab=SimpleNamespace(read=read),
+        rx={"A": 1, "B": 2},
+        renew=lambda: None,
+        close=lambda: calls.append("stop"),
+    )
+    driver.read = lambda: Driver.read(driver)
+    agent = Agent(None, "pc", [], driver)
+    agent.session = agent.allowed = "s"
+    agent.active_run = "r"
+    agent.expires = time.monotonic() + 15
+    agent.upload = SimpleNamespace(
+        paths={"A": "a", "B": "b"},
+        close=lambda: None,
+        append=calls.append,
+        end=lambda summary, reason, alive: calls.append(reason),
+    )
+    assert agent.read_session() == {}
+    assert calls[:3] == ["stop", {"A": [1, 2, 3]}, "receiver_failed"]
+    assert calls.count({"A": [1, 2, 3]}) == 1
+
+
+def test_broken_port_close_does_not_skip_peer(capsys):
+    from modes import Lab
+
+    closed = []
+
+    def broken():
+        raise OSError("unplugged")
+
+    lab = Lab()
+    lab.ports = {
+        0: SimpleNamespace(close=broken),
+        1: SimpleNamespace(close=lambda: closed.append(1)),
+    }
+    lab.close()
+    assert not lab.ports and closed == [1]
+    assert "unplugged" in capsys.readouterr().err

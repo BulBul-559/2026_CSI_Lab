@@ -114,6 +114,14 @@ def scan_links(args):
     return {"devices": links, "ethernet": eth}
 
 
+class PartialReadError(OSError):
+    """Complete rows consumed before another USB lane failed."""
+
+    def __init__(self, rows, error):
+        super().__init__(str(error))
+        self.rows = rows
+
+
 class Driver:
     def __init__(self, inventory):
         self.set_inventory(inventory)
@@ -368,9 +376,15 @@ class Driver:
         if not self.lab:
             return {}
         self.renew()
-        return {
-            r: [wire_row(f) for f in self.lab.read(i, True)] for r, i in self.rx.items()
-        }
+        rows = {}
+        try:
+            for role, port in self.rx.items():
+                rows[role] = [wire_row(f) for f in self.lab.read(port, True)]
+        except (OSError, ValueError, RuntimeError) as exc:
+            if not any(rows.values()):
+                raise
+            raise PartialReadError(rows, exc) from exc
+        return rows
 
     def halt(self):
         if not self.lab:
