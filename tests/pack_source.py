@@ -39,6 +39,7 @@ FIXED = {
     "Start-Lab.ps1",
     "Start-Node.ps1",
     "Update-MiniHostAgent.ps1",
+    "Rollback-MiniHostAgent.ps1",
     "index.html",
     "multi.html",
     "station.html",
