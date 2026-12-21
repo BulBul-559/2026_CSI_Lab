@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .board import Driver, scan_links
+from .board_info import enrich
 from .frames import Frame, pack
 
 
@@ -434,6 +435,9 @@ class Agent:
                                     latest["devices"], bool(request_id)
                                 )
                                 latest["refresh_id"] = request_id
+                            if info.get("board_info") == 1 and not self.allowed:
+                                enrich(latest)
+                                latest["trial_protocol"] = 1
                             self.driver.set_inventory(latest["devices"])
                             self.scan = latest
                             next_scan = time.monotonic() + 2

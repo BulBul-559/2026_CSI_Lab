@@ -7,7 +7,7 @@ from typing import Literal
 from fastapi import APIRouter, Request
 
 from .http import Body, Change, Label, command, find, match, read, require
-from .inventory import LEASE, bind_paths, owners
+from .inventory import LEASE, bind_paths, owners, stable_links
 from .plans import detail_task, editable
 from .radio import Capture, Devices, Option, normalize
 from .recording import active_run, run_info
@@ -84,10 +84,29 @@ def preset(cx, data, epoch):
         }
         target = 1
     radio, mapping = bind_paths(cx, owners(cx, epoch), planned, requested, target)
+    for role, b in mapping.items():
+        info = b.get("info")
+        if info:
+            require(
+                ("5" if radio["channel"] == 157 else "2.4") in info["bands"]
+                and radio["mode_id"] in info["modes"],
+                409,
+                "UNSUPPORTED_PHY",
+                f"{role} 不支持目标频段或制式",
+            )
+            if b["path"] == "cache" and info["slots"] is not None:
+                require(
+                    info["slots"] >= target,
+                    409,
+                    "CACHE_UNAVAILABLE",
+                    f"{role} 缓存容量不足，请降低目标或使用 USB",
+                )
     return {
         "config": radio,
         "devices": mapping,
-        "config_hash": digest(encode([radio, mapping])),
+        "config_hash": digest(
+            encode([radio, stable_links(list(mapping.values())), target])
+        ),
         "target_count": target,
     }
 

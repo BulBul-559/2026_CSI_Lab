@@ -5,12 +5,53 @@ from copy import deepcopy
 
 from .capacity import CACHE_TARGET, WIRED_TARGET
 from .http import find, require
-from .store import now, rows
+from .store import emit, now, one, rows
 
 LEASE = 6000
 FRESH = 60000
 BEAT_TTL = 6000
 PATH = {"usb": "USB", "ethernet": "RJ45", "cache": "无线缓存", "air": "无线控制"}
+
+
+def stable_links(boards):
+    """An increasing uptime is not a new connection."""
+    result = deepcopy(boards)
+    for board in result:
+        if board.get("info"):
+            board["info"].pop("uptime_ms", None)
+    return result
+
+
+def register_identities(cx, boards):
+    """Pin only unambiguous INFO, never a COM address or a fallback route."""
+    for d in rows(cx, "SELECT * FROM device WHERE physical_id IS NULL"):
+        identities = {
+            b["info"]["physical_id"]
+            for b in boards
+            if b["firmware_id"] == d["firmware_id"] and b.get("info")
+        }
+        if len(identities) != 1:
+            continue
+        physical = identities.pop()
+        if any(
+            b.get("info")
+            and b["info"]["physical_id"] == physical
+            and b["firmware_id"] != d["firmware_id"]
+            for b in boards
+        ):
+            continue
+        if cx.execute(
+            "UPDATE OR IGNORE device SET physical_id=?,version=version+1 WHERE device_id=? AND physical_id IS NULL",
+            (physical, d["device_id"]),
+        ).rowcount:
+            emit(cx, "device.identified", d["device_id"], d["version"] + 1)
+
+
+def conflicting(dev, links):
+    identities = {b["info"]["physical_id"] for b in links if b.get("info")}
+    if dev["physical_id"]:
+        identities.add(dev["physical_id"])
+    return len(identities) > 1 or any(b.get("identity_conflict") for b in links)
 
 
 def fallback(board):
@@ -20,6 +61,10 @@ def fallback(board):
 
 
 def directory(cx, epoch):
+    pinned = {
+        d["physical_id"]: d["firmware_id"]
+        for d in rows(cx, "SELECT * FROM device WHERE physical_id IS NOT NULL")
+    }
     items = rows(
         cx,
         """SELECT node_id,name,node_instance_id,version,capabilities,
@@ -35,7 +80,16 @@ def directory(cx, epoch):
             and n["last_seen_at"] > cutoff
         )
         n["devices"] = caps.get("devices", [])
+        n["route_revision"] = caps.get("route_revision", 0)
+        for b in n["devices"]:
+            if (
+                b.get("info")
+                and pinned.get(b["info"]["physical_id"], b["firmware_id"])
+                != b["firmware_id"]
+            ):
+                b["identity_conflict"] = True
         n["driver"] = caps.get("driver")
+        n["trial_protocol"] = caps.get("trial_protocol")
         n["telemetry"] = caps.get("telemetry", {})
         n["scanned_at"] = caps.get("scanned_at")
         n["ethernet"] = caps.get("ethernet")
@@ -121,6 +175,18 @@ def status(cx, epoch):
     }
     devices = rows(cx, "SELECT * FROM device ORDER BY firmware_id")
     for dev in devices:
+        dev["last_success"] = one(
+            cx,
+            """SELECT max(r.updated_at) AS at FROM run r JOIN session_device d USING(session_id)
+            WHERE d.device_id=? AND r.state='completed'""",
+            dev["device_id"],
+        )["at"]
+        dev["last_fault"] = one(
+            cx,
+            """SELECT s.ended_at AS at,s.fault FROM session s JOIN session_device d USING(session_id)
+            WHERE d.device_id=? AND s.fault IS NOT NULL ORDER BY s.ended_at DESC LIMIT 1""",
+            dev["device_id"],
+        )
         links = dev["links"] = []
         for n in nodes:
             if n["revoked_at"]:
@@ -163,7 +229,10 @@ def status(cx, epoch):
         active = [l for l in links if l["available"]]
         if not active:
             dev["state"] = "offline"
-        elif len({l["node_id"] for l in active if not fallback(l)}) > 1:
+        elif (
+            conflicting(dev, active)
+            or len({l["node_id"] for l in active if not fallback(l)}) > 1
+        ):
             dev["state"] = "conflict"
         else:
             dev["state"] = next(
@@ -171,7 +240,24 @@ def status(cx, epoch):
                 for s in ("verified", "detected", "unverified", "offline")
                 if any(l["state"] == s for l in active)
             )
+    bindings = rows(
+        cx,
+        """SELECT s.session_id,s.state,s.task_id,s.generation,r.state AS run_state,d.role,d.mapping
+        FROM session s JOIN session_device d USING(session_id)
+        LEFT JOIN run r ON r.session_id=s.session_id AND r.state IN ('settling','arming','recording','draining','finalizing')
+        WHERE s.state IN ('configuring','ready','stopping')""",
+    )
     return {
+        "binding": (
+            {
+                **{
+                    k: v for k, v in bindings[0].items() if k not in ("role", "mapping")
+                },
+                "devices": {r["role"]: json.loads(r["mapping"]) for r in bindings},
+            }
+            if bindings
+            else None
+        ),
         "nodes": nodes,
         "devices": devices,
         "at": stamp,
@@ -323,6 +409,13 @@ def resolve(cx, inventory, spec, preferred_nodes=()):
     )
     names = sorted({n["name"] for n, _ in options})
     require(
+        not conflicting(dev, [b for _, b in options]),
+        409,
+        "DEVICE_CONFLICT",
+        f"{label} 物理标识与台账冲突，请核对板卡",
+        device=label,
+    )
+    require(
         len({n["node_id"] for n, b in options if not fallback(b)}) <= 1,
         409,
         "DEVICE_CONFLICT",
@@ -347,6 +440,21 @@ def resolve(cx, inventory, spec, preferred_nodes=()):
         path=path,
     )
     n, b = hits[0]
+    info = b.get("info")
+    if info:
+        require(
+            path in info["paths"] and 1 in info["protocols"],
+            409,
+            "BAD_PROTOCOL",
+            f"{label} 不支持当前路径或回传协议",
+        )
+    if dev["physical_id"] and n["trial_protocol"]:
+        require(
+            info,
+            409,
+            "IDENTITY_UNKNOWN",
+            f"{label} 未能核对已登记的物理标识，请重新检测",
+        )
     require(
         not dev["hardware_id"] or dev["hardware_id"] == b["hardware_id"],
         409,
@@ -356,6 +464,8 @@ def resolve(cx, inventory, spec, preferred_nodes=()):
     )
     return {
         **b,
+        "route_revision": n["route_revision"],
+        "trial_protocol": n["trial_protocol"],
         "device_id": dev["device_id"],
         "node_id": n["node_id"],
         "node_instance_id": n["node_instance_id"],

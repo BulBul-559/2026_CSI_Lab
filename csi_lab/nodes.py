@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from . import archive, control, live
 from .frames import MAX_BYTES
 from .http import Body, Change, Label, Problem, command, find, match, read, require
-from .inventory import directory, remember, status
+from .inventory import directory, register_identities, remember, stable_links, status
 from .store import digest, emit, encode, now, one, uid
 
 router = APIRouter()
@@ -27,7 +27,24 @@ class Pair(Body):
     protocol: Literal[1]
 
 
+class BoardInfo(Body):
+    physical_id: str = Field(pattern="^[0-9a-f]{12}$")
+    firmware: Label
+    build_id: Label
+    built_at: Label | None
+    boot_id: Label
+    uptime_ms: int = Field(ge=0)
+    reset_reason: int = Field(ge=0)
+    psram_bytes: int = Field(ge=0)
+    slots: int | None = Field(ge=0)
+    protocols: list[int] = Field(max_length=8)
+    bands: list[Literal["2.4", "5"]] = Field(max_length=2)
+    modes: list[int] = Field(max_length=18)
+    paths: list[Literal["usb", "ethernet", "cache", "air"]] = Field(max_length=4)
+
+
 class Board(Body):
+    info: BoardInfo | None = None
     firmware_id: int = Field(ge=0, le=2)
     hardware_id: Label
     port: Label
@@ -65,6 +82,7 @@ class Presence(Body):
 
 
 class Scan(Body):
+    trial_protocol: Literal[1] | None = None
     presence: list[Presence] | None = Field(default=None, max_length=3)
     refresh_id: Label | None = None
     # S31 USB + Ethernet, a wired C5 bridge, a wireless C5 in either role.
@@ -257,6 +275,7 @@ def hello(request: Request, data: Hello):
             "hub_epoch": store.epoch,
             "accept_scan": True,
             "accept_presence": True,
+            "board_info": 1,
             "heartbeat_ms": 1000,
             "lease_ms": LEASE,
             "protocol": 1,
@@ -284,7 +303,10 @@ def exchange(request: Request, data: Ping):
                 "扫描报告内设备路径或物理标识重复",
             )
             latest = [b.model_dump() for b in boards]
-            if latest != caps["devices"]:
+            register_identities(cx, latest)
+            caps["trial_protocol"] = data.scan.trial_protocol
+            if stable_links(latest) != stable_links(caps["devices"]):
+                caps["route_revision"] = caps.get("route_revision", 0) + 1
                 caps.pop("checks", None)
                 caps.pop("presence", None)
             if data.scan.presence is not None:

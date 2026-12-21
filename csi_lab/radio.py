@@ -8,8 +8,8 @@ from pydantic import Field
 from modes import MODES, choices, expected
 
 from .capacity import CACHE_TARGET, WIRED_TARGET
-from .http import Body, Label, read, require
-from .store import now, rows, uid
+from .http import Body, Change, Label, command, find, match, read, require
+from .store import now, one, rows, uid
 
 router = APIRouter()
 CHANNELS = (1, 6, 11, 157)
@@ -125,7 +125,49 @@ def normalize(cx, devices, option, capture):
 @router.get("/devices")
 def list_devices(request: Request):
     with read(request) as (cx, _):
-        return {"items": rows(cx, "SELECT * FROM device ORDER BY firmware_id")}
+        items = rows(cx, "SELECT * FROM device ORDER BY firmware_id")
+        for d in items:
+            d["label"] = d["alias"] or d["label"]
+        return {"items": items}
+
+
+class Rename(Body):
+    alias: Label | None
+    physical_id: Label
+
+
+@router.patch("/devices/{key}")
+def rename(request: Request, key: str, data: Rename):
+    def apply(cx, who):
+        d = find(cx, "device", key)
+        match(request, d)
+        require(
+            d["physical_id"] == data.physical_id,
+            409,
+            "DEVICE_CHANGED",
+            "请先核对板端物理标识",
+        )
+        if data.alias:
+            require(
+                len(data.alias) <= 32
+                and not one(
+                    cx,
+                    "SELECT 1 FROM device WHERE device_id<>? AND (label=? OR alias=?)",
+                    key,
+                    data.alias,
+                    data.alias,
+                ),
+                422,
+                "BAD_ALIAS",
+                "请使用不同的设备别名，最多 32 个字符",
+            )
+        cx.execute(
+            "UPDATE device SET alias=?,version=version+1 WHERE device_id=?",
+            (data.alias, key),
+        )
+        return Change("device.renamed", key, find(cx, "device", key))
+
+    return command(request, data, apply)
 
 
 @router.get("/capabilities")

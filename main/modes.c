@@ -132,7 +132,11 @@ static void command(char *line){
     esp_err_t rc=ESP_OK;
     static char out[1250];
     out[0]=0;
-    if(sscanf(line,"PRES %d %u",&src,&epoch)==2){
+    if(!strcmp(line,"INFO")){
+        describe_board(out);
+    }else if(sscanf(line,"WHO %d %u",&src,&epoch)==2){
+        rc=query_board(src,epoch,out);
+    }else if(sscanf(line,"PRES %d %u",&src,&epoch)==2){
         rc=presence(src,epoch,out);
     }else if(sscanf(line,"ARM %d %d %d %d %d %u",&src,&ch,&mode,&force,&interval,&epoch)==6){
         rc=cache_control(src,(control_t){0,3,epoch,(unsigned)ch|((unsigned)force<<8),mode,interval},out);
@@ -159,7 +163,7 @@ static void command(char *line){
     }else if(sscanf(line,"RUN %u",&ms)==1&&ready&&source==id&&ms>0&&ms<=5000){
         until=(uint32_t)esp_timer_get_time()+ms*1000;
     }else if(!strcmp(line,"STOP"))until=0;
-    else if(strcmp(line,"INFO"))rc=ESP_ERR_INVALID_ARG;
+    else rc=ESP_ERR_INVALID_ARG;
     uint8_t primary=0;wifi_second_chan_t sec=0;
     esp_wifi_get_channel(&primary,&sec);
     int offset=strlen(out);

@@ -9,6 +9,7 @@ from modes import Lab
 from radio import open_port
 from transport import ETH, Burst, Ethernet, wire_row
 
+from .board_info import parse_info, query, verify_identity
 from .capacity import CACHE_TARGET, cache_duration_ms
 
 SERIALS = {"68B1A67CFFBCF0118841157148E9DE0F": 2, "5C94142152": 0, "5C94141790": 1}
@@ -207,8 +208,13 @@ class Driver:
             self.lab.ports[i] = port
             self.lab.buf[i] = bytearray()
             self.lab.crc[i] = 0
-            self.cmd(i, "INFO")
+            _, extra = self.cmd(i, "INFO")
+            verify_identity(d, parse_info(extra, i))
             self.cmd(i, "HOME")
+        for d in mine.values():
+            if d["path"] in ("cache", "air") and d.get("info"):
+                bridge = self.tx if d["path"] == "cache" else self.bridge
+                verify_identity(d, query(self.lab, bridge, d["firmware_id"]))
         if cache:
             time.sleep(0.45)
             self.burst = Burst(self.c, self.cmd)
