@@ -7,12 +7,17 @@ const lines = computed(() => movement(props.points, props.previous));
 function angle(dx: number, dy: number) {
   return (Math.atan2(-dx, dy) * 180) / Math.PI;
 }
+function roleName(role: string) {
+  return role === "tx" ? "Tx" : "Rx " + role;
+}
 </script>
 <template>
   <section class="guide" aria-label="移动指引">
     <div class="flow">
       <h3 class="row">
-        <Navigation />{{ previous ? "从上次确认位置出发" : "按计划摆位" }}
+        <Navigation />{{
+          lines.some((m) => m.before) ? "从上次确认位置出发" : "按计划摆位"
+        }}
       </h3>
       <span class="grow" /><small>X 北 · Y 东 · Z 上　单位 m</small>
     </div>
@@ -21,7 +26,7 @@ function angle(dx: number, dy: number) {
         v-for="m in lines"
         :key="m.p.role"
         class="target"
-        :class="{ moving: m.steps.length }"
+        :class="{ moving: m.moving }"
       >
         <svg v-if="m.steps.length" viewBox="0 0 106 106" aria-hidden="true">
           <path
@@ -44,17 +49,23 @@ function angle(dx: number, dy: number) {
           <text x="53" y="104">{{ m.p.code }}</text>
         </svg>
         <div>
-          <strong
-            >{{ m.p.role === "tx" ? "Tx" : "Rx " + m.p.role }} ·
-            {{ m.p.code }}</strong
-          >
+          <strong>{{ roleName(m.p.role) }} · {{ m.p.code }}</strong>
+          <small v-if="m.p.label">{{ m.p.label }}</small>
+          <b v-if="m.before && m.before.role !== m.p.role">
+            {{ roleName(m.before.role) }} → {{ roleName(m.p.role) }}
+          </b>
           <b v-if="m.before">{{ m.text }}</b>
-          <small v-if="m.before && m.steps.length"
+          <small v-if="m.before && m.moving"
             >{{ m.before.measured ? "上站实测" : "上站确认计划" }}
             {{ m.before.code }} · {{ m.before.xyz_m.join(" / ") }}</small
           >
           <span>目标 {{ m.p.xyz_m.join(" / ") }}</span>
           <small v-if="m.before">{{ m.note }}</small>
+          <small v-if="m.fromDirection">上站朝向 {{ m.fromDirection }}</small>
+          <small v-if="m.targetDirection"
+            >目标朝向 {{ m.targetDirection }}</small
+          >
+          <small v-else-if="!m.before">朝向待现场核对</small>
         </div>
       </div>
     </div>

@@ -25,7 +25,12 @@ import {
   type Visit,
   type Line,
 } from "./joint";
-import type { Group, Decision, Run } from "./useFieldConsole";
+import {
+  useFieldHandoff,
+  type Group,
+  type Decision,
+  type Run,
+} from "./useFieldConsole";
 import Quality, { type Report } from "./Quality.vue";
 import CaptureReview from "./CaptureReview.vue";
 import CaptureProgress from "./CaptureProgress.vue";
@@ -50,9 +55,6 @@ const lostConnection = () => {
   placed.value = previous.value = undefined;
   clearInspection();
 };
-function invalidate() {
-  if (document.hidden) lostConnection();
-}
 type Check = {
   visit_id: string;
   can_start: boolean;
@@ -253,8 +255,12 @@ async function tick() {
     if (alive) timer = window.setTimeout(tick, q.value?.held ? 800 : 2500);
   }
 }
+useFieldHandoff(lostConnection, () => {
+  // A new operator cannot renew, pause or review under the previous token.
+  mine.value = false;
+  reset();
+});
 onMounted(async () => {
-  document.addEventListener("visibilitychange", invalidate);
   try {
     await refresh(true);
   } catch (e) {
@@ -263,7 +269,6 @@ onMounted(async () => {
   if (alive) void tick();
 });
 onUnmounted(() => {
-  document.removeEventListener("visibilitychange", invalidate);
   alive = false;
   sequence++;
   clearTimeout(timer);

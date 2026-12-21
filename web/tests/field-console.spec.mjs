@@ -6,6 +6,7 @@ async function publish(
   total = 24,
   multi = false,
   settleMs = multi ? 0 : 2500,
+  referenceOrientations = [],
 ) {
   const send = async (path, data, version, method = "POST") => {
     const res = await page.request.fetch("/api/v1/" + path, {
@@ -99,9 +100,13 @@ async function publish(
     "PUT",
   );
   const args = {
-    stations: rx.items.slice(1).map((p) => ({
+    stations: rx.items.slice(1).map((p, i) => ({
       rx: [
-        { role: "A", location_id: rx.items[0].location_id },
+        {
+          role: "A",
+          location_id: rx.items[0].location_id,
+          orientation: referenceOrientations[i],
+        },
         { role: "B", location_id: p.location_id },
       ],
     })),
@@ -122,13 +127,145 @@ async function publish(
   }
   const { plan_version_id } = tasks[0];
   const stops = (await get("plans/" + plan_version_id + "/stations")).items;
-  async function queue() {
-    const scope = { task_ids: tasks.map((t) => t.task_id) };
+  async function queue(options = {}) {
+    const scope = { task_ids: tasks.map((t) => t.task_id), ...options };
     const { preview_hash } = await send(id + "/queues/preview", scope);
     return send(id + "/queues", { scope, preview_hash });
   }
-  return { stops, name: project.name, plan_version_id, send, queue };
+  return { stops, name: project.name, plan_version_id, send, queue, tasks };
 }
+
+test("轮询间离线和操作人交接均不能沿用前一次到位确认", async ({ page }) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  const { stops, send, queue } = await publish(page, 1);
+  const next = "接班-" + randomUUID().slice(0, 8);
+  await send("operators", { display_name: next });
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const person = page.locator("button.person");
+  const switchTo = async (name) => {
+    await person.click();
+    await page.getByLabel("当前身份").selectOption({ label: name });
+    await expect(person).toHaveText(name);
+    await page.locator(".dialog .row").first().getByRole("button").click();
+  };
+  const interrupt = () =>
+    page.evaluate(() => {
+      window.dispatchEvent(new Event("offline"));
+      window.dispatchEvent(new Event("online"));
+    });
+  const starts = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /\/(runs|start)$/.test(r.url()))
+      starts.push(r.url());
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/#station/" + stops[0].station_id);
+  await button("简洁").click();
+  const first = (await person.innerText()).trim();
+  await button("连接任务设备").click();
+  await page.getByText("实测位置与备注", { exact: true }).click();
+  const position = page.getByLabel("B 实测位置");
+  await position.fill("1.25 1 1");
+  const arrived = page.getByLabel("收发设备已到位", { exact: false });
+  await arrived.check();
+  await interrupt();
+  await expect(arrived).not.toBeChecked();
+  await expect(position).toHaveValue("1.25 1 1");
+  await arrived.check();
+  await switchTo(next);
+  await expect(arrived).not.toBeChecked();
+  await expect(position).toHaveValue("");
+  await expect(button("开始录制")).toBeDisabled();
+  await button("停止会话").click();
+  await expect(page.locator(".stationPanel")).toContainText("设备已停发");
+
+  const { queue_id } = await queue();
+  await page.goto("/#queue/" + queue_id);
+  await page.locator(".placements summary").click();
+  const measured = page.getByLabel("填写实测位置").last();
+  await measured.check();
+  await page.getByLabel("B X", { exact: true }).fill("1.25");
+  const inspect = button("核验本站设备");
+  const checked = page.getByLabel("已核对全部收发位置");
+  await inspect.click();
+  await checked.check();
+  await interrupt();
+  await expect(checked).toHaveCount(0);
+  await expect(measured).toBeChecked();
+  await inspect.click();
+  await checked.check();
+  await switchTo(first);
+  await expect(checked).toHaveCount(0);
+  await expect(measured).not.toBeChecked();
+  await expect(inspect).toBeEnabled();
+  await inspect.click();
+  await expect(button("确认并开始本站")).toBeDisabled();
+  expect(starts).toEqual([]);
+});
+
+test("跨配置移动同时标出反向位移、原地转向与纯升降", async ({ page }) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(60000);
+  const { stops, tasks, queue } = await publish(page, 2, true, 0, [
+    { forward: [1, 0, 0] },
+    { forward: [0, -1, 0] },
+  ]);
+  const other = await page.request.get(
+    "/api/v1/plans/" + tasks[1].plan_version_id + "/stations",
+  );
+  const second = (await other.json()).items[1];
+  const { queue_id } = await queue({
+    order: "task",
+    station_ids: [stops[0].station_id, second.station_id],
+  });
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const starts = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST" && r.url().endsWith("/start"))
+      starts.push(r.url());
+  });
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.goto("/#queue/" + queue_id);
+  await button("简洁").click();
+  const guide = page.getByLabel("移动指引");
+  const card = (device) => guide.locator(".target").filter({ hasText: device });
+  await expect(card("Rx A")).toContainText("目标朝向 forward (1, 0, 0)");
+  await expect(page.locator(".configuration")).toContainText("CH 11");
+  await button("现场设置").click();
+  await page.getByLabel("通过后切站").check();
+  await button("现场设置").click();
+  await page.locator(".placements summary").click();
+  await page.getByLabel("填写实测位置").first().check();
+  await page.getByLabel("tx Z", { exact: true }).fill("1.40");
+  await page.getByLabel("填写实测位置").last().check();
+  await page.getByLabel("B X", { exact: true }).fill("2");
+  await page.getByLabel("B Y", { exact: true }).fill("3");
+  await button("核验本站设备").click();
+  await page.getByLabel("已核对全部收发位置").check();
+  await button("确认并开始本站").click();
+  await expect(button("整组通过")).toBeEnabled({ timeout: 25000 });
+  await button("整组通过").click();
+  await expect(page.locator(".configuration")).toContainText("CH 6");
+  await expect(guide.locator(".moving")).toHaveCount(3);
+  await expect(card("Tx")).toContainText("上站实测 T01");
+  await expect(card("Tx")).toContainText("降低 0.40 m");
+  await expect(card("Rx A")).toContainText("原地调整朝向");
+  await expect(card("Rx A")).toContainText("上站朝向 forward (1, 0, 0)");
+  await expect(card("Rx A")).toContainText("目标朝向 forward (0, -1, 0)");
+  await expect(card("Rx B")).toContainText("向南 1.00 m · 向西 1.00 m");
+  await expect(card("Rx B")).toContainText("请核对朝向");
+  await expect(card("Rx B")).toContainText("目标 1 / 2 / 1");
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+  await button("核验本站设备").click();
+  await expect(button("确认并开始本站")).toBeDisabled();
+  await page.reload();
+  await expect(guide).toContainText("按计划摆位");
+  await expect(guide).not.toContainText("上站");
+  await expect(card("Rx A")).toContainText("目标朝向 forward (0, -1, 0)");
+  expect(starts).toHaveLength(1);
+});
 
 test("弱网、后台与实测位置变化撤销未提交的到位确认", async ({ page }) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
@@ -261,12 +398,17 @@ test("弱网恢复后自动重取同一版本的待复核详情", async ({ page 
   expect(calls).toEqual(["start", "reviews"]);
 });
 
-test("第二端只读查看联合队列和试发，不代续期或接管复核", async ({ page }) => {
+test("第二端只读查看联合队列和试发，不代续期或接管复核", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
   test.setTimeout(60000);
   const { stops, queue } = await publish(page, 1, false, 6000);
   const { queue_id } = await queue();
-  const observer = await page.context().newPage();
+  // A second terminal has its own client cookie and its own local preferences.
+  const observer = await browser.newPage({ baseURL });
   const control = [];
   observer.on("request", (r) => {
     if (
@@ -279,12 +421,24 @@ test("第二端只读查看联合队列和试发，不代续期或接管复核",
   await expect(
     observer.getByRole("button", { name: "连接任务设备" }),
   ).toBeVisible();
+  const clientId = async (p) =>
+    (await (await p.request.get("/api/v1/access/me")).json()).client_id;
+  const ownerId = await clientId(page);
+  const observerId = await clientId(observer);
+  expect(ownerId).toBeTruthy();
+  expect(observerId).toBeTruthy();
+  expect(observerId).not.toBe(ownerId);
   await page.bringToFront();
   await page.goto("/#queue/" + queue_id);
   const button = (name) => page.getByRole("button", { name, exact: true });
   await button("核验本站设备").click();
   await page.getByLabel("已核对全部收发位置").check();
+  const started = page.waitForResponse(
+    "**/api/v1/queues/" + queue_id + "/start",
+  );
   await button("确认并开始本站").click();
+  expect((await started).status()).toBe(202);
+  await observer.bringToFront();
   await expect(
     observer.getByRole("link", { name: /查看队列进度/ }),
   ).toHaveAttribute("href", "#queue/" + queue_id, { timeout: 10000 });
@@ -300,6 +454,7 @@ test("第二端只读查看联合队列和试发，不代续期或接管复核",
   await expect(
     observer.getByRole("button", { name: "整组通过" }),
   ).toBeDisabled();
+  await page.bringToFront();
   await button("整组通过").click();
   await expect(page.getByText("队列已完成")).toBeVisible();
 
@@ -319,6 +474,7 @@ test("第二端只读查看联合队列和试发，不代续期或接管复核",
   await observer.route("**/api/v1/sessions/" + session.session_id, (r) =>
     r.fulfill({ json: { ...session, devices: {}, config: {} } }),
   );
+  await observer.bringToFront();
   await observer.goto("/#observe");
   await expect(observer.getByText(/正在试发自检/)).toBeVisible();
   await observer.waitForResponse("**/api/v1/snapshot");

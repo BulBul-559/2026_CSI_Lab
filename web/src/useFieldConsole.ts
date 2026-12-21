@@ -6,7 +6,7 @@ import {
   watch,
   type Ref,
 } from "vue";
-import { api, action, busy, error, type Site, type XYZ } from "./api";
+import { api, action, busy, error, who, type Site, type XYZ } from "./api";
 import { origin, type Origin, type Target } from "./movement";
 import type { Task, Stop, Device, Mode, Capabilities } from "./planning";
 import type { Report } from "./Quality.vue";
@@ -120,6 +120,32 @@ export type Decision = {
   evidence: Record<string, string>;
   reason: string;
 };
+
+// An offline/online cycle can finish between two successful Hub polls.
+// Keep drafts on brief interruptions, but never hand them to another operator.
+export function useFieldHandoff(invalidate: () => void, handoff: () => void) {
+  function background() {
+    if (document.hidden) invalidate();
+  }
+  onMounted(() => {
+    document.addEventListener("visibilitychange", background);
+    window.addEventListener("offline", invalidate);
+    window.addEventListener("pagehide", invalidate);
+  });
+  onBeforeUnmount(() => {
+    document.removeEventListener("visibilitychange", background);
+    window.removeEventListener("offline", invalidate);
+    window.removeEventListener("pagehide", invalidate);
+  });
+  watch(
+    [() => who.value?.client_id, () => who.value?.operator_id],
+    () => {
+      invalidate();
+      handoff();
+    },
+    { flush: "sync" },
+  );
+}
 
 export function useFieldConsole(stationId: Ref<string | undefined>) {
   const devices = ref<Device[]>([]),

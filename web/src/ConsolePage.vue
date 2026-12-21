@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, toRef, watch, onUnmounted } from "vue";
+import { computed, ref, shallowRef, toRef, watch } from "vue";
 import FieldSettings from "./FieldSettings.vue";
 import MoveGuide from "./MoveGuide.vue";
 import { fieldMode } from "./useFieldPrompts";
@@ -23,7 +23,7 @@ import {
 } from "lucide-vue-next";
 import { action, busy, api, backFromField } from "./api";
 import { outstanding, useQueueOptions } from "./stationQueue";
-import { labels, useFieldConsole } from "./useFieldConsole";
+import { labels, useFieldConsole, useFieldHandoff } from "./useFieldConsole";
 import type { MapStation, PlanCoverage, Progress } from "./mapModel";
 import Waves from "./Waves.vue";
 import Quality from "./Quality.vue";
@@ -84,15 +84,17 @@ const owned = computed(
   () => !!recorded.value && here.value?.run_id === recorded.value.id,
 );
 function forget() {
-  if (document.hidden || !online.value) {
-    arrival.value = false;
-    previous.value = undefined;
-    recorded.value = undefined;
-  }
+  arrival.value = false;
+  previous.value = undefined;
+  recorded.value = undefined;
 }
-document.addEventListener("visibilitychange", forget);
-onUnmounted(() => document.removeEventListener("visibilitychange", forget));
-watch(online, forget);
+useFieldHandoff(forget, () => {
+  actual.value = {};
+  note.value = "";
+});
+watch(online, (connected) => {
+  if (!connected) forget();
+});
 function proceed(next: MapStation) {
   const s = station.value,
     p = recorded.value;

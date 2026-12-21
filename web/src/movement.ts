@@ -2,6 +2,7 @@ import type { XYZ } from "./api";
 
 export type Target = {
   device_id: string;
+  label?: string;
   physical_id?: string | null;
   role: string;
   code: string;
@@ -45,11 +46,21 @@ function distance(n: number) {
 function axis(n: number, pos: string, neg: string) {
   return n === 0 ? "" : (n > 0 ? pos : neg) + " " + distance(n) + " m";
 }
-function sameOrientation(a: unknown, b: unknown) {
-  if (!a || !b) return "请核对朝向";
-  const normal = (o: object) =>
-    JSON.stringify(Object.entries(o).sort(([k], [l]) => k.localeCompare(l)));
-  return normal(a) === normal(b) ? "朝向不变" : "朝向有变，请核对";
+function orientation(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const axes = Object.entries(value).sort(([a], [b]) => a.localeCompare(b));
+  if (
+    !axes.length ||
+    axes.some(
+      ([, v]) =>
+        !Array.isArray(v) || v.length !== 3 || !v.every(Number.isFinite),
+    )
+  )
+    return;
+  return {
+    key: JSON.stringify(axes),
+    text: axes.map(([name, v]) => name + " (" + v.join(", ") + ")").join(" · "),
+  };
 }
 export function movement(points: Target[], previous?: Origin) {
   return points
@@ -61,18 +72,13 @@ export function movement(points: Target[], previous?: Origin) {
           (p.physical_id || null) === (v.physical_id || null) &&
           p.reference === v.reference,
       );
-      if (!before)
-        return {
-          p,
-          text: "按目标坐标摆位",
-          note: "请核对高度及朝向",
-          before,
-          dx: 0,
-          dy: 0,
-          steps: [] as string[],
-        };
+      const from = orientation(before?.orientation),
+        to = orientation(p.orientation);
+      const rotated = !!from && !!to && from.key !== to.key;
+      const heading =
+        !from || !to ? "请核对朝向" : rotated ? "朝向有变，请核对" : "朝向不变";
       const [dx, dy, dz] = p.xyz_m.map((n, i) => {
-        const delta = n - before.xyz_m[i];
+        const delta = before ? n - before.xyz_m[i] : 0;
         return Math.abs(delta) < 1e-9 ? 0 : delta;
       });
       const steps = [axis(dx, "向北", "向南"), axis(dy, "向东", "向西")].filter(
@@ -80,20 +86,28 @@ export function movement(points: Target[], previous?: Origin) {
       );
       const z =
         axis(dz, "升高", "降低") || "高度保持 " + p.xyz_m[2].toFixed(2) + " m";
-      const text = steps.length
-        ? steps.join(" · ")
-        : dz
-          ? "水平位置不变"
-          : "位置不变";
+      const text = !before
+        ? "按目标坐标摆位"
+        : steps.length
+          ? steps.join(" · ")
+          : dz
+            ? "水平位置不变"
+            : rotated
+              ? "原地调整朝向"
+              : "位置不变";
       return {
         p,
         text,
-        note: z + " · " + sameOrientation(before.orientation, p.orientation),
+        note: before ? z + " · " + heading : "请核对高度及朝向",
+        moving:
+          !!before && !!(dx || dy || dz || rotated || before.role !== p.role),
+        fromDirection: rotated ? from.text : undefined,
+        targetDirection: to?.text,
         before,
         dx,
         dy,
         steps,
       };
     })
-    .sort((a, b) => Number(!!b.steps.length) - Number(!!a.steps.length));
+    .sort((a, b) => Number(b.moving) - Number(a.moving));
 }
