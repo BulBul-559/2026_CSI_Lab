@@ -100,6 +100,15 @@ def test_single_phone_copy_is_separate_from_q01(hub, tmp_path):
     assert counts["simulated_links"] == 3 and "F01" in counts["scope"]
     assert counts["official_pairs"] == 100 and counts["items"] == 2
     assert "release_id" not in counts
+    assert "calibration" not in counts
+    calibrated = run(*args, phone_copy=copy, sha256=sha, check_template=True)
+    result = calibrated["calibration"]
+    assert result["official_complex_values"] == 48400
+    assert result["raw_frames"] >= 200
+    assert 0 < result["phase_comparisons"] <= 24200
+    assert result["max_phase_error_deg"] < 1e-4
+    with pytest.raises(ValueError, match="单点副本"):
+        run(*args, check_template=True)
     assert run(store.root) == before and copy.read_bytes() == blob
     rid = before["releases"][0]["release_id"]
     with pytest.raises(ValueError, match="次数"):

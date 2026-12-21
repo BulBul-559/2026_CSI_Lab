@@ -159,6 +159,93 @@ def test_offline_card_digest_and_legacy_coefficients(hub, tmp_path, monkeypatch)
     assert reader.read_slice(copy, legacy, request) == expected
 
 
+def test_offline_template_context(hub, tmp_path, monkeypatch):
+    """A valid rotation by itself does not identify the link it came from."""
+    b, path, _, token = start(hub, template=True)
+    release = publish(hub, path, token)
+    assert release["state"] == "ready"
+    original = hub.get("releases/" + release["release_id"] + "/file").content
+    monkeypatch.setattr(cal, "FILE", tmp_path / "missing.csv")
+    copy = tmp_path / "context.h5"
+    copy.write_bytes(original)
+    meta = reader.describe(copy, external=True)
+    gid = next(iter(meta["groups"]))
+    raw = reader.Slice(group_id=gid, signal="raw", ranges={"event": [0, 1]})
+    recorded = reader.read_slice(copy, meta, raw)
+    calibrated = reader.Slice(
+        group_id=gid,
+        signal="raw",
+        ranges={"event": [0, 1]},
+        processing={"template": True},
+    )
+    published = reader.Slice(group_id=gid, signal="processed")
+    for request in (calibrated, published):
+        assert reader.read_slice(copy, meta, request)["shape"][-1] == 242
+    for field in (
+        "radio",
+        "frequencies_hz",
+        "center_frequency_hz",
+        "firmware_id",
+        "channel",
+        "unsupported",
+        "recipe",
+        "enabled",
+        "package_id",
+    ):
+        copy.write_bytes(original)
+        with h5py.File(copy, "r+") as f:
+            g = f["groups/" + gid]
+            if field == "radio":
+                d = g["radio"]
+                d[()] = json.dumps(dict(json.loads(d[()]), phy="HT20"))
+            elif field == "frequencies_hz":
+                g["frequency/frequencies_hz"][0] += 500
+            elif field == "center_frequency_hz":
+                g["frequency/center_frequency_hz"][()] += 500
+            elif field == "recipe":
+                d = f["processing/recipe"]
+                recipe = json.loads(d[()])
+                recipe["processing"]["template"] = False
+                d[()] = json.dumps(recipe)
+            elif field == "enabled":
+                d = f["processing/calibration"]
+                d[()] = json.dumps(dict(json.loads(d[()]), enabled=False))
+            else:
+                d = f["packages/" + b.pid + "/manifest"]
+                manifest = json.loads(d[()])
+                if field == "firmware_id":
+                    tx = next(t for t in manifest["devices"] if t["role"] == "tx")
+                    tx["mapping"] = json.dumps(
+                        dict(json.loads(tx["mapping"]), firmware_id=0)
+                    )
+                elif field in ("channel", "unsupported"):
+                    session = manifest["session"]
+                    cfg = json.loads(session["config"])
+                    if field == "channel":
+                        cfg["channel"] = 4
+                    else:
+                        # Link and published group agree but are both outside HE20.
+                        cfg["phy"] = "unsupported"
+                        radio = g["radio"]
+                        radio[()] = json.dumps(
+                            dict(json.loads(radio[()]), phy=cfg["phy"])
+                        )
+                    session["config"] = json.dumps(cfg)
+                else:
+                    manifest["package_id"] = uid()
+                d[()] = json.dumps(manifest)
+        meta = reader.describe(copy, external=True)
+        # An uncorrected preview reports the file's own (possibly edited)
+        # frequency labels, but must never transform the recorded complex CSI.
+        uncorrected = reader.read_slice(copy, meta, raw)
+        for part in ("real", "imag", "valid_mask", "tone_mask"):
+            assert uncorrected[part] == recorded[part]
+        assert uncorrected["frequencies_hz"] == meta["groups"][gid]["frequencies_hz"]
+        for request in (calibrated, published):
+            with pytest.raises(Problem, match=field):
+                reader.read_slice(copy, meta, request)
+
+
 def test_changed_during_export(hub, monkeypatch):
     _, path, _, token = start(hub, template=True)
     write = hdf.write_package

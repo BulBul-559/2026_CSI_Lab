@@ -14,6 +14,7 @@ from . import calibration
 from . import processing as dsp
 from .hdf import CONTRACT, SCHEMA
 from .http import Body, Label, Problem, require
+from .matrix import radio_key
 
 SIM = ("sionna_measurement_sim_hdf5", "2.3.0")
 SIM_AXES = ["snapshot", "tx", "rx", "rx_ant", "tx_ant", "subcarrier"]
@@ -138,6 +139,37 @@ def calibration_info(processing):
             "template_digest",
         )
     return card, expected
+
+
+def check_template_link(g, package, pid, k, freq):
+    """Match the coefficient grid to both the captured link and the published axes."""
+    manifest = json.loads(doc(package, "manifest"))
+    check(manifest["package_id"] == pid, "package_id")
+    cfg = json.loads(manifest["session"]["config"])
+    radio = json.loads(doc(g, "radio"))
+    captured = radio_key(cfg)
+    check(isinstance(radio, dict), "radio")
+    for key in sorted(captured.keys() | radio.keys()):
+        check(
+            key in captured and key in radio and radio[key] == captured[key],
+            "radio/" + key,
+        )
+    tx = [json.loads(d["mapping"]) for d in manifest["devices"] if d["role"] == "tx"]
+    check(len(tx) == 1 and tx[0].get("firmware_id") == 2, "tx/firmware_id")
+    reason = calibration.mismatch(cfg, tx[0]["firmware_id"], k)
+    check(not reason, "radio · " + reason)
+    expected_k, expected_hz = dsp.axis(cfg)
+    check(np.array_equal(k, expected_k), "subcarrier_indices")
+    check(np.array_equal(freq, expected_hz), "frequencies_hz")
+    grid = child(g, "frequency")
+    for name, value in {
+        "center_frequency_hz": cfg["center_hz"],
+        "primary_hz": cfg["primary_hz"],
+        "bandwidth_hz": cfg["bandwidth_hz"],
+        "subcarrier_spacing_hz": expected_hz[1] - expected_hz[0],
+    }.items():
+        field = child(grid, name)
+        check(field.shape == () and field[()] == value, name)
 
 
 def embedded_correction(processing, pid, k):
@@ -391,11 +423,27 @@ def read_slice(path, meta, q):
             info["review"] = json.loads(doc(package, "review"))
             info["quality"] = json.loads(doc(child(f, "quality"), pid))
             info["raw_count"] = child(item, raw_field).shape[0]
+            # Never reapply compensation to published values. Validate their
+            # provenance as well as raw previews, leaving unprocessed CSI readable.
+            template = meta["recipe"].get("processing", {}).get("template", False)
+            card = meta.get("calibration")
+            if (raw and q.processing.template) or (not raw and (template or card)):
+                require(
+                    template is True,
+                    422,
+                    "BAD_TEMPLATE",
+                    "processing/recipe 未启用模板",
+                )
+                check(
+                    card is None or card.get("enabled") is True, "calibration/enabled"
+                )
+                check_template_link(g, package, pid, k, freq)
+                correction = embedded_correction(child(f, "processing"), pid, k)
+                if raw:
+                    factor = correction
             if raw:
                 samples = child(item, raw_field)
                 idx = (interval(q, "event", info["raw_count"]),)
-                if q.processing.template:
-                    factor = embedded_correction(child(f, "processing"), pid, k)
             else:
                 samples = at(g, "dataset/cfr")
                 idx = tuple(pos.values())

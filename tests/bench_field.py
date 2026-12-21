@@ -4,15 +4,16 @@ import argparse
 import hashlib
 import json
 import sqlite3
+import tempfile
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import h5py
 import numpy as np
 
-from csi_lab import analysis, frames, hdf, reader
+from csi_lab import analysis, calibration, frames, hdf, reader
 from csi_lab.http import Problem
 from csi_lab.matrix import radio_key
 from csi_lab.store import digest, encode, one, rows
@@ -445,7 +446,112 @@ def compare(store, cx, f, release, expected, points):
     return counts
 
 
-def phone_check(store, cx, qid, path, sha256):
+def template_check(store, cx, f):
+    """Re-export the verified selection to a temporary H5 under the same read transaction."""
+    snap = json.loads(f["manifest/descriptor"][()])
+    spec = snap["spec"]
+    spec["recipe"]["processing"]["template"] = True
+    snap["template_digest"] = hdf.template_digest(spec)
+    (gid,) = snap["groups"]
+    (cell,) = snap["groups"][gid]["cells"]
+    row, col = cell["row"], cell["column"]
+    source = f["groups/" + gid]
+    original = source["dataset/cfr"][row, col].astype(np.complex128)
+    check(original.shape == (TARGET, 2, 242), "单点双路维度不符")
+    # Reconstruct the negative rotation from degrees, independent of the
+    # exporter's complex coefficients and of the H5 reader.
+    k, deg = np.loadtxt(
+        calibration.FILE, delimiter=",", skiprows=1, usecols=(0, 2), unpack=True
+    )
+    check(
+        np.array_equal(source["frequency/subcarrier_indices"][:], k), "模板频点顺序不符"
+    )
+    factor = np.exp(-1j * np.deg2rad(deg))
+    rows_read = 0
+    with tempfile.TemporaryDirectory(prefix="csi-c01-") as folder:
+        path = Path(folder) / "verification.h5"
+        hdf.export(
+            SimpleNamespace(root=store.root, transaction=lambda: nullcontext(cx)),
+            path,
+            snap,
+            {
+                "completeness": "partial",
+                "note": "C01 单点核验",
+                "verification_only": 1,
+                "validation_hash": digest(encode(snap)),
+            },
+            lambda _: None,
+        )
+        meta = reader.describe(path, external=True)
+        check(
+            meta["calibration"]["sha256"] == snap["template_digest"], "模板摘要不一致"
+        )
+        output = np.empty_like(original)
+
+        def values(role, signal, axis, begin, end, enabled=False):
+            data = reader.read_slice(
+                path,
+                meta,
+                reader.Slice(
+                    group_id=gid,
+                    signal=signal,
+                    indices={"sample": row, "tx": col, "role": role},
+                    ranges={axis: [begin, end]},
+                    processing={"template": enabled},
+                ),
+            )
+            check(all(data["tone_mask"]), "校准副本存在无效值")
+            return (np.array(data["real"]) + 1j * np.array(data["imag"])).reshape(
+                end - begin, 242
+            )
+
+        for role in range(2):
+            output[:, role] = values(role, "processed", "snapshot", 0, TARGET)
+            item = json.loads(source["capture/sources"][row, col, role])["item"][
+                "item_id"
+            ]
+            samples = f[f"packages/{cell['package_id']}/items/{item}/cfr_raw"]
+            for start in range(0, len(samples), TARGET):
+                end = min(start + TARGET, len(samples))
+                z = samples[start:end]
+                check(
+                    np.array_equal(values(role, "raw", "event", start, end), z),
+                    "原始包被改变",
+                )
+                check(
+                    np.allclose(
+                        values(role, "raw", "event", start, end, True),
+                        z * factor,
+                        rtol=3e-7,
+                        atol=1e-6,
+                    ),
+                    "原始包模板预览与 CSV 不一致",
+                )
+                rows_read += len(z)
+    check(
+        np.allclose(output, original * factor, rtol=3e-7, atol=1e-6),
+        "正式窗口模板补偿不符",
+    )
+    inverse = output * factor.conj()
+    check(np.allclose(inverse, original, rtol=3e-7, atol=1e-6), "补偿不可逆")
+    before = original[:, 0] * original[:, 1].conj()
+    after = output[:, 0] * output[:, 1].conj()
+    valid = before != 0
+    check(valid.any() and (after[valid] != 0).all(), "无有效双路相位差")
+    drift = np.max(abs(np.angle(after[valid] * before[valid].conj(), deg=True)))
+    check(drift < 1e-4, "双路相位差改变")
+    return {
+        "template_sha256": snap["template_digest"],
+        "raw_frames": rows_read,
+        "official_complex_values": output.size,
+        "phase_comparisons": int(valid.sum()),
+        "max_phase_error_deg": float(drift),
+        "max_inverse_error": float(abs(inverse - original).max()),
+        "max_amplitude_error": float(abs(abs(output) - abs(original)).max()),
+    }
+
+
+def phone_check(store, cx, qid, path, sha256, check_template=False):
     expected, review = itinerary(cx, qid, 1, required=PHONE)
     (rec,) = expected.values()
     check(
@@ -459,6 +565,7 @@ def phone_check(store, cx, qid, path, sha256):
     check(meta["source_kind"] == "measurement", "需要实采格式的验收副本")
     with h5py.File(path, "r") as f:
         counts = compare(store, cx, f, None, expected, 1)
+        audit = template_check(store, cx, f) if check_template else None
     return dict(
         queue_id=qid,
         review=review,
@@ -467,10 +574,21 @@ def phone_check(store, cx, qid, path, sha256):
         scope="F01 单点链路副本，未核验正式发布或现场移动"
         + (" · 模拟板数据" if counts["simulated_links"] else ""),
         **counts,
+        **({"calibration": audit} if audit else {}),
     )
 
 
-def run(root, queue=None, release=None, *, points=17, phone_copy=None, sha256=None):
+def run(
+    root,
+    queue=None,
+    release=None,
+    *,
+    points=17,
+    phone_copy=None,
+    sha256=None,
+    check_template=False,
+):
+    check(not check_template or phone_copy is not None, "模板复验需要单点副本")
     phone = phone_copy is not None or sha256 is not None
     if phone:
         check(
@@ -488,7 +606,7 @@ def run(root, queue=None, release=None, *, points=17, phone_copy=None, sha256=No
             return options
         qid = identify(options["queues"], "queue_id", queue or "")
         if phone:
-            return phone_check(store, cx, qid, Path(phone_copy), sha256)
+            return phone_check(store, cx, qid, Path(phone_copy), sha256, check_template)
         rid = identify(options["releases"], "release_id", release or "")
         expected, review = itinerary(cx, qid, points)
         rel = one(
@@ -532,9 +650,22 @@ if __name__ == "__main__":
         "--phone-copy", type=Path, help="仅核对 F01 单点 CH11 HE SU 验收副本"
     )
     parser.add_argument("--sha256", help="独立记录的单点副本 SHA-256")
+    parser.add_argument(
+        "--check-template",
+        action="store_true",
+        help="在临时 H5 上核对 COM13 单点补偿与双路相位差",
+    )
     args = parser.parse_args()
     if args.list:
-        if any((args.queue, args.release, args.phone_copy, args.sha256)):
+        if any(
+            (
+                args.queue,
+                args.release,
+                args.phone_copy,
+                args.sha256,
+                args.check_template,
+            )
+        ):
             parser.error("--list 不能与核对参数混用")
     elif not args.queue or not (args.release or args.phone_copy):
         parser.error(
@@ -549,6 +680,7 @@ if __name__ == "__main__":
                     args.release,
                     phone_copy=args.phone_copy,
                     sha256=args.sha256,
+                    check_template=args.check_template,
                 ),
                 indent=2,
                 ensure_ascii=False,
