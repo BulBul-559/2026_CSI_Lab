@@ -374,6 +374,7 @@ function revise() {
       :station-id="focused"
       :revision="revision"
       planning
+      :selection-locked="busy"
       @select="selectOnMap"
       :queue="filtered ? sequence : undefined"
       @transmitter="txCode = $event"
@@ -390,6 +391,7 @@ function revise() {
         type="button"
         class="outline"
         :class="{ on: focused === v.station_id }"
+        :disabled="busy"
         :aria-pressed="focused === v.station_id"
         :title="'在地图上查看第 ' + v.ordinal + ' 站'"
         @click="focused = v.station_id"

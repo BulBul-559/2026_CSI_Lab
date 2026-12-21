@@ -98,12 +98,34 @@ test("3D map follows the current job, visit order and selected station", async (
   );
   await pick("预检所选任务");
   await pick("生成 1 个任务草稿");
-  await pick("发布此计划");
   const map = page.locator(".stationMap");
+  const stationTwo = page.getByRole("button", { name: "#2", exact: true });
+  // Hold the response while the draft map is still visible. A selection
+  // made on that instance would disappear when the new task version mounts.
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/publish-plan", async (route) => {
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  });
+  try {
+    await pick("发布此计划");
+    await expect(map.locator(".mapNav")).toContainText("B Rx999");
+    await expect(stationTwo).toBeDisabled();
+    await expect(map.getByTitle("查看后一站")).toBeDisabled();
+  } finally {
+    release();
+  }
+  await expect(
+    page.getByRole("button", { name: "开始现场采集", exact: true }),
+  ).toBeEnabled();
   await expect(map.locator(".viewport[aria-busy=false] canvas")).toBeVisible();
   await expect(map.locator(".hint")).toHaveCount(0);
   await expect(map.locator(".mapNav")).toContainText("B Rx999");
-  await pick("#2");
+  await stationTwo.click();
   await expect(map.locator(".mapNav")).toContainText("B Rx1000");
   await map.getByRole("button", { name: "俯视" }).click();
   const target = await map
@@ -129,7 +151,7 @@ test("3D map follows the current job, visit order and selected station", async (
   await expect(page.locator(".visit.focused")).toContainText("Rx1029");
   await page.locator(".visit.focused").getByText("进入采集").click();
   await expect(map.locator(".summary")).toContainText("#31 · 未采样");
-  await page.getByText("实测位置与备注", {exact:true}).click();
+  await page.getByText("实测位置与备注", { exact: true }).click();
   await page.getByLabel("B 实测位置").fill("2 3 1");
   await expect(
     map.locator(".mapLabel").filter({ hasText: "B · 实测" }),

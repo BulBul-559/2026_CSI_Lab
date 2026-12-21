@@ -37,6 +37,7 @@ const props = defineProps<{
   actual?: Record<string, string>;
   revision?: string | number;
   planning?: boolean;
+  selectionLocked?: boolean;
   queue?: MapStation[];
 }>();
 const emit = defineEmits<{
@@ -129,7 +130,7 @@ const after = computed(() =>
   sequence.value.find((s) => s.ordinal > (selected.value?.ordinal || 0)),
 );
 function jump(station: MapStation | undefined) {
-  if (!station) return;
+  if (!station || props.selectionLocked) return;
   if (props.planning) emit("select", station);
   else
     peek.value =
@@ -282,7 +283,7 @@ const path = computed(() => {
           type="button"
           class="icon"
           title="查看前一站"
-          :disabled="!before"
+          :disabled="selectionLocked || !before"
           @click="jump(before)"
         >
           <ChevronLeft />
@@ -296,7 +297,7 @@ const path = computed(() => {
           type="button"
           class="icon"
           title="查看后一站"
-          :disabled="!after"
+          :disabled="selectionLocked || !after"
           @click="jump(after)"
         >
           <ChevronRight />
