@@ -162,3 +162,31 @@ def test_uart_resume_after_incomplete_frame():
     assert list(exchange(port, "READ3", float("inf"), lambda: bool(port.data))) == [
         b"hi\x00z"
     ]
+
+
+def test_live_progress_uses_verified_counts_and_ignores_bad_telemetry():
+    from csi_lab.tracing import metrics
+
+    state = {
+        "protocol": "RANGE",
+        "lanes": {
+            "A": {"verified": 70, "total": 121, "retries": 2},
+            "B": {"verified": 50, "total": 119, "retries": 4},
+        },
+        "frozen_ns": 100_000_000,
+        "elapsed_ns": 1_100_000_000,
+    }
+    items = [{"role": "A"}, {"role": "B"}]
+    live = metrics(state, items)
+    assert (live["verified"], live["total"], live["fps"], live["eta_seconds"]) == (
+        120,
+        240,
+        120,
+        1,
+    )
+    assert live["lanes"]["A"]["fps"] == 70
+    state["elapsed_ns"] = 100_000_000
+    assert metrics(state, items)["eta_seconds"] is None
+    state["lanes"]["A"]["verified"] = 125
+    assert metrics(state, items) is None
+    assert metrics(None, items) is None

@@ -40,7 +40,18 @@ export type Run = {
   version: number;
   intent: string;
   package_id: string | null;
-  items: Pick<Item, "role" | "record_count">[];
+  items: (Pick<Item, "role" | "record_count"> & { end_received?: number })[];
+  transfer?: {
+    protocol: "PULL" | "BIN" | "RANGE";
+    total: number;
+    verified: number;
+    fps: number | null;
+    eta_seconds: number | null;
+    lanes: Record<
+      string,
+      { verified: number; total: number; retries: number; fps?: number }
+    >;
+  } | null;
 };
 type Session = {
   session_id: string;

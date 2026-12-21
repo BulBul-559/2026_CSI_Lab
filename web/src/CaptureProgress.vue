@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import { X } from "lucide-vue-next";
 import { busy } from "./api";
 import { labels, type Run } from "./useFieldConsole";
+import TransferProgress from "./TransferProgress.vue";
 
 const props = defineProps<{ run: Run; cached: string[] }>();
 const emit = defineEmits<{ cancel: [reason: string] }>();
@@ -14,6 +15,8 @@ const ratio = computed(() => {
   if (r.state === "settling" && r.settle_ms > 0)
     return Math.max(0, 1 - r.remaining_ms / r.settle_ms);
   if (
+    r.state === "draining" ||
+    r.state === "finalizing" ||
     r.state === "arming" ||
     (r.state === "recording" && props.cached.length && !r.matched)
   )
@@ -46,7 +49,7 @@ const ratio = computed(() => {
         <span v-if="run.count_unit === 'pair' && run.package_id"
           >已配对 {{ run.matched || 0 }} 对</span
         >
-        <span v-for="i in run.items" :key="i.role"
+        <span v-for="i in run.transfer ? [] : run.items" :key="i.role"
           >{{ i.role }} 路已入库 {{ i.record_count }} 包</span
         >
       </template>
@@ -69,7 +72,8 @@ const ratio = computed(() => {
         </div>
       </details>
     </div>
-    <progress aria-label="录制目标进度" :max="1" :value="ratio" />
+    <TransferProgress v-if="run.transfer" :run="run" />
+    <progress v-else aria-label="录制目标进度" :max="1" :value="ratio" />
     <small v-if="cached.length"
       >{{
         cached.join("、")

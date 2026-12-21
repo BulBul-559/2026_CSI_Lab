@@ -237,12 +237,17 @@ def run(hub, spec, opts, out):
     }
     rec = write(hub, url + "/runs", args, checked(hub.get(url))["version"])
     url = "runs/" + rec["run_id"]
-    result = wait(
-        hub,
-        url,
-        lambda v: v["state"] in ("completed", "failed", "cancelled", "interrupted"),
-        320,
-    )
+    out["progress"] = []
+
+    def poll_run(v):
+        live = v.get("transfer")
+        if live:
+            progress = out["progress"]
+            if not progress or progress[-1]["verified"] != live["verified"]:
+                progress.append(live)
+        return v["state"] in ("completed", "failed", "cancelled", "interrupted")
+
+    result = wait(hub, url, poll_run, 320)
     trace = out["trace"] = wait(
         hub,
         url + "/trace",
@@ -385,6 +390,8 @@ def main():
         help="最高允许协议，1 PULL、2 BIN、3 RANGE",
     )
     parser.add_argument("--window", type=int, choices=[1, 2, 4, 8, 16], default=16)
+    parser.add_argument("--series",help="本机实验分组，仅写入隔离报告")
+    parser.add_argument("--warmup",action="store_true",help="将该轮标记为预热")
     opts = parser.parse_args()
     if opts.visit and (
         opts.rx == "single"

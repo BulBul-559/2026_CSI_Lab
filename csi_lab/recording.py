@@ -80,9 +80,13 @@ def run_info(cx, key):
     run.update(package or {"package_id": None})
     run["items"] = rows(
         cx,
-        "SELECT item_id,role,record_count,chunk_count,missing_reason FROM item WHERE package_id=? ORDER BY role",
+        """SELECT i.item_id,i.role,i.record_count,i.chunk_count,i.missing_reason,
+        e.item_id IS NOT NULL AS end_received FROM item i LEFT JOIN item_end e USING(item_id)
+        WHERE i.package_id=? ORDER BY i.role""",
         run["package_id"],
     )
+    if trace and run["state"] in ("draining", "finalizing"):
+        run["transfer"] = tracing.transfer_progress(cx, run)
     return run
 
 

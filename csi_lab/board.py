@@ -423,7 +423,7 @@ class Driver:
                 summary[r] = {"cache_count": count}
         stats["frozen_ns"] = time.monotonic_ns() - begin
         stats["expected"] = sum(n for _, n in buffered.values())
-        tick = time.monotonic_ns() + 1_000_000_000
+        tick = time.monotonic_ns()
         if self.read_protocol > 1 and buffered:
             capacities = {
                 r: self.burst.status[str(i)]["capacity"]
@@ -474,7 +474,12 @@ class Driver:
                     stats["bridge"] = dict(zip(fields, map(int, values), strict=True))
             except (OSError, ValueError):
                 stats["bridge"] = None
-        self.tele.pop("transfer", None)
+        if buffered and p.get("trace_id"):
+            self.tele["transfer"] = {
+                **stats,
+                "trace_id": p["trace_id"],
+                "elapsed_ns": stats["readout_ns"],
+            }
         return summary
 
     def legacy_stream(self, buffered, alive, stats):
@@ -497,6 +502,7 @@ class Driver:
                 yield r, row
 
     def close(self):
+        self.tele.pop("transfer", None)
         if self.lab:
             with suppress(Exception):
                 self.halt()

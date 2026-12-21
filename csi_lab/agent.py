@@ -409,6 +409,21 @@ class Agent:
                 return self.alive() and time.monotonic() < deadline
 
             begin, cpu = time.monotonic_ns(), time.process_time_ns()
+            if isinstance(self.driver, Driver):
+
+                def pressure():
+                    # Do not queue another range behind a stalled disk. This
+                    # thread can wait without blocking heartbeat or revoke.
+                    while len(self.upload.pending) >= 32:
+                        if not active():
+                            raise TimeoutError("原始数据上传超时")
+                        if self.upload.pending[0].done():
+                            self.upload.collect(self.upload.pending.pop(0))
+                        else:
+                            time.sleep(0.01)
+                    return len(self.upload.pending) >= 8
+
+                self.driver.pressure = pressure
             try:
                 summary = self.driver.drain(c, self.upload.append, active)
             except InterruptedError:
@@ -416,6 +431,24 @@ class Agent:
                     raise
                 # The next abort command seals the prefix already uploaded.
                 return
+            except (RuntimeError, TimeoutError, ValueError):
+                if (
+                    isinstance(self.driver, Driver)
+                    and self.driver.burst
+                    and kind == "drain"
+                    and active()
+                ):
+                    # Retain even the last short contiguous prefix. A failing
+                    # end reason prevents publication as a complete capture.
+                    totals = self.driver.transfer.get("lanes", {})
+                    self.upload.end(
+                        {r: {"cache_count": v["total"]} for r, v in totals.items()},
+                        "readout_failed",
+                    )
+                raise
+            finally:
+                if isinstance(self.driver, Driver):
+                    self.driver.pressure = lambda: False
             self.upload.end(summary, "complete" if kind == "drain" else "cancelled")
             if p.get("trace_id"):
                 evidence["transfer"] = {
@@ -448,6 +481,17 @@ class Agent:
         try:
             data["evidence"] = self.process(c, deadline)
         except Exception as exc:  # noqa: BLE001 - driver errors must stop radios and fail the command
+            if (
+                c["type"] == "drain"
+                and c["payload"].get("trace_id")
+                and isinstance(self.driver, Driver)
+            ):
+                data["evidence"] = {
+                    "transfer": {
+                        "trace_id": c["payload"]["trace_id"],
+                        "driver": getattr(self.driver, "transfer", {}),
+                    }
+                }
             self.close()
             data.update(ok=False, error=str(exc)[:300])
         if c["type"] != "void" and not (

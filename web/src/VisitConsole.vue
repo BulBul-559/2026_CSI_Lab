@@ -27,6 +27,7 @@ import {
 import type { Group, Decision, Run } from "./useFieldConsole";
 import Quality, { type Report } from "./Quality.vue";
 import CaptureReview from "./CaptureReview.vue";
+import TransferProgress from "./TransferProgress.vue";
 import Waves from "./Waves.vue";
 const props = defineProps<{ queueId: string }>(),
   emit = defineEmits<{ exit: [] }>();
@@ -461,6 +462,12 @@ function groupStatus(l: Line) {
           </template>
         </template>
       </div>
+      <TransferProgress
+        v-if="
+          run?.transfer && visit.lines.some((l) => l.run_id === run?.run_id)
+        "
+        :run="run"
+      />
       <div class="configuration">
         <article
           v-for="(l, index) in visit.lines"

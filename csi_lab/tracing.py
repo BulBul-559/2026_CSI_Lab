@@ -106,3 +106,89 @@ def report(cx, key):
         else None
     )
     return result
+
+
+def transfer_progress(cx, run):
+    """Only use current-run counters from the node owning the cache bridge."""
+    current = one(
+        cx,
+        """SELECT n.capabilities,c.result FROM session_device d JOIN node n USING(node_id)
+          LEFT JOIN node_command c ON c.node_id=n.node_id AND c.run_id=? AND c.type='drain'
+          WHERE d.session_id=? AND d.path='cache' LIMIT 1""",
+        run["run_id"],
+        run["session_id"],
+    )
+    if not current:
+        return None
+    ack = json.loads(current["result"] or "{}").get("evidence", {}).get("transfer")
+    if isinstance(ack, dict) and ack.get("trace_id") == run["trace_id"]:
+        info = ack.get("driver") or {}
+    else:
+        info = (
+            json.loads(current["capabilities"] or "{}")
+            .get("telemetry", {})
+            .get("transfer")
+        )
+        if not isinstance(info, dict) or info.get("trace_id") != run["trace_id"]:
+            return None
+    return metrics(info, run["items"])
+
+
+def metrics(info, items):
+    roles = {i["role"] for i in items}
+    if not isinstance(info, dict) or info.get("protocol") not in (
+        "BIN",
+        "PULL",
+        "RANGE",
+    ):
+        return None
+    lanes = info.get("lanes")
+    if not lanes or not isinstance(lanes, dict) or not lanes.keys() <= roles:
+        return None
+    verified = total = 0
+    clean = {}
+    for r, lane in lanes.items():
+        if not isinstance(lane, dict) or any(
+            type(lane.get(k)) is not int for k in ("total", "verified", "retries")
+        ):
+            return None
+        if not (
+            0 <= lane["verified"] <= lane["total"] <= 65534 and lane["retries"] >= 0
+        ):
+            return None
+        verified += lane["verified"]
+        total += lane["total"]
+        clean[r] = {k: lane[k] for k in ("total", "verified", "retries")}
+    elapsed = info.get("elapsed_ns", info.get("readout_ns"))
+    frozen = info.get("frozen_ns", 0)
+    fps = None
+    if (
+        type(elapsed) is int
+        and type(frozen) is int
+        and elapsed - frozen >= 500_000_000
+        and verified >= 16
+    ):
+        fps = verified * 1e9 / (elapsed - frozen)
+        for lane in clean.values():
+            lane["fps"] = round(fps * lane["verified"] / verified, 1)
+    # HTTP chunk acknowledgements can arrive before the next heartbeat.
+    # Preserve the Agent's original rate sample while displaying the newer
+    # verified lower bound from the same run's committed prefix.
+    for item in items:
+        lane = clean.get(item["role"])
+        if lane:
+            n = item.get("record_count", 0)
+            if n > lane["total"]:
+                return None
+            lane["verified"] = max(n, lane["verified"])
+    verified = sum(l["verified"] for l in clean.values())
+    return {
+        "protocol": info["protocol"],
+        "verified": verified,
+        "total": total,
+        "lanes": clean,
+        "fps": round(fps, 1) if fps else None,
+        "eta_seconds": round((total - verified) / fps, 1)
+        if fps and verified < total
+        else None,
+    }
