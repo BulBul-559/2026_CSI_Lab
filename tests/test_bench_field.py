@@ -1,11 +1,12 @@
 """Exercise the offline audit against non-trivial archive indices in a temporary Hub."""
 
 import time
+from collections import Counter
 from hashlib import sha256
 
 import h5py
 import pytest
-from bench_field import run
+from bench_field import run, window_stats
 from bench_workflow import publish
 from test_joint import (
     begin,
@@ -24,6 +25,25 @@ from csi_lab import coordinator, joint_lock
 from web.tests.simulator import Boards
 
 hub = hub_fixture
+
+
+def test_window_gaps_ignore_extras_and_handle_rollover():
+    top = 2**32
+    # A misses 0, B misses -2, both miss 1. Ignore -4 and 3 outside the window.
+    window = [(top - 3, top - 20), (top - 1, 0), (2, 30)]
+    a = set(window) | {(top - 4, top - 30), (top - 2, top - 10)}
+    b = set(window) | {(0, 10), (3, 40)}
+    stats = Counter()
+    window_stats(window, [a, b], stats)
+    assert stats == {
+        "contiguous_windows": 0,
+        "window_missing_a_only": 1,
+        "window_missing_b_only": 1,
+        "window_missing_both": 1,
+        "max_window_gap_us": 30,
+    }
+    window_stats([(0, 10), (1, 20)], [{(0, 10), (1, 20)}] * 2, stats)
+    assert stats["contiguous_windows"] == 1 and stats["max_window_gap_us"] == 30
 
 
 def test_offline_audit(hub, monkeypatch):
@@ -61,6 +81,7 @@ def test_offline_audit(hub, monkeypatch):
     assert counts["unmatched"] == counts["excluded"] == 12
     assert counts["frames"] == 6 * 2 * 103
     assert counts["verified_links"] == 18
+    assert counts["contiguous_windows"] == 6
 
     # Keep the archive untouched while changing one session's route.
     with store.transaction(True) as cx:

@@ -342,6 +342,26 @@ def lane_check(raw, data, table, src, lane, index, cfg, row, di, counts):
     )
 
 
+def window_stats(window, keys, counts):
+    """Attribute missing sequence numbers only between the selected endpoints."""
+    mask = (1 << 32) - 1
+    start = window[0][0]
+    span = ((window[-1][0] - start) & mask) + 1
+    # Count observed keys instead of materializing a potentially huge range.
+    a, b = [sum(((seq - start) & mask) < span for seq, _ in lane) for lane in keys]
+    n = len(window)
+    both_missing = span - (a + b - n)
+    check(min(both_missing, a - n, b - n) >= 0, "正式窗口有效序号计数冲突")
+    counts.update(
+        contiguous_windows=int(span == n),
+        window_missing_a_only=b - n,
+        window_missing_b_only=a - n,
+        window_missing_both=both_missing,
+    )
+    longest = max(((y[1] - x[1]) & mask for x, y in pairwise(window)), default=0)
+    counts["max_window_gap_us"] = max(counts["max_window_gap_us"], longest)
+
+
 def package_check(store, cx, f, g, cell, rec, counts):
     pid = cell["package_id"]
     row = cell["row"]
@@ -442,6 +462,7 @@ def package_check(store, cx, f, g, cell, rec, counts):
         and window == ordered[:TARGET],
         "双路公共发射序列与正式窗口不一致",
     )
+    window_stats(window, keys, counts)
     counts.update(
         packages=1, official_pairs=TARGET, extra_pairs=index["matched"] - TARGET
     )
