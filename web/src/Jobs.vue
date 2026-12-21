@@ -7,6 +7,7 @@ import {
   ListTree,
   SlidersHorizontal,
   LockKeyhole,
+  Route,
 } from "lucide-vue-next";
 import {
   action,
@@ -22,6 +23,8 @@ import TaskSettings from "./TaskSettings.vue";
 import JobEditor from "./JobEditor.vue";
 import MatrixEditor from "./MatrixEditor.vue";
 import StationTable from "./StationTable.vue";
+import JointQueue from "./JointQueue.vue";
+const joint = ref(false);
 const props = defineProps<{
   scene: Scene;
   jobId: string;
@@ -128,6 +131,15 @@ onMounted(() => init().catch((e) => (error.value = e.message)));
       <h1>采集计划</h1>
       <span class="stamp"><LockKeyhole />点位已锁定</span>
       <span class="grow" />
+      <button
+        v-if="tasks.some((t) => t.active_plan_version_id)"
+        :class="joint ? 'outline' : 'primary'"
+        @click="joint = !joint"
+        :disabled="busy"
+        :aria-pressed="joint"
+      >
+        <Route />{{ joint ? "返回单任务" : "联合队列" }}
+      </button>
       <button class="outline" @click="emit('manage')" :disabled="busy">
         <ListTree />管理任务与记录
       </button>
@@ -157,6 +169,13 @@ onMounted(() => init().catch((e) => (error.value = e.message)));
       :devices="devices"
       :modes="capabilities.modes"
       :saved="saved"
+    />
+    <JointQueue
+      v-else-if="joint"
+      :key="jobId"
+      :job-id="jobId"
+      :tasks="tasks"
+      :sites="tx"
     />
     <div v-else class="taskgrid">
       <aside class="paper">

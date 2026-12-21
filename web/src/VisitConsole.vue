@@ -1,0 +1,746 @@
+<script setup lang="ts">
+import { computed, ref, onMounted, onUnmounted, shallowRef } from "vue";
+import {
+  ArrowLeft,
+  ArrowDown,
+  ArrowUp,
+  GripVertical,
+  MapPin,
+  Play,
+  Pause,
+  ClipboardCheck,
+  RefreshCw,
+  Activity,
+  ChevronRight,
+  Trash2,
+} from "lucide-vue-next";
+import { api, action, error, busy, requestId, type XYZ } from "./api";
+import {
+  radio,
+  label,
+  titles,
+  type Queue,
+  type Point,
+  type Visit,
+  type Line,
+} from "./joint";
+import type { Group, Decision, Run } from "./useFieldConsole";
+import Quality, { type Report } from "./Quality.vue";
+import CaptureReview from "./CaptureReview.vue";
+import Waves from "./Waves.vue";
+const props = defineProps<{ queueId: string }>(),
+  emit = defineEmits<{ exit: [] }>();
+const root = "queues/" + props.queueId,
+  token = requestId();
+type Check = {
+  visit_id: string;
+  can_start: boolean;
+  fingerprint: string;
+  lines: {
+    line_id: string;
+    can_start: boolean;
+    items: { name: string; state: string; reason: string }[];
+    paths: Record<string, { port: string; path: string }>;
+    differences: {
+      role: string;
+      field: string;
+      actual: string;
+      expected: string;
+    }[];
+  }[];
+};
+type RecordView = { g: Group; reports: Report[]; gaps: number };
+const q = shallowRef<Queue>(),
+  visitId = ref(""),
+  scan = ref<Check>(),
+  mine = ref(false),
+  lost = ref(""),
+  run = ref<Run>(),
+  confirm = ref(false),
+  accept = ref(false);
+const positions = ref<Record<string, XYZ>>({}),
+  override = ref<Record<string, boolean>>({}),
+  reason = ref("");
+const records = shallowRef<Record<string, RecordView>>({}),
+  selected = ref<string[]>([]),
+  show = ref(""),
+  report = ref(false);
+const visit = computed(() =>
+  q.value?.visits.find((v) => v.visit_id === visitId.value),
+);
+const current = computed(() => records.value[show.value]);
+const editable = computed(() => q.value && !q.value.held && !busy.value);
+const canReview = computed(
+  () =>
+    !!q.value &&
+    (!q.value.held ||
+      (mine.value && q.value.state === "review" && !q.value.stop_requested)),
+);
+const pending = computed(
+  () =>
+    visit.value?.lines.filter((l) => l.state === "review" && l.package_id) ||
+    [],
+);
+const changes = computed(
+  () => scan.value?.lines.flatMap((l) => l.differences) || [],
+);
+const pathSummary = computed(() =>
+  Object.entries(scan.value?.lines[0]?.paths || {})
+    .map(([r, b]) => r + " · " + b.port)
+    .join("　"),
+);
+let timer = 0,
+  alive = true,
+  sequence = 0,
+  last = 0;
+function reset() {
+  confirm.value = false;
+  accept.value = false;
+  scan.value = undefined;
+  selected.value = [];
+  positions.value = {};
+  override.value = {};
+  show.value = "";
+  report.value = false;
+  reason.value = "";
+  for (const p of visit.value?.setup.points || [])
+    positions.value[p.role] = [...p.xyz_m];
+}
+async function loadRecords(ids: string[]) {
+  const fresh: Record<string, RecordView> = {};
+  await Promise.all(
+    ids.map(async (id) => {
+      const url = "packages/" + id;
+      const [g, quality] = await Promise.all([
+        api<Group>(url),
+        api(url + "/quality"),
+      ]);
+      fresh[id] = { g, reports: quality.items, gaps: quality.sequence_gaps };
+    }),
+  );
+  records.value = { ...records.value, ...fresh };
+}
+async function choose(id: string) {
+  visitId.value = id;
+  reset();
+  const ids = pending.value.map((l) => l.package_id!);
+  if (ids.length) {
+    await loadRecords(ids);
+    if (visitId.value === id && q.value?.review === "each") show.value = ids[0];
+  }
+}
+async function refresh(focus = false) {
+  const seq = ++sequence;
+  const data = await api<Queue>(root);
+  if (!alive || seq !== sequence) return;
+  q.value = data;
+  if (!data.held) mine.value = false;
+  const id =
+    (focus ? data.next_visit_id : null) ||
+    visitId.value ||
+    data.active_visit ||
+    data.next_visit_id ||
+    data.visits[0].visit_id;
+  await choose(id);
+}
+async function tick() {
+  try {
+    if (mine.value && Date.now() - last > 4500) {
+      await api(root + "/lease", { token });
+      last = Date.now();
+    }
+    const state = await api(root + "/status");
+    if (!alive) return;
+    run.value = state.run;
+    if (!busy.value && q.value?.version !== state.version) await refresh();
+    lost.value = "";
+  } catch (e) {
+    lost.value = (e as Error).message;
+    if (mine.value && Date.now() - last > 17000) mine.value = false;
+  } finally {
+    if (alive) timer = window.setTimeout(tick, q.value?.held ? 800 : 2500);
+  }
+}
+onMounted(async () => {
+  try {
+    await refresh(true);
+  } catch (e) {
+    error.value = (e as Error).message;
+  }
+  if (alive) void tick();
+});
+onUnmounted(() => {
+  alive = false;
+  sequence++;
+  clearTimeout(timer);
+});
+function inspect() {
+  action(async () => {
+    confirm.value = false;
+    accept.value = false;
+    scan.value = undefined;
+    scan.value = await api(root + "/inspect");
+  });
+}
+function arrival(p: Point) {
+  return {
+    ...(override.value[p.role]
+      ? { source: "measured", xyz_m: positions.value[p.role] }
+      : { source: "planned" }),
+    note: reason.value,
+  };
+}
+function begin() {
+  action(async () => {
+    const v = visit.value!,
+      ck = scan.value!;
+    if (!confirm.value || v.visit_id !== ck.visit_id) return;
+    const [tx, ...rx] = v.setup.points;
+    await api(
+      root + "/start",
+      {
+        token,
+        visit_id: v.visit_id,
+        fingerprint: ck.fingerprint,
+        accept_differences: accept.value,
+        arrival: {
+          confirmed: true,
+          tx: arrival(tx),
+          rx: rx.map((p) => ({ role: p.role, ...arrival(p) })),
+        },
+      },
+      "POST",
+      q.value!.version,
+    );
+    mine.value = true;
+    last = Date.now();
+    await refresh();
+  });
+}
+function pause() {
+  action(async () => {
+    await api(root + "/pause", { token });
+    await refresh();
+  });
+}
+function open(line: Line) {
+  action(async () => {
+    const id = line.package_id!;
+    if (show.value === id) {
+      show.value = "";
+      return;
+    }
+    await loadRecords([id]);
+    show.value = id;
+    report.value = false;
+  });
+}
+function submit(ids: string[], decision?: Decision) {
+  action(async () => {
+    if (!ids.length || !canReview.value) return;
+    const items = ids.map((id) => {
+      const { g, reports } = records.value[id];
+      const quality_ids = Object.fromEntries(
+        reports.map((r) => [r.item_id, r.quality_id]),
+      );
+      const item = { version: g.version, package_id: id, quality_ids };
+      if (decision) return { ...item, ...decision };
+      const evidence = Object.fromEntries(
+        reports.map((r) => [r.item_id, metric(r)]),
+      );
+      return { ...item, decision: "accepted", evidence };
+    });
+    await api(
+      root + "/reviews",
+      {
+        visit_id: visitId.value,
+        selected: items,
+        token: mine.value ? token : undefined,
+      },
+      "POST",
+      q.value!.version,
+    );
+    await refresh();
+  });
+}
+function metric(r: Report) {
+  const m = r.metrics;
+  return m.reason || !m.correlation
+    ? ""
+    : r.role +
+        " · P05 " +
+        m.correlation.p05.toFixed(4) +
+        " · CRC " +
+        (m.end?.crc_errors ?? "未知") +
+        " · 丢弃 " +
+        (m.end?.drops ?? "未知");
+}
+function eligible(l: Line) {
+  const rec = records.value[l.package_id!];
+  return (
+    rec &&
+    rec.g.status === "pending_review" &&
+    rec.g.version === l.package_version &&
+    rec.reports.length === rec.g.items.length &&
+    rec.reports.every((r) => !!metric(r))
+  );
+}
+const dragging = ref<{ id: string; index: number }>();
+function move(id: string, from: number, to: number) {
+  if (!editable.value || from === to || from < 0 || to < 0) return;
+  action(async () => {
+    const list = q.value!.visits.map((v) => v.lines.map((l) => l.line_id));
+    const target = id
+      ? list[q.value!.visits.findIndex((v) => v.visit_id === id)]
+      : list;
+    if (!target || to >= target.length) return;
+    function shift<T>(a: T[]) {
+      a.splice(to, 0, ...a.splice(from, 1));
+    }
+    if (id) shift(target as string[]);
+    else shift(list);
+    await api(root + "/reorder", { visits: list }, "POST", q.value!.version);
+    await refresh();
+  });
+}
+function drop(id: string, index: number) {
+  if (dragging.value?.id === id) move(id, dragging.value.index, index);
+  dragging.value = undefined;
+}
+function discard() {
+  if (
+    !window.confirm(
+      "移除此队列和尝试关联？已有的 Package、Item、审核和原始信号将保留。",
+    )
+  )
+    return;
+  action(async () => {
+    await api(root + "/discard", { confirmed: true }, "POST", q.value!.version);
+    emit("exit");
+  });
+}
+const page = ref(0);
+const route = computed(
+  () => q.value?.visits.slice(page.value * 12, page.value * 12 + 12) || [],
+);
+const frozen = (v: Visit) =>
+  !editable.value || v.lines.some((l) => l.attempts > 0);
+function groupStatus(l: Line) {
+  const state =
+    l.run_id && l.run_id === run.value?.run_id ? run.value?.state : l.state;
+  return titles[state || l.state] || l.state;
+}
+</script>
+<template>
+  <div v-if="q && visit" class="stack console">
+    <div class="flow">
+      <button class="outline" @click="emit('exit')" :disabled="mine || busy">
+        <ArrowLeft />队列列表
+      </button>
+      <h2>
+        {{ titles[q.state] }} ·
+        {{ q.review === "each" ? "逐组审核" : "本站集中复核" }}
+      </h2>
+      <span class="grow" /><span>{{ q.accepted }} / {{ q.groups }} 组通过</span
+      ><progress :value="q.accepted" :max="q.groups" />
+      <button
+        v-if="mine"
+        class="outline"
+        :disabled="busy || !!q.stop_requested"
+        @click="pause"
+      >
+        <Pause />{{ q.stop_requested ? "正在暂停" : "暂停交接" }}
+      </button>
+    </div>
+    <p v-if="lost" role="alert" class="fault">
+      状态更新中断 · {{ lost }}。正在重新读取 Hub，未重新发起录制。
+    </p>
+    <p v-if="q.fault" role="alert" class="fault">{{ q.fault }}</p>
+    <p v-if="q.held && !mine" class="notice">
+      已有终端持有执行权。失联后等待当前录制结束，重新核对本站即可恢复。
+    </p>
+    <section class="paper stack">
+      <div class="flow">
+        <h2 class="row">
+          <MapPin />第 {{ visit.ordinal }} / {{ q.visits.length }} 次到访
+        </h2>
+        <small
+          >{{
+            visit.move.length ? "移动 " + visit.move.join("、") : "保持原位"
+          }}
+          · {{ visit.lines.length }} 组配置</small
+        >
+        <span class="grow" />
+        <button
+          v-if="!q.held && q.next_visit_id && q.next_visit_id !== visitId"
+          class="primary"
+          @click="action(() => choose(q!.next_visit_id!))"
+        >
+          前往待采站<ChevronRight />
+        </button>
+      </div>
+      <div class="points">
+        <div v-for="p in visit.setup.points" :key="p.role" class="point">
+          <strong>{{ p.role }} · {{ p.code }}</strong
+          ><small>{{ p.label }} · {{ p.reference }}</small>
+          <span>{{ p.xyz_m.join(" / ") }} m</span>
+          <small>{{ p.orientation || "朝向待现场核对" }}</small>
+          <template v-if="!q.held && q.next_visit_id === visitId">
+            <label class="row"
+              ><input
+                type="checkbox"
+                v-model="override[p.role]"
+              />填写实测位置</label
+            >
+            <div class="xyz" v-if="override[p.role]">
+              <input
+                v-for="(k, i) in ['X', 'Y', 'Z']"
+                :aria-label="p.role + ' ' + k"
+                :key="k"
+                type="number"
+                step="any"
+                v-model.number="positions[p.role][i]"
+              />
+            </div>
+          </template>
+        </div>
+      </div>
+      <div
+        v-if="!q.held && q.next_visit_id === visitId && !q.pending"
+        class="stack"
+      >
+        <div class="flow">
+          <button class="outline" :disabled="busy" @click="inspect">
+            <RefreshCw />核验本站设备</button
+          ><small>{{ pathSummary || "开始前检查设备、接法与存储" }}</small>
+        </div>
+        <template v-if="scan">
+          <div v-if="!scan.can_start" class="fault" role="alert">
+            <strong>暂时无法开始</strong>
+            <div
+              v-for="l in scan.lines.filter((x) => !x.can_start)"
+              :key="l.line_id"
+            >
+              {{
+                l.items
+                  .filter((i) =>
+                    ["warning", "unknown", "fail"].includes(i.state),
+                  )
+                  .map((i) => i.reason)
+                  .join(" · ")
+              }}
+            </div>
+          </div>
+          <template v-else>
+            <div class="notice" v-if="changes.length">
+              <p v-for="(d, i) in changes" :key="i">
+                {{ d.role }} · {{ d.field }}　{{ d.expected }} → {{ d.actual }}
+              </p>
+              <label class="row"
+                ><input type="checkbox" v-model="accept" />按当前接法继续</label
+              >
+            </div>
+            <input placeholder="本站摆位备注（可选）" v-model.trim="reason" />
+            <div class="flow">
+              <label class="row"
+                ><input
+                  type="checkbox"
+                  v-model="confirm"
+                />已核对全部收发位置、朝向与天线布置，人员已离场</label
+              ><span class="grow" />
+              <button
+                class="primary"
+                :disabled="
+                  busy || !confirm || (!!changes.length && !accept) || !!lost
+                "
+                @click="begin"
+              >
+                <Play />确认并开始本站
+              </button>
+            </div>
+          </template>
+        </template>
+      </div>
+      <div class="configuration">
+        <article
+          v-for="(l, index) in visit.lines"
+          :key="l.line_id"
+          class="slot"
+          :class="l.state"
+          :draggable="editable && !l.attempts"
+          @dragstart="dragging = { id: visitId, index }"
+          @dragover.prevent
+          @drop.prevent="drop(visitId, index)"
+        >
+          <div class="flow">
+            <div v-if="editable && !l.attempts" class="row controls">
+              <GripVertical /><button
+                class="icon"
+                aria-label="配置上移"
+                :disabled="!index || !!visit.lines[index - 1].attempts"
+                @click="move(visitId, index, index - 1)"
+              >
+                <ArrowUp />
+              </button>
+              <button
+                class="icon"
+                aria-label="配置下移"
+                :disabled="
+                  index === visit.lines.length - 1 ||
+                  !!visit.lines[index + 1]?.attempts
+                "
+                @click="move(visitId, index, index + 1)"
+              >
+                <ArrowDown />
+              </button>
+            </div>
+            <strong>{{ index + 1 }}　{{ radio(q.plans[l.task_id]) }}</strong>
+            <small
+              >原站 {{ l.station_no }} ·
+              {{ q.plans[l.task_id].radio.period_us / 1000 }} ms · 目标
+              {{ q.plans[l.task_id].capture.target_count }} · 静置
+              {{ q.plans[l.task_id].capture.settle_ms / 1000 }} s</small
+            >
+            <span class="grow" /><strong class="state">{{
+              groupStatus(l)
+            }}</strong>
+            <span v-if="l.matched != null"
+              >{{ l.matched }}
+              {{ visit.setup.points.length > 2 ? "对" : "包" }}</span
+            >
+            <button
+              v-if="l.package_id && l.state !== 'recording'"
+              class="link"
+              @click="open(l)"
+            >
+              <Activity />{{ show === l.package_id ? "收起" : "查看 Package" }}
+            </button>
+          </div>
+          <small v-if="l.failure" class="issue">{{ l.failure }}</small>
+          <div
+            v-if="l.package_id && l.state === 'review' && records[l.package_id]"
+            class="flow details"
+          >
+            <label v-if="q.review === 'visit' && canReview" class="row"
+              ><input
+                type="checkbox"
+                v-model="selected"
+                :disabled="!eligible(l)"
+                :value="l.package_id"
+              />勾选通过</label
+            >
+            <small
+              v-for="r in records[l.package_id].reports"
+              :key="r.item_id"
+              >{{ metric(r) || "请打开查看详情" }}</small
+            >
+          </div>
+        </article>
+      </div>
+      <div
+        v-if="q.review === 'visit' && pending.length && canReview"
+        class="flow"
+      >
+        <small>逐组核对两路数据后勾选。拒收请进入对应 Package 填写原因。</small
+        ><span class="grow" />
+        <button
+          class="primary"
+          :disabled="!selected.length || busy"
+          @click="submit(selected)"
+        >
+          <ClipboardCheck />通过已选 {{ selected.length }} 组
+        </button>
+      </div>
+    </section>
+    <section v-if="current" :key="show" class="paper stack">
+      <div class="flow">
+        <h2>Package · {{ show.slice(-8) }}</h2>
+        <small>{{ current.g.matched }} 个共同事件</small
+        ><span class="grow" /><button class="outline" @click="show = ''">
+          关闭详情
+        </button>
+      </div>
+      <CaptureReview
+        v-if="current.g.status === 'pending_review'"
+        :group="current.g"
+        :reports="current.reports"
+        :gaps="current.gaps"
+        :disabled="!canReview"
+        @detail="report = !report"
+        @decide="(d) => submit([show], d)"
+      />
+      <Quality
+        v-if="report || current.g.status !== 'pending_review'"
+        :reports="current.reports"
+        :gaps="current.gaps"
+      />
+      <Waves
+        v-if="current.g.matched"
+        :path="'packages/' + show"
+        :total="Math.min(current.g.matched, current.g.target_count)"
+        :unit="current.g.items.length === 2 ? '对' : '包'"
+        :incomplete="current.g.status === 'incomplete'"
+      />
+    </section>
+    <details class="paper">
+      <summary>全部到访与排序　{{ q.visits.length }} 站</summary>
+      <div
+        class="flow lined"
+        v-for="v in route"
+        :key="v.visit_id"
+        :draggable="!frozen(v)"
+        @dragstart="dragging = { id: '', index: v.ordinal - 1 }"
+        @dragover.prevent
+        @drop.prevent="drop('', v.ordinal - 1)"
+      >
+        <div class="row controls" v-if="!frozen(v)">
+          <GripVertical />
+          <button
+            class="icon"
+            aria-label="到访上移"
+            :disabled="v.ordinal === 1 || frozen(q.visits[v.ordinal - 2])"
+            @click="move('', v.ordinal - 1, v.ordinal - 2)"
+          >
+            <ArrowUp />
+          </button>
+          <button
+            class="icon"
+            aria-label="到访下移"
+            :disabled="
+              v.ordinal === q.visits.length || frozen(q.visits[v.ordinal])
+            "
+            @click="move('', v.ordinal - 1, v.ordinal)"
+          >
+            <ArrowDown />
+          </button>
+        </div>
+        <button
+          class="link"
+          :disabled="q.held"
+          @click="action(() => choose(v.visit_id))"
+        >
+          #{{ v.ordinal }}　{{ label(v) }}
+        </button>
+        <span class="grow" /><small
+          >通过 {{ v.lines.filter((l) => l.state === "accepted").length }} /
+          {{ v.lines.length }}</small
+        >
+      </div>
+      <div class="flow lined">
+        <button class="outline" :disabled="page === 0" @click="page--">
+          上一页</button
+        >{{ page + 1 }} / {{ Math.ceil(q.visits.length / 12)
+        }}<button
+          class="outline"
+          :disabled="(page + 1) * 12 >= q.visits.length"
+          @click="page++"
+        >
+          下一页</button
+        ><span class="grow" /><button
+          class="link"
+          :disabled="!editable || !!q.pending"
+          @click="discard"
+        >
+          <Trash2 />移除队列
+        </button>
+      </div>
+    </details>
+  </div>
+  <p v-else>{{ lost || "读取队列…" }}</p>
+</template>
+<style scoped>
+.console {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.points {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 12px;
+}
+.point,
+.notice,
+.fault {
+  background: var(--soft);
+  border-radius: 9px;
+  padding: 14px;
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+}
+.point strong {
+  color: var(--action);
+}
+.point span {
+  font-variant-numeric: tabular-nums;
+}
+.fault {
+  color: var(--bad);
+  border-left: 4px solid var(--bad);
+  background: var(--bad-bg);
+}
+.configuration {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.slot {
+  padding: 15px;
+  font-size: 14px;
+}
+.slot + .slot {
+  border-top: 1px solid var(--line);
+}
+.review .state {
+  color: var(--warm);
+}
+.accepted .state {
+  color: var(--success);
+}
+.rejected .state,
+.failed .state {
+  color: var(--bad);
+}
+.connecting,
+.recording {
+  background: var(--soft);
+  color: var(--action);
+}
+.details {
+  margin-top: 10px;
+}
+.controls {
+  gap: 5px;
+  cursor: grab;
+  color: var(--muted);
+}
+.controls button {
+  height: 30px;
+  width: 30px;
+  padding: 0;
+}
+progress {
+  accent-color: var(--action);
+}
+summary {
+  cursor: pointer;
+  font-size: 15px;
+  font-weight: 600;
+}
+.lined {
+  margin: 12px 0;
+}
+@media (max-width: 640px) {
+  .slot {
+    padding: 12px;
+  }
+  .console .flow {
+    gap: 8px;
+  }
+  .slot .flow small {
+    flex-basis: 100%;
+  }
+  .controls {
+    order: 3;
+  }
+}
+</style>

@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
-async function publish(page, total = 24) {
+async function publish(page, total = 24, multi = false) {
   const send = async (path, data, version, method = "POST") => {
     const res = await page.request.fetch("/api/v1/" + path, {
       method,
@@ -70,7 +70,11 @@ async function publish(page, total = 24) {
     {
       name: "现场采集",
       tx_site_ids: [tx.items[0].tx_site_id],
-      radio_options: [{ channel: 11, mode_id: 4, period_us: 10000 }],
+      radio_options: (multi ? [11, 6] : [11]).map((channel) => ({
+        channel,
+        mode_id: 4,
+        period_us: 10000,
+      })),
       device_sets: [
         {
           tx_device_id: s.device_id,
@@ -96,19 +100,22 @@ async function publish(page, total = 24) {
         { role: "B", location_id: p.location_id },
       ],
     })),
-    combinations: ["0.0.0"],
-    capture: { target_count: 100, settle_ms: 2500 },
+    combinations: multi ? ["0.0.0", "0.1.0"] : ["0.0.0"],
+    capture: { target_count: 100, settle_ms: multi ? 0 : 2500 },
   };
   const { preview_hash: hash } = await send(id + "/task-preview", args);
-  const task = (
+  const tasks = (
     await send(id + "/tasks", { ...args, preview_hash: hash }, setup.version)
-  ).items[0];
-  const { plan_version_id, base_plan_version_id, preview_hash } = task;
-  await send(
-    "tasks/" + task.task_id + "/publish-plan",
-    { plan_version_id, base_plan_version_id, preview_hash },
-    task.version,
-  );
+  ).items;
+  for (const task of tasks) {
+    const { plan_version_id, base_plan_version_id, preview_hash } = task;
+    await send(
+      "tasks/" + task.task_id + "/publish-plan",
+      { plan_version_id, base_plan_version_id, preview_hash },
+      task.version,
+    );
+  }
+  const { plan_version_id } = tasks[0];
   const stops = (await get("plans/" + plan_version_id + "/stations")).items;
   return { stops, name: project.name, plan_version_id, send };
 }
@@ -222,10 +229,18 @@ test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶�
   await theme.selectOption("dark");
   await expect(wave.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(wave.locator("#common")).toHaveText("100 对");
-  await expect(page.locator(".visitStatus")).toHaveCSS("color", "rgb(255, 196, 109)");
-  await expect(wave.locator("#paired")).toHaveCSS("color", "rgb(137, 189, 255)");
+  await expect(page.locator(".visitStatus")).toHaveCSS(
+    "color",
+    "rgb(255, 196, 109)",
+  );
+  await expect(wave.locator("#paired")).toHaveCSS(
+    "color",
+    "rgb(137, 189, 255)",
+  );
   const key = wave.locator(".pair .scale i").first();
-  const gradient = await key.evaluate((el) => getComputedStyle(el).backgroundImage);
+  const gradient = await key.evaluate(
+    (el) => getComputedStyle(el).backgroundImage,
+  );
   expect(gradient).toContain("rgb(68, 1, 84)");
   expect(gradient).toContain("rgb(253, 231, 37)");
   await page.screenshot({ path: info.outputPath("review-dark.png") });
@@ -302,7 +317,10 @@ test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶�
   await expect(key).toHaveCSS("background-image", gradient);
   await button("整组通过").click();
   await expect(page.getByText("已通过", { exact: true })).toBeVisible();
-  await expect(page.locator(".visitStatus")).toHaveCSS("color", "rgb(88, 214, 171)");
+  await expect(page.locator(".visitStatus")).toHaveCSS(
+    "color",
+    "rgb(88, 214, 171)",
+  );
   await expect(canvas).toBeVisible();
   await expect(canvas).toHaveAttribute("data-proof", "original");
   await expect(button("俯视")).toHaveClass(/on/);
@@ -401,5 +419,70 @@ test("筛选跨页站次、连接失败提示与整组接受后切站", async ({
   await expect(button("开始录制")).toBeDisabled();
   await button("停止会话").click();
   await expect(page.locator(".stationPanel")).toContainText("设备已停发");
+  expect(errors).toEqual([]);
+});
+
+test("联合队列，同点跨 Task 逐组审核与集中复核", async ({ page }, info) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(90000);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  for (const mode of ["each", "visit"]) {
+    const { name } = await publish(page, 1, true);
+    if (mode === "visit")
+      await page.evaluate(() => localStorage.removeItem("csiProject"));
+    await page.goto("/");
+    await page.locator(".project").filter({ hasText: name }).click();
+    await button("采集计划").click();
+    await button("联合队列").click();
+    await expect(page.getByLabel("人工审核")).toHaveValue("each");
+    await page.getByLabel("人工审核").selectOption(mode);
+    await page.getByLabel("已核对相同板卡").check();
+    await page.getByRole("button", { name: /预览队列.*2 项/ }).click();
+    await expect(button("保存并查看队列")).toBeVisible();
+    if (mode === "each")
+      await page.screenshot({ path: info.outputPath("preview.png") });
+    await button("保存并查看队列").click();
+    await expect(page.locator(".configuration article")).toHaveCount(2);
+    await button("核验本站设备").click();
+    await expect(button("确认并开始本站")).toBeDisabled();
+    await page.getByLabel("已核对全部收发位置").check();
+    if (mode === "visit") {
+      await page.getByLabel("外观主题").selectOption("dark");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.screenshot({
+        path: info.outputPath("phone.png"),
+        fullPage: true,
+      });
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBeLessThanOrEqual(390);
+    }
+    await button("确认并开始本站").click();
+    if (mode === "each") {
+      for (let i = 1; i <= 2; i++) {
+        await expect(button("整组通过")).toBeEnabled({ timeout: 18000 });
+        if (i === 1)
+          await page.screenshot({
+            path: info.outputPath("review.png"),
+            fullPage: true,
+          });
+        await button("整组通过").click();
+        await expect(page.locator(".console")).toContainText(i + " / 2 组通过");
+      }
+    } else {
+      const pick = page.getByLabel("勾选通过");
+      await expect(pick).toHaveCount(2, { timeout: 22000 });
+      await expect(button("通过已选 0 组")).toBeDisabled();
+      await pick.first().check();
+      await pick.last().check();
+      await button("通过已选 2 组").click();
+    }
+    await expect(page.locator(".console")).toContainText("2 / 2 组通过");
+    await expect(page.locator(".console")).toContainText("已完成");
+    await button("队列列表").click();
+    await expect(page.getByLabel("人工审核")).toBeVisible();
+  }
   expect(errors).toEqual([]);
 });

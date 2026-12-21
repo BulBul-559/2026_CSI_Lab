@@ -43,6 +43,12 @@ export type Site = {
 export const who = ref<Operator>();
 export const error = ref("");
 export const busy = ref(false);
+// LAN phones may open the Hub over HTTP, where randomUUID is unavailable.
+export function requestId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+    n.toString(16).padStart(2, "0"),
+  ).join("");
+}
 export async function action(fn: () => Promise<void>) {
   if (busy.value) return;
   busy.value = true;
@@ -69,7 +75,7 @@ export async function api<T = any>(
       if (who.value.csrf_token) headers["X-CSRF-Token"] = who.value.csrf_token;
       headers["X-Operator-ID"] = who.value.operator_id;
     }
-    headers["Idempotency-Key"] = crypto.randomUUID();
+    headers["Idempotency-Key"] = requestId();
     if (version !== undefined) headers["If-Match"] = '"' + version + '"';
   }
   const response = await fetch("/api/v1/" + path, {

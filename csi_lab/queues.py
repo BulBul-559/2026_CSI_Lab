@@ -40,6 +40,7 @@ class Review(packages.Decision):
 
 class Batch(Body):
     visit_id: Label
+    token: Label | None = None
     selected: list[Review] = Field(min_length=1)
 
 
@@ -118,13 +119,26 @@ def detail(cx, key):
 @router.post("/jobs/{job}/queues/preview")
 def preview(request: Request, job: str, data: route_plan.Scope):
     with read(request) as (cx, _):
-        result=route_plan.preview(cx, job, data)
-        issues={}
-        for key,t in result["plans"].items():
-            outcome=checks.assess(cx,request.app.state.store,checks.Check(kind="inspect",
-                task_id=key,task_version=t["version"],target_count=t["capture"]["target_count"],wiring_id=data.wiring_id))
-            issues[key]=[i["reason"] for i in outcome["items"] if i["state"] in ("warning","unknown","fail")]
-        return {**result,"issues":issues}
+        result = route_plan.preview(cx, job, data)
+        issues = {}
+        for key, t in result["plans"].items():
+            outcome = checks.assess(
+                cx,
+                request.app.state.store,
+                checks.Check(
+                    kind="inspect",
+                    task_id=key,
+                    task_version=t["version"],
+                    target_count=t["capture"]["target_count"],
+                    wiring_id=data.wiring_id,
+                ),
+            )
+            issues[key] = [
+                i["reason"]
+                for i in outcome["items"]
+                if i["state"] in ("warning", "unknown", "fail")
+            ]
+        return {**result, "issues": issues}
 
 
 @router.post("/jobs/{job}/queues")
@@ -388,11 +402,13 @@ def reviews(request: Request, key: str, data: Batch):
     def apply(cx, who):
         q = joint.get(cx, key)
         match(request, q)
+        if q["owner"]:
+            owns(q, who, data.token or "")
         require(
             not q["owner"]
             or (
-                q["client_id"] == who["client_id"]
-                and q["actor"] == who["operator_id"]
+                q["active_visit"] == data.visit_id
+                and not q["stop_requested"]
                 and q["state"] == "review"
             ),
             409,

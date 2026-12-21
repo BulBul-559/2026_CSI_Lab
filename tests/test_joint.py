@@ -167,7 +167,7 @@ def wait_review(c, path, token):
         time.sleep(0.15)
 
 
-def selection(c, v):
+def selection(c, v, token):
     selected = []
     for l in v["lines"]:
         if l["state"] != "review":
@@ -184,7 +184,7 @@ def selection(c, v):
                 "evidence": {i["item_id"]: "模拟验证" for i in pkg["items"]},
             }
         )
-    return {"selected": selected, "visit_id": v["visit_id"]}
+    return {"selected": selected, "visit_id": v["visit_id"], "token": token}
 
 
 def ready(c):
@@ -204,7 +204,13 @@ def test_joint_review(hub):
         q = wait_review(hub, path, token)
         visit = q["visits"][0]
         assert q["pending"] == 2
-        body = selection(hub, visit)
+        body = selection(hub, visit, token)
+        assert (
+            post(
+                hub, path + "/reviews", {**body, "token": uid()}, q["version"]
+            ).status_code
+            == 409
+        )
         body["selected"][1]["version"] += 1
         assert post(hub, path + "/reviews", body, q["version"]).status_code == 409
         assert checked(hub.get(path))["pending"] == 2
@@ -216,7 +222,9 @@ def test_joint_review(hub):
         q = wait_review(hub, path, token)
         visit = q["visits"][0]
         assert [l["attempts"] for l in visit["lines"]] == [1, 2]
-        checked(post(hub, path + "/reviews", selection(hub, visit), q["version"]))
+        checked(
+            post(hub, path + "/reviews", selection(hub, visit, token), q["version"])
+        )
         assert checked(hub.get(path))["state"] == "completed"
         assert len(checked(hub.get(path + "/attempts"))["items"]) == 3
         assert checked(hub.post(base + "/preview", json=scope))["groups"] == 0
@@ -247,7 +255,9 @@ def test_default_review_and_failure_four(hub, monkeypatch):
             v = q["visits"][0]
             assert v["lines"][i]["state"] == "review"
             assert all(l["attempts"] == 0 for l in v["lines"][i + 1 :])
-            checked(post(hub, path + "/reviews", selection(hub, v), q["version"]))
+            checked(
+                post(hub, path + "/reviews", selection(hub, v, token), q["version"])
+            )
         deadline = time.monotonic() + 10
         while (q := checked(hub.get(path)))["state"] == "running":
             assert time.monotonic() < deadline
@@ -260,7 +270,10 @@ def test_default_review_and_failure_four(hub, monkeypatch):
             assert q["accepted"] == 3 + i
             checked(
                 post(
-                    hub, path + "/reviews", selection(hub, q["visits"][0]), q["version"]
+                    hub,
+                    path + "/reviews",
+                    selection(hub, q["visits"][0], token),
+                    q["version"],
                 )
             )
         q = checked(hub.get(path))
