@@ -126,7 +126,7 @@ def test_joint_orders(hub):
     assert checked(hub.get(path))["visits"][0]["lines"][0]["line_id"] == order[0][0]
 
 
-def begin(c, path, q):
+def begin(c, path, q, xyz=None):
     check = checked(c.get(path + "/inspect"))
     assert check["can_start"], check
     args = {
@@ -138,7 +138,7 @@ def begin(c, path, q):
             "tx": {"source": "planned"},
             "rx": [
                 {"role": "A", "source": "planned"},
-                {"role": "B", "source": "measured", "xyz_m": [2.1, 0, 1]},
+                {"role": "B", "source": "measured", "xyz_m": xyz or [2.1, 0, 1]},
             ],
         },
     }
@@ -167,7 +167,7 @@ def wait_review(c, path, token):
         time.sleep(0.15)
 
 
-def selection(c, v, token):
+def selection(c, v, token, xyz=None):
     selected = []
     for l in v["lines"]:
         if l["state"] != "review":
@@ -175,7 +175,7 @@ def selection(c, v, token):
         pkg = checked(c.get("packages/" + l["package_id"]))
         assert len(pkg["items"]) == 2
         assert pkg["station_id"] == l["station_id"]
-        assert pkg["items"][1]["placement"]["xyz_m"] == [2.1, 0, 1]
+        assert pkg["items"][1]["placement"]["xyz_m"] == (xyz or [2.1, 0, 1])
         selected.append(
             {
                 "package_id": l["package_id"],
