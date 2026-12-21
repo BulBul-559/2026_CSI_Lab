@@ -397,6 +397,11 @@ function active(p: any) {
               meta.completeness === "partial" ? "部分发布" : ""
             }}
           </p>
+          <p v-if="meta.calibration" style="overflow-wrap: anywhere">
+            文件内嵌 · {{ meta.calibration.name }} ·
+            {{ meta.calibration.version }} · SHA-256
+            {{ meta.calibration.sha256 }}
+          </p>
           <div class="row" v-if="series">
             <label
               >起始包<input
@@ -477,6 +482,7 @@ function active(p: any) {
                         quality: info.quality,
                         arrival: info.arrival,
                         recipe: meta.recipe,
+                        calibration: meta.calibration,
                       },
                       null,
                       2,

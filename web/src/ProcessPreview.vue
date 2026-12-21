@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import CalibrationCard from "./CalibrationCard.vue";
 import { ref, watch } from "vue";
 import { action, api, busy } from "./api";
 import ResponsePlot from "./ResponsePlot.vue";
+const templateOK = ref(false);
 const props = defineProps<{ id: string; total: number }>();
 const opts = ref({
   align: false,
@@ -40,6 +42,11 @@ function preview() {
 <template>
   <details class="processing">
     <summary>后处理预览 · 对照原始频响</summary>
+    <CalibrationCard
+      :path="'packages/' + id"
+      :enabled="opts.template"
+      @compatible="templateOK = $event"
+    />
     <fieldset :disabled="busy">
       <div class="line">
         <label
@@ -73,7 +80,13 @@ function preview() {
         <label class="check" v-for="[key, name] in options"
           ><input type="checkbox" v-model="opts[key]" />{{ name }}</label
         >
-        <button class="outline" @click="preview">计算对照</button>
+        <button
+          class="outline"
+          :disabled="opts.template && !templateOK"
+          @click="preview"
+        >
+          计算对照
+        </button>
       </div>
     </fieldset>
     <small

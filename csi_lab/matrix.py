@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from . import calibration
 from .http import Body, Label, find, require
 from .processing import Recipe, axis
 from .store import digest, encode, rows
@@ -84,6 +85,8 @@ def scope(cx, spec):
             "BAD_ROLE",
             "所选任务缺少指定角色",
         )
+        if spec.recipe.processing.template:
+            calibration.checked(*calibration.task_config(cx, task), label=task["name"])
         radio = radio_key(cfg)
         group_id = digest(encode(radio))[:20]
         group = groups.setdefault(group_id, {"config": radio, "tx": {}, "targets": {}})

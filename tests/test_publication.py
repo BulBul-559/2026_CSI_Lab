@@ -29,8 +29,15 @@ def sample(b, decision):
     return checked(b.review(decision))
 
 
-def start(hub, layout="by_rx_tx", strategy="manual"):
+def start(hub, layout="by_rx_tx", strategy="manual", template=False):
     b = Bench(hub)
+    if template:
+        with b.store.transaction(True) as cx:
+            cx.execute(
+                """INSERT INTO session_device SELECT ?,device_id,'tx','A','A','usb',?
+                FROM device WHERE firmware_id=2""",
+                (b.session, json.dumps({"firmware_id": 2, "port": "S31"})),
+            )
     sample(b, "rejected")
     no = b.pid
     review = sample(b, "accepted")
@@ -48,6 +55,7 @@ def start(hub, layout="by_rx_tx", strategy="manual"):
         "plan_version_ids": [b.plan],
         "layout": layout,
         "recipe": {
+            "processing": {"template": template},
             "strategy": strategy,
             "packet": 14 if strategy == "manual" else None,
         },

@@ -388,7 +388,7 @@ function draw(meta,pixels){
  tpl.setAttribute('aria-pressed',String(!!meta.templateOn))
  info.hidden=!tpl.disabled&&!meta.templateOn
  info.classList.toggle('dim',tpl.disabled)
- const msg=!meta.templateLoaded?'模板文件缺失或无效，未补偿。':!meta.templateAllowed?'模板补偿仅适用于 S31 发射 · CH 1 / 6 / 11 · HE SU · 按帧选择 LTF。':
+ const msg=meta.templateReason?"未补偿 · "+meta.templateReason+"。仅支持 S31 · CH 1 / 6 / 11 · HE SU 20 MHz · 自动 LTF。":!meta.templateLoaded?'模板文件缺失或无效，未补偿。':!meta.templateAllowed?'模板补偿仅适用于 S31 发射 · CH 1 / 6 / 11 · HE SU · 按帧选择 LTF。':
  '已应用 COM13 固定相位模板 · HE20 · 242 个子载波 · 两路共用，原始数据和双天线相位差不变。'
  if(info.textContent!==msg)info.textContent=msg
  const single=meta.links.length===1||ch===157

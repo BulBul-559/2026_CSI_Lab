@@ -6,9 +6,7 @@ from hashlib import sha256
 import h5py
 import numpy as np
 
-from multi_view import TEMPLATE
-
-from . import analysis, processing
+from . import analysis, calibration, processing
 from .http import find, require
 from .matrix import radio_key
 from .store import encode, rows
@@ -20,8 +18,7 @@ SCHEMA = "1.0.0"
 def template_digest(spec):
     if not spec["recipe"]["processing"]["template"]:
         return None
-    require(TEMPLATE is not None, 422, "BAD_TEMPLATE", "缺少模板")
-    return sha256(TEMPLATE.astype("<c8").tobytes()).hexdigest()
+    return calibration.digest(calibration.checked())
 
 
 def extract(store, group, cell, spec):
@@ -149,6 +146,15 @@ def write_package(root, group, spec, cell, number, store, data, capture):
     process["choice"] = encode(choice)
     process["window"] = encode(events)
     if factor is not None:
+        full = np.ones(245, dtype=np.complex64)
+        full[k + 122] = factor
+        require(
+            calibration.digest(full) == root["processing"].attrs["template_digest"],
+            409,
+            "SOURCE_CHANGED",
+            "写入期间模板已变更",
+        )
+        process.attrs["correction_sha256"] = calibration.digest(factor)
         process["template_k"] = k
         process["correction"] = factor
         process.attrs.update(source="he20_com13.csv", unit="complex rotation")
@@ -278,6 +284,16 @@ def export(store, path, snapshot, meta, progress):
         f["manifest/descriptor"] = encode(snapshot)
         f["processing"]["recipe"] = encode(spec["recipe"])
         f["processing"].attrs["version"] = processing.VERSION
+        if snapshot["template_digest"]:
+            desc = calibration.descriptor(calibration.checked())
+            require(
+                desc["sha256"] == snapshot["template_digest"],
+                409,
+                "SOURCE_CHANGED",
+                "模板已更新",
+            )
+            f["processing"].attrs["template_digest"] = desc["sha256"]
+            f["processing"]["calibration"] = encode(dict(**desc, enabled=True))
         for gid, g in snapshot["groups"].items():
             data, capture = initialize(f["groups"].create_group(gid), g, spec)
             for n, cell in enumerate(g["cells"]):
@@ -307,6 +323,12 @@ def export(store, path, snapshot, meta, progress):
             ):
                 raise ValueError("输出有效掩码不一致")
     verify_boundaries(store, path, snapshot)
+    require(
+        template_digest(spec) == snapshot["template_digest"],
+        409,
+        "SOURCE_CHANGED",
+        "写入期间模板已变更",
+    )
 
 
 def verify_boundaries(store, path, snapshot):

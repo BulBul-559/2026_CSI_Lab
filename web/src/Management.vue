@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CalibrationCard from "./CalibrationCard.vue";
 import { computed, onMounted, ref } from "vue";
 import {
   Cpu,
@@ -273,6 +274,7 @@ onMounted(() => action(refresh));
         空闲无线板约每 2
         秒发一次心跳。刷新会主动询问，连续无应答显示离线。会话期间暂停探测。核验无线缓存会重新配置空闲板卡并清空临时缓存。
       </p>
+      <CalibrationCard />
       <h2>
         <Server />分布式上位机
         <small>{{ count }} / {{ nodes.length }} 在线</small>

@@ -10,6 +10,7 @@ import h5py
 import numpy as np
 from pydantic import Field
 
+from . import calibration
 from . import processing as dsp
 from .hdf import CONTRACT, SCHEMA
 from .http import Body, Label, Problem, require
@@ -227,6 +228,9 @@ def describe(path, external=False):
         }
         if not sim:
             result.update(
+                calibration=json.loads(doc(f, "processing/calibration"))
+                if "calibration" in child(f, "processing")
+                else None,
                 recipe=json.loads(doc(f, "processing/recipe")),
                 scene=json.loads(
                     doc(
@@ -345,7 +349,26 @@ def read_slice(path, meta, q):
                         "correction" in p, 422, "BAD_TEMPLATE", "文件未内嵌此配置的模板"
                     )
                     check(child(p, "correction").shape == (len(freq),), "correction")
-                    factor = child(p, "correction")[:]
+                    corr = child(p, "correction")
+                    indices = child(p, "template_k")
+                    check(
+                        corr.dtype.kind == "c"
+                        and indices.shape == k.shape
+                        and indices.dtype.kind in "iu"
+                        and np.array_equal(indices[:], k),
+                        "template_k",
+                    )
+                    factor = corr[:]
+                    check(
+                        np.isfinite(factor).all()
+                        and np.allclose(abs(factor), 1, atol=1e-6, rtol=0),
+                        "correction",
+                    )
+                    if "correction_sha256" in p.attrs:
+                        check(
+                            p.attrs["correction_sha256"] == calibration.digest(factor),
+                            "correction_sha256",
+                        )
             else:
                 samples = at(g, "dataset/cfr")
                 idx = tuple(pos.values())

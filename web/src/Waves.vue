@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CalibrationCard from "./CalibrationCard.vue";
 import { dark } from "./theme";
 import { computed, ref, watch, onMounted, onUnmounted } from "vue";
 import { Play, Pause } from "lucide-vue-next";
@@ -93,6 +94,7 @@ watch([frozen, end, dark], sync);
         }}
       </button>
     </div>
+    <CalibrationCard :path="path" />
     <iframe
       title="CSI 波形"
       :src="

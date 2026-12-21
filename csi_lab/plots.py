@@ -9,11 +9,11 @@ from urllib.parse import parse_qs
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import FileResponse
 
-from multi_view import TEMPLATE, LabFrame
+from multi_view import LabFrame
 from spatial import differential
 from viewer import ROWS, render
 
-from . import control, live, packages
+from . import calibration, control, live, packages
 from .frames import Frame, unpack
 from .http import find, read, require
 from .objects import load
@@ -142,10 +142,9 @@ def draw(s, data, q, replay):
             )
         )
     eligible = tx == 2 and cfg["channel"] in (1, 6, 11)
-    compatible = (
-        eligible and cfg["mode_id"] == 4 and cfg["ltf"] == "auto" and size == 490
-    )
-    factor = TEMPLATE if compatible and q.get("template") == ["1"] else None
+    reference, error = calibration.load()
+    reason = error or calibration.mismatch(cfg, tx)
+    factor = reference if not reason and q.get("template") == ["1"] else None
     # Only the new archive controls request a variable grid. Keep the legacy
     # packet response at 200 rows for already-open pages and live monitors.
     packet_limit = None
@@ -173,8 +172,9 @@ def draw(s, data, q, replay):
         pairs = meta.get("packetPairs", ROWS)
         meta["spatial"] = differential(receivers, limit=pairs) if pairs else None
     meta.update(
-        templateLoaded=TEMPLATE is not None,
-        templateAllowed=compatible,
+        templateLoaded=reference is not None,
+        templateAllowed=not reason,
+        templateReason=reason,
         templateOn=factor is not None,
         tx=s["devices"]["tx"]["port"],
         period=cfg["period_us"],

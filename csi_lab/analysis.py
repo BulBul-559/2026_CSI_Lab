@@ -6,8 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Request
 from pydantic import Field
 
-from multi_view import TEMPLATE
-
+from . import calibration
 from . import processing as dsp
 from .archive import chunks, read_lane
 from .http import Label, Problem, find, read, require
@@ -98,18 +97,7 @@ def compute(bundle, req):
             ),
             {},
         )
-        require(
-            TEMPLATE is not None
-            and tx.get("firmware_id") == 2
-            and cfg["channel"] in (1, 6, 11)
-            and cfg["mode_id"] == 4
-            and cfg["ltf"] == "auto"
-            and len(k) == 242,
-            422,
-            "BAD_TEMPLATE",
-            "仅支持 S31 发射、CH1/6/11、HE SU 自动训练字段",
-        )
-        factor = TEMPLATE[k + 122]
+        factor = calibration.checked(cfg, tx.get("firmware_id"), k)[k + 122]
     raw = {}
     adjusted = {}
     params = {}

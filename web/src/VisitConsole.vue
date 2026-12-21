@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CalibrationCard from "./CalibrationCard.vue";
 import { computed, ref, onMounted, onUnmounted, shallowRef, watch } from "vue";
 import {
   ArrowLeft,
@@ -692,6 +693,10 @@ function groupStatus(l: Line) {
           </template>
         </template>
       </div>
+      <CalibrationCard
+        v-if="!simple"
+        :tasks="visit.lines.map((l) => l.task_id)"
+      />
       <div class="configuration">
         <article
           v-for="(l, index) in visit.lines"

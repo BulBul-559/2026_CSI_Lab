@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CalibrationCard from "./CalibrationCard.vue";
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { Check, Plus, Download, Layers3 } from "lucide-vue-next";
 import {
@@ -14,6 +15,7 @@ import type { Task, Job } from "./planning";
 import ResponsePlot from "./ResponsePlot.vue";
 import Viewer from "./Viewer.vue";
 const viewing = ref("");
+const templateOK = ref(false);
 const props = defineProps<{ scene: Scene }>();
 const sid = props.scene.scene_version_id;
 const root = "scenes/" + sid + "/";
@@ -427,6 +429,15 @@ function stage(i: number) {
                 }}</label
               >
             </div>
+            <CalibrationCard
+              v-if="plans.length"
+              :tasks="plans.map((t) => t.task_id)"
+              :enabled="recipe.processing.template"
+              @compatible="templateOK = $event"
+            />
+            <p v-if="recipe.processing.template && !templateOK">
+              请取消补偿或拆分为支持的配置后再保存。
+            </p>
             <p>
               分时 Tx
               不具备相位相干性。去斜率会移除线性传播时延，模板可能包含参考环境多径。{{
@@ -438,7 +449,11 @@ function stage(i: number) {
             <div>
               <button
                 class="primary"
-                :disabled="!spec.name || !roles.length"
+                :disabled="
+                  !spec.name ||
+                  !roles.length ||
+                  (recipe.processing.template && !templateOK)
+                "
                 @click="action(save)"
               >
                 {{ saved ? "进入选样" : "保存并选样" }}
