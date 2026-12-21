@@ -207,3 +207,312 @@ def test_cli_requires_exact_series_and_rejects_injection(tmp_path, monkeypatch, 
     with pytest.raises(SystemExit) as exc:
         bench.main()
     assert exc.value.code == 2
+
+
+def control(i, rx="mixed", series="base", **kwargs):
+    d = sample(i, **kwargs)
+    key = f"{series}-{rx}-{d['id']}"
+    d.update(id=key, rx=rx, series=series, software=f"release-{series}", visit=False)
+    t, v = d["trace"], d["verified"]
+    duration = 99_999 if i < 3 else 1000 if series == "base" else 1100
+    t.update(
+        run_id=f"run-{key}",
+        package_id=f"pkg-{key}",
+        trace_id=f"trace-{key}",
+        recording_ns=1,
+        draining_ns=2,
+        finalizing_ns=3,
+        committed_ns=2 + duration * 1_000_000,
+        drain_ms=duration,
+        matched=d["count"],
+    )
+    links = {"tx": d["path"], **bench.CONTROLS[rx]}
+    t["config"].update(
+        tx_path=d["path"],
+        tx_device_id="tx",
+        fmt=4,
+        length=490,
+        secondary=0,
+        ltf="auto",
+        rx=[
+            {"role": r, "device_id": r, "path": p}
+            for r, p in links.items()
+            if r != "tx"
+        ],
+    )
+    if rx == "single":
+        del t["devices"]["B"], d["boards"]["B"], v["counts"]["B"]
+    for role, link in links.items():
+        slots = 0 if role == "tx" else 1228
+        d["boards"][role].update(path=link, slots=slots)
+        t["devices"][role].update(
+            path=link,
+            node_id="local",
+            device_id=role,
+            firmware_id={"tx": 2, "A": 0, "B": 1}[role],
+        )
+        t["devices"][role]["info"]["slots"] = slots
+    t["lanes"] = [{"role": r, "record_count": n} for r, n in v["counts"].items()]
+    agent = t["agents"][0]
+    agent.update(node_id="local", type="drain", error="")
+    agent["transfer"]["trace_id"] = t["trace_id"]
+    driver = agent["transfer"]["driver"]
+    if rx == "wired":
+        driver.clear()
+        driver.update(protocol="wired", requests=0, retries=0, frames=0, expected=0)
+    else:
+        del driver["lanes"]["B"]
+        driver.update(frames=v["counts"]["A"], expected=v["counts"]["A"])
+    v.update(
+        matched=d["count"],
+        manifest_sha256=f"manifest-{key}",
+        payload_bytes=sum(v["counts"].values()) * 490,
+    )
+    return d
+
+
+@pytest.fixture
+def read_control(tmp_path, monkeypatch):
+    def replay(root, d, *, controls):
+        assert controls
+        return sum(d["verified"]["counts"].values())
+
+    monkeypatch.setattr(bench, "verify", replay)
+    return lambda d: bench.report(
+        tmp_path / "report.json", check=False, controls=True, data=d
+    )
+
+
+@pytest.fixture
+def comparisons(read_control):
+    return [
+        read_control(control(i, rx, series))
+        for series in ("base", "next")
+        for rx in bench.CONTROLS
+        for i in range(33)
+    ]
+
+
+def compare(records):
+    return bench.assess_controls(records, "base", "next")
+
+
+def test_control_percentiles_exact_10_percent(comparisons):
+    # Only the very slowest measured attempt lies above the nearest rank P95.
+    comparisons[-1]["drain_ms"] = 12_000
+    result = compare(comparisons[::-1])
+    assert result["passed"] and len(result["cells"]) == 3
+    for cell in result["cells"]:
+        assert cell["baseline"]["p95_ms"] == 1000
+        assert cell["candidate"]["p95_ms"] == cell["p95_limit_ms"] == 1100
+        assert cell["change_pct"] == 10
+    comparisons[-2]["drain_ms"] += 0.000001
+    result = compare(comparisons)
+    assert not result["passed"]
+    assert result["cells"][-1]["issues"] == ["P95 regression above 10%"]
+
+
+def test_control_cell_sets_and_sample_requirements(comparisons, read_control):
+    assert not compare([r for r in comparisons if r["rx"] != "wired"])["passed"]
+    assert not compare(comparisons[:-1])["passed"]
+    extras = [
+        read_control(
+            control(i, "single", series, path="ethernet", period=50, count=1024)
+        )
+        for series in ("base", "next")
+        for i in range(33)
+    ]
+    assert not compare(comparisons + extras[:33])["passed"]
+    assert compare(comparisons + extras)["passed"]
+    comparisons[1]["warmup"], comparisons[3]["warmup"] = False, True
+    assert not compare(comparisons)["passed"]
+
+
+@pytest.mark.parametrize(
+    "field", ["id", "run_id", "trace_id", "package_id", "manifest_sha256"]
+)
+def test_control_duplicate_between_series(comparisons, field):
+    comparisons[-1][field] = comparisons[1][field]
+    assert not compare(comparisons)["passed"]
+
+
+def test_control_no_pooling_software_boards_or_firmware(comparisons):
+    comparisons[-1]["software"] = "other"
+    assert not compare(comparisons)["passed"]
+    comparisons[-1]["software"] = comparisons[-2]["software"]
+    for field in ("physical", "build"):
+        for r in comparisons[-33:]:
+            r["boards"]["B"][field] = "other"
+        assert not compare(comparisons)["passed"]
+        for r in comparisons[-33:]:
+            r["boards"]["B"][field] = comparisons[50]["boards"]["B"][field]
+
+
+def test_failed_attempt_and_broken_evidence(comparisons, read_control, monkeypatch):
+    d = control(102)
+    for field in ("boards", "trace", "verified"):
+        del d[field]
+    d["error"] = "attempt unfinished"
+    comparisons.append(read_control(d))
+    assert not compare(comparisons)["passed"]
+    comparisons.extend(read_control(control(i)) for i in range(33, 102))
+    result = compare(comparisons)
+    assert result["passed"] and result["cells"][0]["baseline"]["success_rate"] == 0.99
+    monkeypatch.setattr(bench, "verify", lambda *a, **kw: 1)
+    comparisons[50] = read_control(control(17))
+    assert comparisons[50]["invalid_evidence"]
+    assert not compare(comparisons)["passed"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"hardware": False},
+        {"fault": "once"},
+        {"suppressed": []},
+        {"visit": True},
+        {"remote_rx": 0},
+        {"remote_rx": 1},
+        {"slow_remote_ack": True},
+        {"locations": {}},
+        {"delayed_acks": 0},
+        {"rx": "double"},
+        {"path": "air"},
+        {"rx": "wired", "path": "ethernet"},
+        {"window": 8},
+        {"mode": 1},
+        {"warmup": "false"},
+    ],
+)
+def test_control_excludes_other_experiments(read_control, invalid):
+    with pytest.raises(ValueError, match="fault-free"):
+        read_control({**control(3), **invalid})
+
+
+def test_control_rejects_false_success_and_mismatched_trace(read_control):
+    d = control(3)
+    t = d["trace"]
+    driver = t["agents"][0]["transfer"]["driver"]
+    for obj, field, bad in [
+        (d, "error", "postcheck failed"),
+        (d["verified"], "selected", 0),
+        (t, "drain_ms", 1.0),
+        (t, "failure", "cancelled"),
+        (t, "agents", t["agents"] * 2),
+        (t["devices"]["B"], "node_id", "other"),
+        (t["devices"]["A"]["info"], "protocols", [1, 2, 3]),
+        (t["config"]["rx"][1], "path", "cache"),
+        (t["lanes"][1], "record_count", 5),
+        (driver, "frames", 0),
+        (driver["lanes"]["A"], "verified", 5),
+    ]:
+        old = obj.get(field)
+        obj[field] = bad
+        assert read_control(d)["invalid_evidence"], field
+        obj[field] = old
+    d = control(3, "wired")
+    d["trace"]["agents"][0]["transfer"]["driver"]["requests"] = 1
+    assert read_control(d)["invalid_evidence"]
+
+
+def test_control_checks_local_agent_and_sealed_raw_receipts(monkeypatch):
+    d = control(3, "single")
+    t = d["trace"]
+    t.update(frame_epoch=7, session_id="session")
+    package = {
+        "package_id": t["package_id"],
+        "run_id": t["run_id"],
+        "status": "pending_review",
+        "ended_at": "done",
+    }
+    block = {
+        "sha256": "block",
+        "source_index": 0,
+        "chunk_no": 0,
+        "record_count": 120,
+        "size_bytes": 1000,
+    }
+    end = {
+        "chunk_count": 1,
+        "record_count": 120,
+        "cache_count": 120,
+        "crc_errors": 0,
+        "end_reason": "complete",
+    }
+    item = {
+        "item_id": "item",
+        "package_id": t["package_id"],
+        "role": "A",
+        "chunk_count": 1,
+        "record_count": 120,
+        "summary": json.dumps(end),
+    }
+    manifest = {
+        "package_id": t["package_id"],
+        "errors": {},
+        "run": {"run_id": t["run_id"], "frame_epoch": 7},
+        "session": {"session_id": "session", "config": json.dumps(t["config"])},
+        "devices": [
+            {"role": r, "mapping": json.dumps(dev)} for r, dev in t["devices"].items()
+        ],
+        "chunks": {"A": [block]},
+        "items": [item],
+    }
+    agent = {
+        "name": "PC-A",
+        "capabilities": json.dumps({"driver": d["software"], "readout_protocol": 3}),
+    }
+    rows = {
+        "session": {"state": "closed", "fault": None},
+        "local": agent,
+        "item": {"summary": item["summary"]},
+    }
+    monkeypatch.setattr(bench, "one", lambda cx, sql, key: rows[key])
+    monkeypatch.setattr(bench.tracing, "report", lambda cx, key: t.copy())
+    blocks = {"A": [block.copy()]}
+
+    def check():
+        bench.verify_control_archive(None, d, package, manifest, blocks)
+
+    check()
+    for obj, key, bad in [
+        (agent, "name", "remote"),
+        (item, "summary", "{}"),
+        (block, "sha256", "other"),
+        (package, "status", "incomplete"),
+        (manifest, "errors", {"A": "CORRUPT"}),
+    ]:
+        old = obj[key]
+        obj[key] = bad
+        with pytest.raises(ValueError):
+            check()
+        obj[key] = old
+    monkeypatch.setattr(bench.tracing, "report", lambda cx, key: {**t, "drain_ms": 10})
+    with pytest.raises(ValueError, match="reported trace"):
+        check()
+
+
+def test_controls_cli_matches_whole_series_only(
+    tmp_path, monkeypatch, capsys, read_control
+):
+    monkeypatch.chdir(tmp_path)
+    for name in ("base", "next", "next-remote"):
+        d = control(0, series=name)
+        if name == "next-remote":
+            d["remote_rx"] = 0
+        folder = tmp_path / "lab-backups" / "bench" / d["id"]
+        folder.mkdir(parents=True)
+        (folder / "report.json").write_text(json.dumps(d))
+    for name, code in [
+        ("next", 1),
+        ("nex", 2),
+        ("base", 2),
+        ("next-remote", 2),
+        (" ", 2),
+    ]:
+        monkeypatch.setattr(sys, "argv", ["bench_report", "--controls", "base", name])
+        with pytest.raises(SystemExit) as exc:
+            bench.main()
+        assert exc.value.code == code
+    output = json.loads(capsys.readouterr().out)
+    assert not output["controls"]["passed"] and len(output["samples"]) == 2

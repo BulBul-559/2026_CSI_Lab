@@ -1,6 +1,7 @@
 """Read-only comparison of bench_range archives. Never opens a board port.
 Use --select with a series name or one or more unique experiment prefixes.
 Use --p01 SERIES to check all eight double-cache cells of one exact series.
+Use --controls BASELINE CANDIDATE to compare matching single, mixed and USB cells.
 """
 
 import argparse
@@ -10,12 +11,14 @@ import sqlite3
 import zlib
 from collections import defaultdict
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
-from csi_lab import archive, objects
-from csi_lab.capacity import range_issue
+from csi_lab import archive, objects, tracing
+from csi_lab.capacity import RANGE_PROTOCOL, range_issue
 from csi_lab.frames import Frame, index_events
+from csi_lab.http import Problem
 from csi_lab.readout import CHECK, HEADER, Window
 from csi_lab.store import digest, encode, one, rows
 from modes import HEAD
@@ -25,6 +28,11 @@ LIMITS_MS = {
     ("ethernet", 100): (2500, 3500),
     ("usb", 1024): (28000, 35000),
     ("ethernet", 1024): (18000, 24000),
+}
+CONTROLS = {
+    "single": {"A": "cache"},
+    "mixed": {"A": "cache", "B": "usb"},
+    "wired": {"A": "usb", "B": "usb"},
 }
 
 
@@ -67,25 +75,102 @@ def replay(frame, peer, gen, count):
     return decoded
 
 
-def verify(root, d):
+def verify_control_archive(cx, d, package, manifest, blocks):
+    """Bind reported timing, host, assignments and receipts to this sealed run."""
+    t = d["trace"]
+    if tracing.report(cx, t["run_id"]) != t:
+        raise ValueError("reported trace differs from archived trace")
+    node = one(
+        cx,
+        "SELECT name,capabilities FROM node WHERE node_id=?",
+        t["agents"][0]["node_id"],
+    )
+    caps = json.loads(node["capabilities"])
+    if (
+        node["name"] != "PC-A"
+        or caps["driver"] != d["software"]
+        or caps["readout_protocol"] != RANGE_PROTOCOL
+    ):
+        raise ValueError("unexpected Agent or software")
+    session = one(
+        cx, "SELECT state,fault FROM session WHERE session_id=?", t["session_id"]
+    )
+    if (
+        session != {"state": "closed", "fault": None}
+        or package["run_id"] != t["run_id"]
+        or package["status"] == "incomplete"
+        or not package["ended_at"]
+        or manifest["errors"]
+        or manifest["package_id"] != t["package_id"]
+        or manifest["run"]["run_id"] != t["run_id"]
+        or manifest["run"]["frame_epoch"] != t["frame_epoch"]
+        or manifest["session"]["session_id"] != t["session_id"]
+        or json.loads(manifest["session"]["config"]) != t["config"]
+        or {r["role"]: json.loads(r["mapping"]) for r in manifest["devices"]}
+        != t["devices"]
+    ):
+        raise ValueError("unsealed or inconsistent session and manifest")
+    expected = set(CONTROLS[d["rx"]])
+    if sorted(item["role"] for item in manifest["items"]) != sorted(expected):
+        raise ValueError("manifest lane set")
+    fields = ("sha256", "source_index", "chunk_no", "record_count", "size_bytes")
+    if manifest["chunks"] != {
+        role: [{k: chunk[k] for k in fields} for chunk in chunks]
+        for role, chunks in blocks.items()
+    }:
+        raise ValueError("raw blocks differ from sealed manifest")
+    for item in manifest["items"]:
+        role = item["role"]
+        row = one(cx, "SELECT summary FROM item_end WHERE item_id=?", item["item_id"])
+        end = json.loads(row["summary"])
+        count = d["verified"]["counts"][role]
+        if (
+            item["package_id"] != package["package_id"]
+            or item["record_count"] != count
+            or item["chunk_count"] != len(blocks[role])
+            or end["chunk_count"] != item["chunk_count"]
+            or row["summary"] != item["summary"]
+            or end["end_reason"] != "complete"
+            or end["record_count"] != count
+            or end["cache_count"]
+            != (count if CONTROLS[d["rx"]][role] == "cache" else None)
+            or end["crc_errors"] != 0
+        ):
+            raise ValueError(f"{role}: invalid final receipt")
+
+
+def verify(root, d, *, controls=False):
     t = d["trace"]
     ref = d["verified"]
     store = SimpleNamespace(root=root.resolve())
     path = store.root / "lab.sqlite"
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as cx:
+    # An immutable connection never creates -shm or -wal alongside an archive.
+    # Refuse uncheckpointed snapshots rather than silently losing newer rows.
+    wal = path.with_name("lab.sqlite-wal")
+    pending = wal.exists() and wal.stat().st_size
+    if controls and pending:
+        raise ValueError("archive WAL is not empty")
+    mode = "?mode=ro" if pending else "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(path.as_uri() + mode, uri=True)) as cx:
         cx.row_factory = sqlite3.Row
-        lanes = {}
+        lanes, blocks = {}, {}
         for item in rows(
             cx, "SELECT * FROM item WHERE package_id=? ORDER BY role", t["package_id"]
         ):
             r = item["role"]
-            data = archive.read_lane(store, archive.chunks(cx, item["item_id"]))
+            blocks[r] = archive.chunks(cx, item["item_id"])
+            data = archive.read_lane(store, blocks[r])
             if len(data) != ref["counts"][r] or item["record_count"] != len(data):
                 raise ValueError("record count")
-            lanes[r] = [
-                replay(frame, {"A": 0, "B": 1}[r], t["frame_epoch"], len(data))
-                for frame in data
-            ]
+            # USB data has already passed read_lane's digest and CSB1 checks.
+            # Only cache records have a RANGE index and the 1228-slot bound.
+            if t.get("devices", {}).get(r, {}).get("path") == "usb":
+                lanes[r] = data
+            else:
+                lanes[r] = [
+                    replay(frame, {"A": 0, "B": 1}[r], t["frame_epoch"], len(data))
+                    for frame in data
+                ]
         if lanes.keys() != ref["counts"].keys():
             raise ValueError("lane set")
         package = one(cx, "SELECT * FROM package WHERE package_id=?", t["package_id"])
@@ -97,11 +182,24 @@ def verify(root, d):
             if asset["sha256"] != ref[name + "_sha256"]:
                 raise ValueError(name)
             assets[name] = json.loads(objects.load(store, asset))
+        if controls:
+            verify_control_archive(cx, d, package, assets["manifest"], blocks)
+            if (
+                sum(len(f.qi) for lane in lanes.values() for f in lane)
+                != ref["payload_bytes"]
+            ):
+                raise ValueError("archived payload size differs")
         actual = index_events(
             lanes,
             target=d["count"],
             **{k: t["config"][k] for k in ("channel", "secondary", "fmt", "length")},
         )
+        if controls and any(
+            lane["valid_count"]
+            != lane["record_count"] - len(actual["excluded"][lane["role"]])
+            for lane in t["lanes"]
+        ):
+            raise ValueError("archived valid count differs")
         if (
             actual != assets["index"]
             or actual["matched"] != ref["matched"]
@@ -112,15 +210,18 @@ def verify(root, d):
     return sum(map(len, lanes.values()))
 
 
-def p01_error(d, t, driver):
+def p01_error(d, t, driver, *, controls=False):
     """Check observed settings, not just the requested command line."""
+    receivers = CONTROLS[d["rx"]] if controls else {"A": "cache", "B": "cache"}
+    cached = {role for role, link in receivers.items() if link == "cache"}
+    paths = {"tx": d["path"], **receivers}
     cfg = t.get("config", {})
     if (
         not d.get("software")
         or not d.get("hardware")
         or d.get("window") != 16
-        or driver.get("window") != 16
-        or driver.get("protocol") != "RANGE"
+        or driver.get("window") != (16 if cached else None)
+        or driver.get("protocol") != ("RANGE" if cached else "wired")
         or t.get("target_count") != d["count"]
         or cfg.get("channel") != 11
         or cfg.get("mode_id") != 4
@@ -131,7 +232,9 @@ def p01_error(d, t, driver):
         return "missing build or unexpected P01 settings"
     devices = t.get("devices", {})
     physical = set()
-    for role, path in (("tx", d["path"]), ("A", "cache"), ("B", "cache")):
+    if devices.keys() != paths.keys() or d.get("boards", {}).keys() != paths.keys():
+        return "unexpected board set"
+    for role, path in paths.items():
         device = devices.get(role, {})
         info = device.get("info") or {}
         board = d.get("boards", {}).get(role, {})
@@ -147,25 +250,120 @@ def p01_error(d, t, driver):
         ):
             return f"{role}: missing or inconsistent RANGE evidence"
         physical.add(info["physical_id"])
-    if len(physical) != 3:
+    if len(physical) != len(paths):
         return "duplicate physical board"
     counts = d["verified"].get("counts", {})
-    if set(counts) != {"A", "B"} or any(
+    if counts.keys() != receivers.keys() or any(
+        type(n) is not int or n < d["count"] for n in counts.values()
+    ):
+        return "unexpected lane set or insufficient records"
+    if set(driver.get("lanes", {})) != cached or any(
         driver.get("lanes", {}).get(role, {}).get(key) != counts[role]
-        for role in counts
+        for role in cached
         for key in ("total", "verified", "prefix")
     ):
         return "frozen lane counts differ"
+    timeouts = (driver.get("bridge") or {}).get("timeouts") if cached else 0
     if (
-        not isinstance((driver.get("bridge") or {}).get("timeouts"), int)
-        or not isinstance(driver.get("retries"), int)
+        type(timeouts) is not int
+        or timeouts < 0
+        or type(driver.get("retries")) is not int
+        or driver["retries"] < 0
         or d["verified"].get("payload_bytes") != sum(counts.values()) * 490
     ):
         return "missing transfer counters or unexpected HE SU payload"
+    if controls:
+        return control_trace_error(d, t, driver, sum(counts[k] for k in cached))
 
 
-def report(path, check=True, *, p01=False, data=None):
+def control_trace_error(d, t, driver, cached_frames):
+    cfg = t["config"]
+    devices = t["devices"]
+    counts = d["verified"]["counts"]
+    if (
+        cfg.get("tx_path") != d["path"]
+        or cfg.get("tx_device_id") != devices["tx"]["device_id"]
+        or cfg.get("fmt") != 4
+        or cfg.get("length") != 490
+        or cfg.get("secondary") != 0
+        or cfg.get("ltf") != "auto"
+        or len(cfg["rx"]) != len(counts)
+        or {x["role"]: (x["device_id"], x["path"]) for x in cfg["rx"]}
+        != {r: (devices[r]["device_id"], path) for r, path in CONTROLS[d["rx"]].items()}
+    ):
+        return "control configuration differs"
+    stamps = [
+        t.get(k + "_ns") for k in ("recording", "draining", "finalizing", "committed")
+    ]
+    if (
+        any(type(n) is not int or n <= 0 for n in stamps)
+        or stamps != sorted(stamps)
+        or (stamps[3] - stamps[1]) / 1e6 != t["drain_ms"]
+        or t.get("failure") is not None
+        or t.get("queue") is not None
+        or len(t["agents"]) != 1
+    ):
+        return "inconsistent Hub timing, outcome or Agent count"
+    agent = t["agents"][0]
+    if (
+        agent.get("type") != "drain"
+        or agent.get("error")
+        or agent["transfer"]["trace_id"] != t["trace_id"]
+        or not agent.get("node_id")
+        or any(
+            dev["node_id"] != agent["node_id"]
+            or dev["firmware_id"] != {"tx": 2, "A": 0, "B": 1}[role]
+            or dev["info"]["slots"] != d["boards"][role]["slots"]
+            for role, dev in devices.items()
+        )
+    ):
+        return "unexpected Agent, role or capacity"
+    if (
+        driver.get("frames") != cached_frames
+        or driver.get("expected") != cached_frames
+        or (
+            not cached_frames
+            and (
+                driver.get("requests") != 0 or driver["retries"] or driver.get("bridge")
+            )
+        )
+        or d["verified"].get("matched") != t.get("matched")
+        or not d["count"] <= t["matched"] <= min(counts.values())
+        or len(t["lanes"]) != len(counts)
+        or {lane["role"]: lane["record_count"] for lane in t["lanes"]} != counts
+        or any(lane.get("missing_reason") for lane in t["lanes"])
+    ):
+        return "inconsistent transfer, lane or match counts"
+
+
+def check_control_request(d):
+    if (
+        d.get("hardware") is not True
+        or d.get("capture") is not True
+        or d.get("visit") is not False
+        or d.get("fault") is not None
+        or d.get("remote_rx") is not None
+        or d.get("slow_remote_ack", False) is not False
+        or {"suppressed", "locations", "delayed_acks"} & d.keys()
+        or d.get("rx") not in CONTROLS
+        or d.get("path") not in ("usb", "ethernet")
+        or (d["rx"] == "wired" and d["path"] != "usb")
+        or d.get("period") not in (10, 50)
+        or d.get("count") not in (100, 1024)
+        or (d.get("channel"), d.get("mode"), d.get("window")) != (11, 4, 16)
+        or type(d.get("warmup")) is not bool
+        or not all(
+            isinstance(d.get(k), str) and d[k].strip()
+            for k in ("id", "series", "software")
+        )
+    ):
+        raise ValueError("expected a local, fault-free P01 control recording")
+
+
+def report(path, check=True, *, p01=False, controls=False, data=None):
     d = data if data is not None else json.loads(path.read_text(encoding="utf8"))
+    if controls:
+        check_control_request(d)
     v = d.get("verified") or {}
     t = d.get("trace") or {}
     a = next((x["transfer"] for x in t.get("agents", []) if x.get("transfer")), {})
@@ -183,6 +381,8 @@ def report(path, check=True, *, p01=False, data=None):
             "build": info.get("build_id", board.get("build")),
             "protocols": info.get("protocols", board.get("protocols")),
         }
+        if controls:
+            builds[role]["physical"] = digest(identities.get(role) or "")
     rec = {
         "id": d["id"],
         "run": d["id"][:13],
@@ -212,8 +412,13 @@ def report(path, check=True, *, p01=False, data=None):
         "payload": v.get("payload_bytes"),
         "steps": len(d.get("progress", [])),
     }
+    if controls:
+        rec.update({key: t.get(key) for key in ("run_id", "trace_id", "package_id")})
+        rec["manifest_sha256"] = v.get("manifest_sha256")
     if "error" in d and d["error"] is not None:
         rec["error"] = d["error"] or "attempt failed"
+        if controls and (v or t.get("state") == "completed"):
+            rec["invalid_evidence"] = True
         return rec
     if (
         rec["selected"] != d["count"]
@@ -225,13 +430,19 @@ def report(path, check=True, *, p01=False, data=None):
         rec["error"] = "no verified result"
     elif d["count"] == 1024 and d["rx"] == "double" and rec["frames"] < 2400:
         rec["error"] = "workload below 2400"
-    elif p01:
-        rec["error"] = p01_error(d, t, f)
-    if (check or p01) and not rec["error"]:
+    elif p01 or controls:
+        rec["error"] = p01_error(d, t, f, controls=controls)
+    if (check or p01 or controls) and not rec["error"]:
         try:
-            rec["replayed"] = verify(path.parent, d)
+            if controls:
+                rec["replayed"] = verify(path.parent, d, controls=True)
+                if rec["replayed"] != rec["frames"]:
+                    raise ValueError("replayed frame count")
+            else:
+                rec["replayed"] = verify(path.parent, d)
         except (
             KeyError,
+            Problem,
             TypeError,
             ValueError,
             RuntimeError,
@@ -307,6 +518,28 @@ def summarize(data):
     return output
 
 
+def measured_cell(samples):
+    """The same warmup, build isolation and first-attempt rules for both gates."""
+    reasons = []
+    if any(r.get("invalid_evidence") for r in samples):
+        reasons.append("invalid evidence")
+    if len({cohort(r) for r in samples if not r["error"]}) > 1:
+        reasons.append("mixed builds or boards")
+        return {"attempts": sum(not r["warmup"] for r in samples)}, reasons
+    stats = statistics(samples)
+    if (
+        stats["warmups"] != 3
+        or stats["bad_warmups"]
+        or not all(r["warmup"] for r in samples[:3])
+    ):
+        reasons.append("need three successful warmups before measurement")
+    if stats["success"] < 30:
+        reasons.append("fewer than 30 successful runs")
+    if stats["attempts"] and stats["success_rate"] < 0.99:
+        reasons.append("first-attempt success below 99%")
+    return stats, reasons
+
+
 def assess_p01(records):
     # Use the intended cell even for a failed discovery with no driver trace.
     cells = {
@@ -333,29 +566,11 @@ def assess_p01(records):
     for key, samples in cells.items():
         path, _, count = key
         p50, p95 = LIMITS_MS[path, count]
-        reasons = []
-        if any(r.get("invalid_evidence") for r in samples):
-            reasons.append("invalid evidence")
-        if len({cohort(r) for r in samples if not r["error"]}) > 1:
-            # Never compute a percentile over incompatible successful runs.
-            reasons.append("mixed builds or boards")
-            stats = {"attempts": sum(not r["warmup"] for r in samples)}
-        else:
-            stats = statistics(samples)
-            if (
-                stats["warmups"] != 3
-                or stats["bad_warmups"]
-                or not all(r["warmup"] for r in samples[:3])
-            ):
-                reasons.append("need three successful warmups before measurement")
-            if stats["success"] < 30:
-                reasons.append("fewer than 30 successful runs")
-            if stats["attempts"] and stats["success_rate"] < 0.99:
-                reasons.append("first-attempt success below 99%")
-            if stats["p50_ms"] is not None and stats["p50_ms"] > p50:
-                reasons.append("P50 above limit")
-            if stats["p95_ms"] is not None and stats["p95_ms"] > p95:
-                reasons.append("P95 above limit")
+        stats, reasons = measured_cell(samples)
+        if stats.get("p50_ms") is not None and stats["p50_ms"] > p50:
+            reasons.append("P50 above limit")
+        if stats.get("p95_ms") is not None and stats["p95_ms"] > p95:
+            reasons.append("P95 above limit")
         summary.append(
             {
                 "cell": key,
@@ -372,6 +587,66 @@ def assess_p01(records):
     }
 
 
+def assess_controls(records, baseline, candidate):
+    if baseline == candidate:
+        raise ValueError("control series must be distinct")
+    groups = {name: defaultdict(list) for name in (baseline, candidate)}
+    software = defaultdict(set)
+    boards = defaultdict(set)
+    seen = defaultdict(set)
+    issues = []
+    for r in sorted(records, key=lambda r: r["id"]):
+        name = r["series"]
+        key = r["rx"], r["path"], r["period"], r["count"]
+        groups[name][key].append(r)
+        software[name].add(r["software"])
+        for field in ("id", "run_id", "trace_id", "package_id", "manifest_sha256"):
+            value = r.get(field)
+            if not value:
+                if not r["error"]:
+                    issues.append(f"{r['run']}: missing {field}")
+            elif value in seen[field]:
+                issues.append(f"{r['run']}: duplicate {field}")
+            else:
+                seen[field].add(value)
+        if not r["error"]:
+            if not r.get("replayed") or r["replayed"] != r["frames"]:
+                issues.append(f"{r['run']}: no complete replay")
+            for role, info in r["boards"].items():
+                boards[role].add(encode(info))
+    for name, cells in groups.items():
+        if len(software[name]) > 1:
+            issues.append(f"{name}: mixed software")
+        for rx in sorted(CONTROLS.keys() - {k[0] for k in cells}):
+            issues.append(f"{name}: missing {rx}")
+    if any(len(versions) > 1 for versions in boards.values()):
+        issues.append("different physical boards or firmware builds")
+    left, right = groups[baseline], groups[candidate]
+    summary = []
+    for key in sorted(left.keys() | right.keys()):
+        entry = {"cell": key, "issues": []}
+        for side, cells in (("baseline", left), ("candidate", right)):
+            stats, reasons = measured_cell(cells.get(key, []))
+            entry[side] = stats
+            entry["issues"].extend(f"{side}: {reason}" for reason in reasons)
+        if not entry["issues"] and not issues:
+            before = Decimal(str(entry["baseline"]["p95_ms"]))
+            after = Decimal(str(entry["candidate"]["p95_ms"]))
+            limit = before * Decimal("1.10")
+            entry["p95_limit_ms"] = float(limit)
+            entry["change_pct"] = float((after - before) * 100 / before)
+            if after > limit:
+                entry["issues"].append("P95 regression above 10%")
+        summary.append(entry)
+    return {
+        "baseline": baseline,
+        "candidate": candidate,
+        "passed": not issues and not any(c["issues"] for c in summary),
+        "issues": issues,
+        "cells": summary,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -379,15 +654,28 @@ def main():
     mode.add_argument(
         "--p01", metavar="SERIES", help="只读验收一个完整系列的双缓存八格"
     )
+    mode.add_argument(
+        "--controls",
+        nargs=2,
+        metavar=("BASELINE", "CANDIDATE"),
+        help="逐格比较单缓存、混合接收、全 USB 的两个完整系列",
+    )
     args = parser.parse_args()
-    formal = args.p01 is not None
-    if formal and not args.p01.strip():
-        parser.error("正式验收需要完整的系列名称")
-    selectors = [args.p01] if formal else args.select
+    formal = args.select is None
+    selectors = args.controls or args.select or [args.p01]
+    if formal and (
+        any(not v.strip() for v in selectors) or len(set(selectors)) != len(selectors)
+    ):
+        parser.error("正式验收需要互不相同的完整系列名")
     found = set()
     records = []
     for path in sorted(Path("lab-backups/bench").glob("*/report.json")):
-        d = json.loads(path.read_text(encoding="utf8"))
+        try:
+            d = json.loads(path.read_text(encoding="utf8"))
+            if not isinstance(d, dict) or not isinstance(d.get("id"), str):
+                raise TypeError("missing experiment ID")
+        except (OSError, TypeError, ValueError) as exc:
+            parser.error(f"{path}: {exc}")
         selected = [
             v
             for v in selectors
@@ -398,11 +686,33 @@ def main():
         if d.get("visit") or d.get("fault") or not d.get("capture"):
             parser.error("请选择未注入故障的单次录制报告")
         found.update(selected)
-        records.append(report(path, p01=formal, data=d))
+        try:
+            if args.controls and d["id"] != path.parent.name:
+                raise ValueError("experiment ID differs from directory")
+            records.append(
+                report(
+                    path,
+                    p01=args.p01 is not None,
+                    controls=args.controls is not None,
+                    data=d,
+                )
+            )
+        except (
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+            AttributeError,
+            OverflowError,
+        ) as exc:
+            parser.error(f"{path}: {exc}")
     if set(selectors) - found:
         parser.error("实验编号或分组不存在")
     result = {"samples": records}
-    if formal:
+    if args.controls:
+        result["controls"] = assess_controls(records, *args.controls)
+        failed = not result["controls"]["passed"]
+    elif args.p01:
         result["p01"] = assess_p01(records)
         failed = not result["p01"]["passed"]
     else:
