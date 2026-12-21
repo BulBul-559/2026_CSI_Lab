@@ -58,6 +58,12 @@ function presenceLabel(l: BoardLink) {
   if (l.paused) return "会话占用中，已暂停空闲探测";
   if (data.value && data.value.at - p.at > 6000)
     return "无线状态已超时，请刷新";
+  if (
+    p.awaiting_wireless &&
+    l.state === "unverified" &&
+    p.result === "heartbeat"
+  )
+    return "有线连接已断开，等待新的无线心跳或询问应答";
   const result: Record<string, string> = {
     reply: "本次询问已应答",
     heartbeat: "收到主动心跳",

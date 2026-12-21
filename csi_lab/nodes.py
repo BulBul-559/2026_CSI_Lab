@@ -20,6 +20,7 @@ from .store import digest, emit, encode, now, one, uid
 router = APIRouter()
 wire = APIRouter(prefix="/node/v1")
 LEASE = control.LEASE
+HEARTBEAT_CACHE_MS = 3000
 
 
 class Pair(Body):
@@ -80,7 +81,7 @@ class Presence(Body):
         "busy",
         "unsupported",
     ]
-    age_ms: int = Field(default=0, ge=0, le=3000)
+    age_ms: int = Field(default=0, ge=0, le=HEARTBEAT_CACHE_MS)
     via: Label | None = None
 
 
@@ -290,6 +291,10 @@ def hello(request: Request, data: Hello):
         }
 
 
+def wired_ids(boards):
+    return {b["firmware_id"] for b in boards if b["path"] in ("usb", "ethernet")}
+
+
 @wire.post("/exchange")
 def exchange(request: Request, data: Ping):
     store = request.app.state.store
@@ -316,7 +321,13 @@ def exchange(request: Request, data: Ping):
                 register_identities(cx, latest)
             caps["trial_protocol"] = data.scan.trial_protocol
             caps["queue_protocol"] = data.scan.queue_protocol
+            stamp = now()
+            prior_presence = caps.get("presence", {})
             if stable_links(latest) != stable_links(caps["devices"]):
+                # Only compare real scans. The hello list may be a configured hint.
+                if caps.get("scanned_at"):
+                    for fid in wired_ids(caps["devices"]) - wired_ids(latest):
+                        caps.setdefault("wired_lost_at", {})[str(fid)] = stamp
                 caps["route_revision"] = caps.get("route_revision", 0) + 1
                 caps.pop("checks", None)
                 caps.pop("presence", None)
@@ -329,20 +340,38 @@ def exchange(request: Request, data: Ping):
                     "BAD_PRESENCE",
                     "无线核验与设备清单不匹配",
                 )
-                stamp = now()
                 reports = {}
                 for p in data.scan.presence:
                     key = str(p.firmware_id)
                     previous = caps.get("presence", {}).get(key, {})
                     seen = previous.get("seen_at")
+                    proof = previous.get("proof_at", 0)
                     if p.result in ("reply", "heartbeat"):
                         seen = stamp - p.age_ms
-                    misses = (
-                        previous.get("misses", 0) + 1 if p.result == "timeout" else 0
-                    )
+                        # Age is sampled before INFO and transport. A repeated
+                        # broadcast can look newer on arrival. After cable loss
+                        # allow a nonce reply immediately, or wait out the cache.
+                        proof = max(
+                            proof,
+                            stamp
+                            if p.result == "reply"
+                            else stamp - HEARTBEAT_CACHE_MS,
+                        )
+                    misses = 0
+                    if p.result == "timeout":
+                        # INFO changes invalidate positive checks for the whole
+                        # node, but cannot undo consecutive misses via this relay.
+                        prior = prior_presence.get(key, {})
+                        if (
+                            prior.get("result") == "timeout"
+                            and prior.get("via") == p.via
+                        ):
+                            misses = prior["misses"]
+                        misses += 1
                     reports[key] = {
                         **p.model_dump(),
                         "seen_at": seen,
+                        "proof_at": proof,
                         "at": stamp,
                         "misses": misses,
                         "manual": bool(data.scan.refresh_id),

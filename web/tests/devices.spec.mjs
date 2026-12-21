@@ -1,5 +1,39 @@
 import { expect, test } from "@playwright/test";
 
+test("有线断开后不把旧广播标为在线", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/v1/inventory", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const board = json.devices.find((b) => b.firmware_id === 1);
+    board.state = "unverified";
+    board.links = [
+      {
+        ...board.links[0],
+        path: "cache",
+        port: "cache-1",
+        info: null,
+        state: "unverified",
+        presence: {
+          result: "heartbeat",
+          at: json.at,
+          seen_at: null,
+          awaiting_wireless: true,
+        },
+      },
+    ];
+    await route.fulfill({ response, json });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "管理", exact: true }).click();
+  const card = page
+    .locator(".boards section")
+    .filter({ hasText: "有线连接已断开" });
+  await expect(card.locator(".pill")).toHaveText("待核验");
+  await expect(card).toContainText("等待新的无线心跳或询问应答");
+  await expect(card).not.toContainText("收到主动心跳");
+});
+
 test("同板各路径核验冲突时显示具体原因与各自回执", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.route("**/api/v1/inventory", async (route) => {

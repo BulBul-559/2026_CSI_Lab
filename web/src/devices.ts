@@ -54,7 +54,8 @@ export type BoardLink = {
     via?: string;
     manual: boolean;
     misses: number;
-    seen_at?: number;
+    seen_at?: number | null;
+    awaiting_wireless?: boolean;
     at: number;
   };
   state: State;

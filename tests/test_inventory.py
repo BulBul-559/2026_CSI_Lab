@@ -103,6 +103,78 @@ def test_wireless_presence_refresh_and_lease(hub, monkeypatch):
         assert state() == "offline"
 
 
+def test_wired_loss_invalidates_cached_heartbeats_across_relays(hub, monkeypatch):
+    with ExitStack() as stack:
+        _, plans = create_plans(hub)
+        req = {"task_id": plans[0]["task_id"], "task_version": 2}
+        main = Node(hub, stack, "PC-A", [2, 0])
+        other = Node(hub, stack, "MiniHost", [1])
+        b = {"firmware_id": 1, "hardware_id": "usb-1", "port": "COM9"}
+        scan(main, [TX, A])
+        stamp = checked(hub.get("inventory"))["at"]
+        monkeypatch.setattr("csi_lab.nodes.now", lambda: stamp)
+        monkeypatch.setattr("csi_lab.inventory.now", lambda: stamp)
+
+        def update(node, bridge, result, age=0):
+            payload = {
+                **node.peer,
+                "last_command_no": node.no,
+                "scan": {
+                    "devices": [
+                        {**bridge, "info": board_info(bridge["firmware_id"])},
+                        {**CACHE, "cache_fallback": True, "info": board_info(0)},
+                    ],
+                    "presence": [
+                        {
+                            "firmware_id": 0,
+                            "result": result,
+                            "age_ms": age,
+                            "via": bridge["port"],
+                        }
+                    ],
+                },
+            }
+            checked(node.c.post("exchange", json=payload))
+            return checked(hub.get("inventory"))["devices"][0]
+
+        assert update(other, b, "reply")["state"] == "detected"
+        stamp += 100
+        # Reproduce the cached 1073 ms heartbeat on the first USB-free scan.
+        dev = update(main, TX, "heartbeat", 1073)
+        assert dev["state"] == "unverified"
+        assert len(dev["links"]) == 2
+        assert all(link["presence"]["awaiting_wireless"] for link in dev["links"])
+        assert (
+            hub.post("sessions/preflight", json=req).json()["error"]["code"]
+            == "DEVICE_OFFLINE"
+        )
+        stamp += 1200
+        assert update(main, TX, "heartbeat", 2273)["state"] == "unverified"
+        # Delay between reading the relay and reporting can skew estimated age.
+        assert update(main, TX, "heartbeat", 1100)["state"] == "unverified"
+        stamp += 2000
+        assert update(main, TX, "timeout")["state"] == "unverified"
+        assert update(main, TX, "timeout")["links"][0]["state"] == "offline"
+        changed = {**TX, "firmware": "updated description"}
+        link = update(main, changed, "timeout")["links"][0]
+        assert link["state"] == "offline" and link["presence"]["misses"] == 3
+        assert hub.post("sessions/preflight", json=req).status_code == 409
+        assert update(main, TX, "heartbeat", 100)["state"] == "verified"
+        assert (
+            checked(hub.post("sessions/preflight", json=req))["devices"]["A"]["port"]
+            == "cache-0"
+        )
+        scan(main, [TX, A])
+        stamp += 100
+        assert update(main, TX, "reply")["state"] == "verified"
+        assert update(main, TX, "timeout")["state"] == "verified"
+        scan(main, [TX, A])
+        assert (
+            checked(hub.post("sessions/preflight", json=req))["devices"]["A"]["port"]
+            == "COM13"
+        )
+
+
 def test_inventory(hub):
     with ExitStack() as stack:
         a = Node(hub, stack, "PC-A", [2, 0])

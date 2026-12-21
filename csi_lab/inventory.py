@@ -88,8 +88,12 @@ def directory(cx, epoch):
                        last_seen_at,revoked_at FROM node ORDER BY created_at""",
     )
     cutoff = now() - LEASE
+    wired_lost = {}
     for n in items:
         caps = json.loads(n.pop("capabilities") or "{}")
+        if not n["revoked_at"] and caps.get("hub_epoch") == epoch:
+            for key, at in caps.get("wired_lost_at", {}).items():
+                wired_lost[key] = max(at, wired_lost.get(key, 0))
         n["online"] = bool(
             not n["revoked_at"]
             and caps.get("hub_epoch") == epoch
@@ -135,6 +139,17 @@ def directory(cx, epoch):
         n["devices"] = [
             b for b in n["devices"] if not (fallback(b) and b["firmware_id"] in claimed)
         ]
+        # A second PC may have heard the same board before its cable disappeared.
+        for key, report in n["presence"].items():
+            lost = wired_lost.get(key)
+            if lost and report.get("proof_at", 0) < lost:
+                report.update(seen_at=None, awaiting_wireless=True)
+        for b in n["devices"]:
+            if b["path"] in ("air", "cache"):
+                lost = wired_lost.get(str(b["firmware_id"]))
+                check = n["checks"].get(check_key(b))
+                if lost and check and check["at"] <= lost:
+                    del n["checks"][check_key(b)]
     return items
 
 
@@ -345,7 +360,10 @@ def owners(cx, epoch):
                 if (
                     board["path"] in ("air", "cache")
                     and report
-                    and radio_state(report, stamp) == "offline"
+                    and (
+                        report.get("awaiting_wireless")
+                        or radio_state(report, stamp) == "offline"
+                    )
                 ):
                     continue
                 available.setdefault(board["firmware_id"], []).append((node, board))
