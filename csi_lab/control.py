@@ -327,6 +327,20 @@ def storage_status(store, profile):
 def reserve(cx, who, hub, data, profile, *, trial=False, queue_id=None):
     joint_lock.guard(cx, queue_id)
     require(
+        not one(cx, "SELECT 1 FROM mode_operation WHERE state IN ('queued','switching')"),
+        409,
+        "MODE_BUSY",
+        "设备应用切换中，请等待重新核验",
+    )
+    require(
+        not one(cx, "SELECT 1 FROM iq_run WHERE state IN ('queued','recording','stopping')"),
+        409, "SESSION_BUSY", "IQ 采集尚未清场",
+    )
+    require(
+        not one(cx, "SELECT 1 FROM iq_observation WHERE state IN ('queued','observing','stopping')"),
+        409, "SESSION_BUSY", "IQ 观测尚未释放设备",
+    )
+    require(
         not current(cx) and not active_run(cx), 409, "SESSION_BUSY", "请先停止当前会话"
     )
     require(

@@ -11,6 +11,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = (
     "csi_lab/hardware/__init__.py",
+    "csi_lab/hardware/port_guard.py",
+    "csi_lab/hardware/iq_mode.py",
     "csi_lab/hardware/protocol.py",
     "csi_lab/hardware/serial_io.py",
     "csi_lab/hardware/transport.py",

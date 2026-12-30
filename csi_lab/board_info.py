@@ -7,11 +7,59 @@ from contextlib import closing
 from serial.tools import list_ports
 
 from .capacity import range_issue
+from .hardware.iq_mode import ModeError, ModeInfo
 from .hardware.protocol import Lab
 from .hardware.serial_io import open_port
 from .hardware.transport import Ethernet
 
 SERIALS = {"68B1A67CFFBCF0118841157148E9DE0F": 2, "5C94142152": 0, "5C94141790": 1}
+
+
+def _csi_active(port, fid, expected):
+    """Only MINFO may precede a first CSI probe on a registered dual image."""
+    verify_usb({"hardware_id": expected["serial"], "port": port, "firmware_id": fid})
+    with closing(open_port(port, 921600 if fid == 2 else 4000000)) as wire:
+        wire.timeout = wire.write_timeout = 0.15
+        request = b"\nMINFO\n" if fid == 2 else b"MINFO\n"
+        if wire.write(request) != len(request):
+            return False
+        for _ in range(4):
+            reply = wire.readline(257)
+            if not reply or reply.startswith(b"@MODE "):
+                break
+        info = ModeInfo.parse(reply)
+    return (
+        info.running == "csi"
+        and info.mac == expected["mac"]
+        and info.running_elf == expected["csi_elf"]
+        and info.state == "valid"
+        and info.idle
+    )
+
+
+def unavailable_csi(checks):
+    """Do not remove a legacy board unless explicitly enrolled for dual use."""
+    devices = list_ports.comports()
+    blocked = set()
+    for check in checks:
+        serial = check["serial"]
+        fid = SERIALS.get(serial)
+        if fid is None:
+            continue
+        ports = [p.device for p in devices if p.serial_number == serial]
+        if check["state"] == "blocked":
+            blocked.add(fid)
+        elif not ports:
+            # Wireless candidates may continue only after CSI was attested.
+            if check["state"] != "csi":
+                blocked.add(fid)
+        else:
+            try:
+                if len(ports) != 1 or not _csi_active(ports[0], fid, check):
+                    blocked.add(fid)
+            except (OSError, ValueError, ModeError):
+                blocked.add(fid)
+    return blocked
 
 
 def verify_usb(board):

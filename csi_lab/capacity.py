@@ -23,6 +23,7 @@ def drain_timeout_ms(target, cached_receivers):
 
 
 RANGE_FIRMWARE = "0.5.0"
+DUAL_CSI_FIRMWARE = "0.6.0"
 RANGE_PROTOCOL = 3
 
 
@@ -35,11 +36,9 @@ def range_issue(info):
             + RANGE_FIRMWARE
             + " 专用版"
         )
-    if (
-        info.get("protocols") != [RANGE_PROTOCOL]
-        or info.get("firmware") != RANGE_FIRMWARE
+    if info.get("protocols") != [RANGE_PROTOCOL] or info.get("firmware") not in (
+        RANGE_FIRMWARE,
+        DUAL_CSI_FIRMWARE,
     ):
-        return (
-            "固件不兼容，请将参与板卡统一升级到 " + RANGE_FIRMWARE + " 的 RANGE 专用版"
-        )
+        return "固件不兼容，请统一升级参与板卡并确认 CSI 应用仅支持 RANGE v3"
     return None

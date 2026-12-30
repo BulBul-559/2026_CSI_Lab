@@ -49,8 +49,7 @@ import { origin, type Origin } from "./movement";
 import { useQueueOptions } from "./stationQueue";
 const props = defineProps<{ queueId: string; direct?: boolean }>(),
   emit = defineEmits<{ exit: [] }>();
-const root = "queues/" + props.queueId,
-  token = requestId();
+const root = "queues/" + props.queueId;
 const map = mapGuide(),
   preview = ref(false);
 const simple = fieldMode(),
@@ -183,6 +182,8 @@ const pathSummary = computed(() => {
 });
 let timer = 0,
   alive = true,
+  token = "",
+  epoch = 0,
   sequence = 0,
   inspection = 0,
   reviewRequest = 0,
@@ -298,14 +299,45 @@ async function refresh(focus = false) {
   if (id !== visitId.value) previous.value = undefined;
   choose(id);
 }
+// A review can release the lease before its HTTP reply reaches this page.
+// Retire the previous poll and its timer before any change of execution rights.
+function retirePoll() {
+  clearTimeout(timer);
+  sequence++;
+  const id = ++epoch;
+  return () => alive && id === epoch;
+}
+function schedulePoll() {
+  timer = window.setTimeout(tick, mine.value || q.value?.held ? 800 : 2500);
+}
+function execution(fn: (current: () => boolean) => Promise<void>) {
+  action(async () => {
+    const current = retirePoll();
+    try {
+      await fn(current);
+    } catch (e) {
+      if (current()) throw e;
+    } finally {
+      if (current()) schedulePoll();
+    }
+  });
+}
 async function tick() {
+  const id = epoch;
+  const current = () => alive && id === epoch;
   try {
-    if (mine.value && Date.now() - last > 4500) {
+    if (
+      mine.value &&
+      !q.value?.stop_requested &&
+      run.value?.intent !== "cancelled" &&
+      Date.now() - last > 4500
+    ) {
       await api(root + "/lease", { token });
+      if (!current()) return;
       last = Date.now();
     }
     const state = await api(root + "/status");
-    if (!alive) return;
+    if (!current()) return;
     activeLine.value = state.active_line || "";
     paths.value = state.paths || {};
     run.value = state.run;
@@ -313,34 +345,37 @@ async function tick() {
       if (q.value?.version !== state.version) await refresh();
       else if (reviewError.value && !readingReview.value) void loadPending();
     }
-    lost.value = "";
+    if (current()) lost.value = "";
   } catch (e) {
+    if (!current()) return;
     lostConnection();
     if (!lost.value && mine.value)
       settings.value?.signal("fault", run.value?.run_id || visitId.value);
     lost.value = (e as Error).message;
     if (mine.value && Date.now() - last > 17000) mine.value = false;
   } finally {
-    if (alive) timer = window.setTimeout(tick, q.value?.held ? 800 : 2500);
+    if (current()) schedulePoll();
   }
 }
 useFieldHandoff(lostConnection, () => {
   // A new operator cannot renew, pause or review under the previous token.
+  retirePoll();
   mine.value = false;
   reset();
+  schedulePoll();
 });
 onMounted(async () => {
+  const id = epoch;
   try {
     await refresh(true);
   } catch (e) {
-    error.value = (e as Error).message;
+    if (alive && id === epoch) error.value = (e as Error).message;
   }
-  if (alive) void tick();
+  if (alive && id === epoch) void tick();
 });
 onUnmounted(() => {
   alive = false;
-  sequence++;
-  clearTimeout(timer);
+  retirePoll();
 });
 function inspect(ready = false) {
   action(async () => {
@@ -372,7 +407,7 @@ function arrival(p: Point) {
   };
 }
 function begin() {
-  action(async () => {
+  execution(async (valid) => {
     const v = visit.value,
       ck = scan.value;
     if (
@@ -399,7 +434,7 @@ function begin() {
       ),
     );
     const data = {
-      token,
+      token: requestId(),
       visit_id: v.visit_id,
       fingerprint: ck.fingerprint,
       accept_differences: accept.value,
@@ -412,6 +447,8 @@ function begin() {
     clearInspection();
     const current = inspection;
     await api(root + "/start", data, "POST", q.value!.version);
+    if (!valid()) return;
+    token = data.token;
     mine.value = true;
     placed.value =
       document.hidden || current !== inspection ? undefined : snapshot;
@@ -421,24 +458,26 @@ function begin() {
   });
 }
 function pause() {
-  action(async () => {
+  execution(async (valid) => {
     lostConnection();
     await api(root + "/pause", { token });
-    await refresh();
+    if (valid()) await refresh();
   });
 }
 function cancel(reason: string) {
-  action(async () => {
+  execution(async (valid) => {
     const r = run.value;
     if (!r || !mine.value || lost.value || active.value?.run_id !== r.run_id)
       return;
     lostConnection();
-    run.value = await api(
+    const cancelled = await api<Run>(
       "runs/" + r.run_id + "/cancel",
       { package_id: r.package_id, reason, token },
       "POST",
       r.version,
     );
+    if (!valid()) return;
+    run.value = cancelled;
     await refresh();
   });
 }
@@ -457,7 +496,7 @@ function open(line: Line) {
   });
 }
 function submit(ids: string[], decision?: Decision) {
-  action(async () => {
+  execution(async (valid) => {
     if (!ids.length || !canReview.value) return;
     if (
       !decision &&
@@ -478,7 +517,7 @@ function submit(ids: string[], decision?: Decision) {
       );
       return { ...item, decision: "accepted", evidence };
     });
-    await api(
+    const result = await api<Pick<Queue, "lease_until">>(
       root + "/reviews",
       {
         visit_id: visitId.value,
@@ -488,10 +527,12 @@ function submit(ids: string[], decision?: Decision) {
       "POST",
       q.value!.version,
     );
+    if (!valid()) return;
+    if (result.lease_until === null) mine.value = false;
     const currentVisit = visitId.value;
     await refresh();
     if (
-      !alive ||
+      !valid() ||
       !finished.value ||
       visitId.value !== currentVisit ||
       q.value?.held

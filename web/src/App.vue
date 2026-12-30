@@ -25,6 +25,9 @@ import {
   who,
   error,
   api,
+  detectIQSupport,
+  hubInfo,
+  iqSupported,
   action,
   busy,
   allPages,
@@ -42,13 +45,28 @@ const CoverageBoard = defineAsyncComponent(() => import("./CoverageBoard.vue"));
 const VisitConsole = defineAsyncComponent(() => import("./VisitConsole.vue"));
 import SceneEditor from "./SceneEditor.vue";
 import Terminals from "./Terminals.vue";
+declare const __CSI_BUILD__: {
+  version: string;
+  commit: string | null;
+  builtAt: string;
+};
+const build = __CSI_BUILD__;
+const builtAt = new Date(build.builtAt).toLocaleString("zh-CN", {
+  hour12: false,
+});
 const Room = defineAsyncComponent(() => import("./Room.vue"));
 const Jobs = defineAsyncComponent(() => import("./Jobs.vue"));
 const Datasets = defineAsyncComponent(() => import("./Datasets.vue"));
 const ConsolePage = defineAsyncComponent(() => import("./ConsolePage.vue"));
-const route = ref(location.hash);
+const IQReplay = defineAsyncComponent(() => import("./IQReplay.vue"));
+const IQPlans = defineAsyncComponent(() => import("./IQPlans.vue"));
+const IQQueue = defineAsyncComponent(() => import("./IQQueue.vue"));
+const hash = ref(location.hash);
+const route = computed(() =>
+  hash.value === "#observe/iq" && !iqSupported.value ? "#observe" : hash.value,
+);
 window.addEventListener("hashchange", () => {
-  route.value = location.hash;
+  hash.value = location.hash;
   error.value = "";
 });
 const mode = computed(() =>
@@ -56,7 +74,7 @@ const mode = computed(() =>
     ? "overview"
     : route.value === "#manage"
       ? "manage"
-      : route.value === "#observe"
+      : ["#observe", "#observe/iq"].includes(route.value)
         ? "observe"
         : "collect",
 );
@@ -104,8 +122,15 @@ function enterPlan() {
     }
     const view = await room.value?.snapshot();
     if (!view) throw Error("点位列表仍在加载，请稍后再试。");
-    if (!view.tx || !view.rx)
-      throw Error("请先保存至少一个 BS 基站点和一个 UE 终端点。");
+    const listen =
+      currentJob.value?.kind === "iq" &&
+      currentJob.value.scope.source === "listen";
+    if (!view.rx || (!listen && !view.tx))
+      throw Error(
+        listen
+          ? "监听至少需要一个接收点。"
+          : "请先保存至少一个 BS 基站点和一个 UE 终端点。",
+      );
     if (view.drafts)
       throw Error("还有未保存的预览点，请先保存或移除后再锁定。");
     lock.value = view;
@@ -157,17 +182,36 @@ function openRow(row: CatalogRow) {
     location.hash = row.station_id ? "station/" + row.station_id : "";
   });
 }
+function returnToIQ(entry: {
+  project_id: string;
+  scene_version_id: string;
+  job_id: string;
+}) {
+  action(async () => {
+    const p = await api<Project>("projects/" + entry.project_id);
+    await select(p, entry.scene_version_id);
+    if (!jobs.value.some((j) => j.job_id === entry.job_id && j.kind === "iq"))
+      throw Error("原 IQ Job 已不可用，请返回采集页。");
+    switchJob(entry.job_id);
+    planning.value = true;
+    location.hash = "";
+  });
+}
 const currentJob = computed(() =>
   jobs.value.find((j) => j.job_id === selectedJob.value),
 );
 const addingJob = ref(false);
 const proposedName = ref("");
 const copyLayout = ref(false);
+const acquisition = ref<"csi" | "listen" | "scheduled">("csi");
 
 async function selectScene(s: Scene | undefined, preferred?: string) {
-  const list: Job[] = s
+  const available: Job[] = s
     ? (await api("scenes/" + s.scene_version_id + "/jobs")).items
     : [];
+  const list = available.filter(
+    (job) => job.kind !== "iq" || iqSupported.value,
+  );
   const key = "job-" + s?.scene_version_id;
   const active =
     list.find((j) => j.job_id === (preferred || localStorage.getItem(key))) ||
@@ -200,14 +244,20 @@ function promptJob() {
     proposedName.value = "Job " + String(num++).padStart(2, "0");
   } while (names.has(proposedName.value));
   copyLayout.value = false;
+  acquisition.value = "csi";
   addingJob.value = true;
 }
 function createJob() {
   action(async () => {
+    if (!iqSupported.value && acquisition.value !== "csi")
+      throw Error("当前 Hub 未确认支持 IQ，请刷新页面重新检查。");
     const data = await api(
       "scenes/" + scene.value!.scene_version_id + "/layouts",
       {
         name: proposedName.value,
+        ...(acquisition.value === "csi"
+          ? {}
+          : { kind: "iq", source: acquisition.value }),
         copy_job_id: copyLayout.value ? currentJob.value?.job_id : undefined,
         copy_scene_points: copyLayout.value && !currentJob.value,
       },
@@ -228,7 +278,11 @@ const form = ref(false),
 const details = ref({ name: "", place: "", owner: "", description: "" });
 const base = computed(() => "projects/" + project.value?.project_id);
 async function setup() {
-  who.value = await api("access/me");
+  const [identity] = await Promise.all([
+    api<Operator>("access/me"),
+    detectIQSupport(),
+  ]);
+  who.value = identity;
   people.value = (await api("operators")).items;
   projects.value = await allPages("projects");
   const current = projects.value.find(
@@ -454,6 +508,18 @@ function addPerson() {
         @exit="backFromField('overview')"
       />
     </main>
+    <IQReplay v-else-if="route === '#observe/iq'" />
+    <IQQueue
+      v-else-if="
+        iqSupported &&
+        /^#iq-queue\/[\da-f-]{36}(?:\/[\da-f-]{36}\/[\da-f-]{36})?$/.test(route)
+      "
+      :key="route"
+      :job="route.split('/')[1]"
+      :plan="route.split('/')[2]"
+      :station="route.split('/')[3]"
+      @exit="returnToIQ"
+    />
     <ConsolePage
       v-else-if="/^#(observe|station\/[\da-f-]{36})$/.test(route)"
       :key="mode"
@@ -525,7 +591,8 @@ function addPerson() {
             @change="switchJob(($event.target as HTMLSelectElement).value)"
           >
             <option v-for="j in jobs" :key="j.job_id" :value="j.job_id">
-              {{ j.name }}{{ j.independent_layout ? "" : " · 旧版共享点位" }}
+              {{ j.name }}{{ j.kind === "iq" ? " · IQ" : ""
+              }}{{ j.independent_layout ? "" : " · 旧版共享点位" }}
             </option>
           </select>
           <button
@@ -570,6 +637,12 @@ function addPerson() {
           v-if="planning === 'datasets'"
           :scene="scene"
           :key="scene.scene_version_id + ':' + planRefresh"
+        />
+        <IQPlans
+          v-else-if="iqSupported && planning && currentJob?.kind === 'iq'"
+          :job="currentJob"
+          :key="selectedJob + ':' + planRefresh"
+          @changed="jobChanged"
         />
         <Jobs
           v-else-if="planning"
@@ -631,6 +704,22 @@ function addPerson() {
               maxlength="100"
               v-model.trim="proposedName"
           /></label>
+          <label v-if="iqSupported"
+            >采集类型
+            <select v-model="acquisition">
+              <option value="csi">CSI · 信道状态</option>
+              <option value="listen">IQ · 频段监听</option>
+              <option value="scheduled">IQ · 定时发射与接收</option>
+            </select>
+          </label>
+          <small v-if="iqSupported && acquisition !== 'csi'"
+            >{{
+              acquisition === "listen"
+                ? "只需布置接收点，可不设 BS。"
+                : "为每个发射时隙选择 BS，接收端记录时域样本。"
+            }}
+            计划预览不会操作板卡。</small
+          >
           <label class="inline"
             ><input type="checkbox" v-model="copyLayout" />复制「{{
               currentJob?.name || "原场景"
@@ -683,8 +772,7 @@ function addPerson() {
         {{ lock.tx }} 个 BS 基站点 · {{ lock.rx }} 个 UE 终端点
       </div>
       <p>
-        进入采集计划后，所有点位和顺序都只能浏览，即使删除全部任务也不能解锁。之后仍可为已有
-        BS 基站点追加任务。
+        进入采集计划后，所有点位和顺序都只能浏览，即使删除全部任务也不能解锁。之后仍可为已有点位追加任务。
       </p>
       <p v-if="!currentJob?.independent_layout">
         此旧版布局由同一场景的多个 Job 共用，锁定对它们同时生效。
@@ -743,6 +831,16 @@ function addPerson() {
         </button>
       </form>
       <Terminals v-if="who.local && isLocal" />
+      <section class="stack" aria-label="系统版本">
+        <strong>工作台 v{{ build.version }}</strong>
+        <small v-if="hubInfo">
+          Hub v{{ hubInfo.version }} · 数据库结构 {{ hubInfo.schema }}
+        </small>
+        <small v-else>Hub 版本与数据库结构暂不可用</small>
+        <small
+          >网页构建于 {{ builtAt }} · Git {{ build.commit ?? "未记录" }}</small
+        >
+      </section>
     </div>
   </div>
 </template>

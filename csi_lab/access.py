@@ -297,6 +297,9 @@ def switch(request: Request, data: Switch):
             "UPDATE client_session SET operator_id=?,version=version+1 WHERE token_hash=?",
             (data.operator_id, session_key(request, session_token(request))),
         )
+        # Returning to an earlier operator must not revive an approval from
+        # another tab. Invalidate before any later bridge preflight can run.
+        cx.execute("DELETE FROM iq_confirmation WHERE client_id=?", (who["client_id"],))
         return Change(
             "client.operator_changed",
             who["client_id"],

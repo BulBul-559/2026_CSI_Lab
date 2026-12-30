@@ -25,7 +25,13 @@ static const uint8_t *address(int n){return n==0?external0:macs[n];}
 // Independent of the measurement epoch. Never arm, drain or retune for presence.
 enum { ANNOUNCE=6, PRESENCE_QUERY=7, PRESENCE_REPLY=8, BOARD_QUERY=9 };
 static atomic_uint last_beat[3], echoed[3];
+#ifdef LAB_IQ_SYNC_BENCH
+// Avoid queued idle unicasts competing with the single authorized reference.
+static const char iq_sync_no_announce[] __attribute__((used, retain)) =
+    "CSI-LAB/SYNC/NO-ANNOUNCE/1";
+#else
 static int64_t next_beat;
+#endif
 static bool idle_radio(void){
     return !ready && !until && source<0 && owner<0 && recorder<0 && target<0;
 }
@@ -97,7 +103,9 @@ static void init_control(void){
     ESP_ERROR_CHECK(esp_now_register_recv_cb(on_control));
 }
 static void home(void){
+#ifndef LAB_IQ_SYNC_BENCH
     next_beat=esp_timer_get_time()+350000+id*290000;
+#endif
     release_cache();
     until=0;ready=false;owner=-1;source=-1;
     if(esp_timer_is_active(timer))esp_timer_stop(timer);
@@ -115,11 +123,13 @@ static void service_control(void){
     if(owner>=0&&!until)home();
     control_t m;
     if(!xQueueReceive(controls,&m,0)){
+#ifndef LAB_IQ_SYNC_BENCH
         int64_t now=esp_timer_get_time();
         if(idle_radio()&&now>=next_beat){
             next_beat=now+1900000+id*37000;
             for(int i=0;i<3;i++)if(i!=id)send_presence(i,ANNOUNCE,(unsigned)now|1);
         }
+#endif
         return;
     }
     int sender=m.op>>8,op=m.op&255;

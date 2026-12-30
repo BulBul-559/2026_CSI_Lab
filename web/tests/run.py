@@ -14,7 +14,7 @@ import uvicorn
 
 web = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(web.parent))
-from simulator import simulate
+from simulator import SimulatedIQ, simulate
 
 from csi_lab.app import create_app
 from csi_lab.views import standalone
@@ -54,6 +54,9 @@ def run():
             else:
                 raise TimeoutError("Hub startup")
             with simulate(server.config.app.state.store):
+                if os.getenv("LAB_TEST_IQ") == "1":
+                    service = server.config.app.state.iq_recording
+                    service.adapter = SimulatedIQ(service)
                 return subprocess.run(
                     [
                         "node",

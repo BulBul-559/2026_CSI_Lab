@@ -13,9 +13,17 @@ router = APIRouter()
 
 
 def _layout(cx, plan_id, task):
-    tx = find(cx, "tx_site", task["tx_site_id"])
-    site = {k: tx[k] for k in ("tx_site_id", "code", "reference")}
-    site["xyz_m"] = [tx[k] for k in "xyz"]
+    def point_for(site_id):
+        tx = find(cx, "tx_site", site_id)
+        site = {k: tx[k] for k in ("tx_site_id", "code", "reference")}
+        site["xyz_m"] = [tx[k] for k in "xyz"]
+        return site
+
+    site = point_for(task["tx_site_id"]) if task["tx_site_id"] else None
+    layout = {}
+    if task.get("kind") == "iq":
+        ids = dict.fromkeys(s["bs"] for s in json.loads(task["radio"])["tx_slots"])
+        layout["tx_sites"] = [point_for(key) for key in ids]
     stations = {}
     for row in cx.execute(
         """SELECT p.ordinal,p.station_id,p.required,r.role,l.location_id,
@@ -41,6 +49,7 @@ def _layout(cx, plan_id, task):
     return {
         "scene": unpack_scene(find(cx, "scene_version", scene_id)),
         "tx": site,
+        **layout,
         "stations": list(stations.values()),
     }
 

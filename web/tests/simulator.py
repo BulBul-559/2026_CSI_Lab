@@ -2,6 +2,7 @@
 
 import secrets
 import threading
+import zlib
 from contextlib import contextmanager
 
 from fastapi.testclient import TestClient
@@ -11,6 +12,53 @@ from csi_lab.capacity import CACHE_TARGET, cache_slots
 from csi_lab.frames import Frame
 from csi_lab.nodes import node_app
 from csi_lab.store import digest, now, uid
+
+
+class SimulatedIQ:
+    """A single wired S31 in the disposable Playwright Hub."""
+
+    def __init__(self, service):
+        self.service = service
+        self.boot = secrets.token_hex(8)
+        with service.store.transaction(True) as cx:
+            cx.execute(
+                "UPDATE device SET physical_id='f00000000002' WHERE firmware_id=2"
+            )
+
+    def choices(self):
+        return [("f00000000002", "s31-iq8-20m-179456", 2462000000)]
+
+    def preflight(self, device, profile, hz):
+        return dict(
+            physical_id=device["physical_id"],
+            board=device["model"],
+            profile=profile["id"],
+            boot_id=self.boot,
+            application="csi",
+            sample_count=profile["sample_count"],
+            sample_rate_hz=profile["sample_rate_hz"],
+            center_hz=hz,
+            order="IQ",
+            order_verified=False,
+            silence_verified=False,
+            iq_elf="b" * 64,
+        )
+
+    def batch(self, pre, stop, rounds):
+        for n in range(1, rounds + 1):
+            if stop.wait(0.08) or not self.service.authorized():
+                return
+            raw = bytes((n, 7)) * pre["sample_count"]
+            meta = dict(
+                pre,
+                application="iq",
+                boot_id="2" * 16,
+                round=n,
+                receipt=f"DATA 179456 {zlib.crc32(raw):08x} 42 1 8973 179456",
+            )
+            yield raw, meta
+        self.boot = secrets.token_hex(8)
+        meta.update(recovery="confirmed", restored_boot_id=self.boot)
 
 
 class Boards:

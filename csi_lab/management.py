@@ -16,7 +16,7 @@ ALIASES = ("p", "j", "t", "g", "i")
 JOINS = (
     "visible_project p",
     "JOIN visible_scene_version v ON v.project_id=p.project_id JOIN visible_job j USING(scene_version_id)",
-    "JOIN visible_task t USING(job_id) JOIN visible_tx_site x ON x.tx_site_id=t.tx_site_id",
+    "JOIN visible_task t USING(job_id) LEFT JOIN visible_tx_site x ON x.tx_site_id=t.tx_site_id",
     """JOIN visible_station s ON s.task_id=t.task_id JOIN visible_run r ON r.station_id=s.station_id
        JOIN plan_station ps ON ps.station_id=r.station_id AND ps.plan_version_id=r.plan_version_id
        JOIN visible_package g ON g.run_id=r.run_id""",
@@ -25,7 +25,7 @@ JOINS = (
 FIELDS = (
     "p.project_id, p.name project_name",
     "j.job_id,j.name job_name,j.scene_version_id,v.revision_no scene_revision",
-    "t.task_id,t.name task_name,t.channel,t.mode_id,x.code tx_code,t.tx_site_id",
+    "t.task_id,t.kind signal_kind,t.name task_name,t.channel,t.mode_id,x.code tx_code,t.tx_site_id",
     "r.station_id,r.leg,substr(r.leg,1,2) direction,r.target_count,r.plan_version_id,ps.ordinal, (SELECT revision_no FROM plan_version pv WHERE pv.plan_version_id=r.plan_version_id) plan_revision,g.package_id,g.status,g.matched,g.triggered_at",
     "l.code location_code,d.label device_label",
 )

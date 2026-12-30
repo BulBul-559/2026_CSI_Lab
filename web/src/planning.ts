@@ -27,6 +27,7 @@ export type Capabilities = {
   cache_limit: number;
 };
 export type Job = {
+  kind?: "csi" | "iq";
   job_id: string;
   independent_layout: number;
   layout_locked: number;
@@ -34,6 +35,7 @@ export type Job = {
   name: string;
   version: number;
   scope: {
+    source?: "listen" | "scheduled";
     direction?: Direction;
     tx_site_ids: string[];
     radio_options: Radio[];

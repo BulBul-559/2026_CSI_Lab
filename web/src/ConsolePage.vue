@@ -17,7 +17,7 @@ import {
   CirclePlay,
   RotateCcw,
 } from "lucide-vue-next";
-import { action, busy, api, backFromField } from "./api";
+import { action, busy, api, backFromField, iqSupported } from "./api";
 import { outstanding, useQueueOptions } from "./stationQueue";
 import { labels, useFieldConsole, useFieldHandoff } from "./useFieldConsole";
 import type { MapStation, PlanCoverage, Progress } from "./mapModel";
@@ -257,6 +257,10 @@ function back() {
     <div v-else class="line heading">
       <button class="outline" @click="back"><ArrowLeft />返回</button>
       <h1>实时观测</h1>
+      <div v-if="iqSupported" class="switch" aria-label="信号类型">
+        <button class="on" aria-pressed="true">CSI</button>
+        <a href="#observe/iq">IQ 回放</a>
+      </div>
     </div>
     <p
       v-if="!station && (!online || stateMessage)"

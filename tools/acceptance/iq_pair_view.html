@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>CSI Lab · 双接收窗口复核</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f1f5fb; --ink: #142744; --muted: #475e7c; --blue: #084caa;
+  --line: #d4e0ef; --paper: white; --second: #ac4c16; --select: #e8f1ff;
+}
+@media(prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #0e1b2f; --paper: #162843; --line: #39506c; --blue: #8bbcff;
+    --ink: #edf4ff; --muted: #b6c8e3; --second: #ffaf77; --select: #213e65;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; color: var(--ink); background: var(--bg);
+  font: 15px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+header { background: #053980; color: white; }
+main, header div { max-width: 1090px; margin: auto; padding: 22px; }
+header div {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 15px; padding-block: 13px;
+}
+header b { font-size: 20px; white-space: nowrap; }
+header span { font-size: 13px; color: #e4ecff; }
+h1, h2, p, figure { margin: 0; }
+h1 { font-size: clamp(23px, 4vw, 32px); letter-spacing: -.03em; }
+h2 { font-size: 18px; }
+p, small, figcaption { color: var(--muted); }
+p { margin: 4px 0 12px; }
+figcaption { font-size: 13px; }
+nav, .bar, .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bar { justify-content: space-between; }
+.legend { gap: 15px; font-size: 13px; }
+.legend b::before { content: ""; display: inline-block; width: 20px; border-top: 3px solid; margin: 0 5px 4px 0; }
+.legend b:first-child { color: var(--blue); }
+.legend b:last-child { color: var(--second); }
+button {
+  padding: 7px 13px; font: inherit; font-weight: 600; color: var(--muted);
+  border: 1px solid var(--line); background: var(--paper); border-radius: 8px; cursor: pointer;
+}
+button[aria-pressed=true] { color: var(--blue); background: var(--select); border-color: var(--blue); }
+button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+article { background: var(--paper); padding: 20px 23px; margin: 16px 0; border: 1px solid var(--line); border-radius: 15px; }
+#kpi { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 0; }
+#kpi div { padding: 15px 22px; }
+#kpi b { display: block; font-size: 23px; overflow-wrap: anywhere; }
+#kpi small { font-size: 14px; }
+svg { width: 100%; display: block; color: var(--muted); margin: 5px 0; }
+#events button { padding: 5px 12px; font-size: 14px; }
+footer { margin: 14px 0 22px; font-size: 14px; }
+ul { margin: 6px 0; padding-left: 21px; }
+#status { color: var(--blue); font-weight: 600; font-size: 14px; margin-top: 10px; }
+@media(max-width: 650px) {
+  main, header div { padding: 13px; }
+  #kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #kpi div, article { padding: 12px; }
+  #kpi b { font-size: 19px; }
+  button { font-size: 13px; padding: 7px 9px; }
+  #events button { padding: 5px 9px; }
+  header span { text-align: right; }
+  nav { gap: 5px; }
+}
+</style>
+</head>
+<body>
+<header><div><b>CSI Lab</b><span id="radio"></span></div></header>
+<main>
+<h1>同一帧在两路接收中相差多少？</h1>
+<p>选择轮次和帧，比较原始采样序号与按本轮标记校正后的波形。每轮独立估计偏移和漂移。</p>
+<nav id="cases" aria-label="已核验的轮次"></nav>
+<article id="kpi" aria-live="polite"></article>
+<article>
+  <div class="bar">
+    <h2>完整接收窗口</h2>
+    <div class="legend"><b id="first"></b><b id="second"></b></div>
+  </div>
+  <figure>
+    <div id="whole"></div>
+    <figcaption>按接收板各自的原始样本序号绘制，每 128 对取平均功率。虚线为参考路的帧起点。A、B 用于拟合，V 单独验证，D 为目标帧。</figcaption>
+  </figure>
+  <p id="status"></p>
+</article>
+<article>
+  <div class="bar">
+    <h2>帧起点附近的波形</h2>
+    <nav id="events" aria-label="选择标记或目标帧"></nav>
+  </div>
+  <p id="numbers"></p>
+  <nav id="compare" aria-label="图示时间轴"></nav>
+  <figure>
+    <div id="detail"></div>
+    <figcaption>以参考路解出的帧起点为 0，每 8 对取平均功率。校正仅换算第二路各均值的横坐标。放大图在两路的共同范围内绘制，仅使用完整分组，不补零或插值。</figcaption>
+  </figure>
+</article>
+<footer>
+  <h2>怎样理解结果</h2>
+  <ul>
+    <li>各轮均通过帧校验、发送者、时隙、轮次、目标内容和相对拟合检查。这里只展示所选轮次，不能据此估算稳定成功率。</li>
+    <li>偏移为拟合直线在参考路序号 0 处的截距。漂移表示两路序号换算的斜率相对 1 的偏差。时间按标称采样率换算，样本对从 0 计。</li>
+    <li>V 残差只反映独立标记与拟合预测的差距。残差为零也不能证明 ADC 同步、绝对时延或载波相干。</li>
+    <li>数字功率按 I² + Q² 的均值相对于 128² 换算，最低显示 −80 dBFS。增益与分量顺序未经独立标定，接收功率不能直接换算成 dBm。</li>
+  </ul>
+</footer>
+</main>
+<script>
+const data=%%%DATA%%%;
+const el = id => document.getElementById(id);
+const round = (x, digits=3) => Number(x.toFixed(digits));
+const signed = x => (x > 0 ? "+" : "") + round(x);
+const targetCount = r => r.marks.filter(t => t.id.startsWith("D")).length;
+const firstTarget = r => r.marks.findIndex(t => t.id.startsWith("D"));
+let run = 0, which = firstTarget(data[0]), corrected = 0;
+
+function buttons(id, labels, selected, choose) {
+  const box = el(id);
+  box.replaceChildren(...labels.map((label, i) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.setAttribute("aria-pressed", String(i === selected));
+    b.onclick = () => {
+      choose(i);
+      render();
+      box.children[i].focus({preventScroll: true});
+    };
+    return b;
+  }));
+}
+
+function plot(id, series, x0, x1, labels, unit) {
+  const whole = id === "whole";
+  const w = Math.max(el(id).clientWidth, 230), h = whole ? 201 : 233;
+  const left = 42, right = w - 19, top = 34, bottom = h - 30;
+  const low = Math.min(-40, ...series.map(s => 10 * Math.floor(Math.min(...s.db) / 10)));
+  const X = x => left + (x - x0) / (x1 - x0) * (right - left);
+  const Y = y => top + (5 - y) / (5 - low) * (bottom - top);
+  let s = '<svg viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="' +
+    (whole ? '原始窗口' : '帧起点') + '双路功率">';
+  const label = (x, y, t, a="middle") => '<text x="' + x + '" y="' + y +
+    '" fill="currentColor" text-anchor="' + a + '" font-size="12">' + t + '</text>';
+  s += label(2, 15, "dBFS", "start") + label(right, 15, unit, "end");
+  for (let k=0; k>=low; k-=low < -60 ? 20 : 10) {
+    s += '<path d="M' + left + ' ' + Y(k) + 'H' + right + '" stroke="var(--line)"/>';
+    s += label(left-7, Y(k)+4, k, "end");
+  }
+  const ticks = whole ? [0,2,4,6,8] : Array.from({length:5}, (_,i) => round(x0 + i*(x1-x0)/4, 2));
+  for (const t of ticks) if (x0 <= t && t <= x1) s += label(X(t), h-8, t);
+  for (const [pos, tag] of labels) {
+    s += '<path d="M' + X(pos) + ' ' + (top-4) + 'V' + bottom +
+         '" stroke="currentColor" stroke-dasharray="3 4" opacity=".55"/>' + label(X(pos), 21, tag);
+  }
+  series.forEach((line, i) => {
+    const points = line.db.map((v, j) =>
+      X(line.start + j*line.step).toFixed(2) + "," + Y(v).toFixed(2)).join(" ");
+    s += '<polyline points="' + points + '" stroke="var(--' + (i ? 'second' : 'blue') +
+      ')" stroke-opacity=".86" stroke-width="' + (whole ? 1.2 : 1.7) + '" fill="none"/>';
+  });
+  el(id).innerHTML = s + "</svg>";
+}
+
+function draw() {
+  const r = data[run], m = r.marks[which], speed = r.samplesPerUs;
+  plot("whole", r.overview, 0, r.n / (1000 * speed), r.marks.map(t => [t.pos[0] / (1000 * speed), t.id]), "ms");
+  plot("detail", [m.lines[0], m.lines[1+corrected]], ...m.range, [[0,"起点"]], "µs");
+}
+
+function render() {
+  const r=data[run], m=r.marks[which], speed=r.samplesPerUs;
+  el("radio").textContent = "CH11 · " + r.centerMHz + " MHz　/　" + speed + " MSa/s";
+  el("first").textContent = "参考路 · " + r.models[0];
+  el("second").textContent = "第二路 · " + r.models[1];
+  buttons("cases", data.map((q,i) =>
+    (data.length > 1 ? (i+1) + " / " : "") + "第 " + q.round + " 轮 · " +
+    targetCount(q) + " 时隙 · " + q.models.join(" + ")), run,
+    i => {run=i; which=firstTarget(data[i]); corrected=0;});
+  buttons("compare", ["原始采样序号", "按本轮标记校正"], corrected, i => corrected=i);
+  buttons("events", r.marks.map(t => t.id), which, i => which=i);
+  el("kpi").innerHTML = [
+    ["每路采样时长", round(r.n/(speed*1000),4) + " ms"],
+    ["第二路相对偏移", signed(r.shift/speed) + " µs"],
+    ["共同样本对", r.common.toLocaleString("en-US")],
+    ["V 标记残差", round(r.residual) + " 对"]
+  ].map(([k,v]) => "<div><small>" + k + "</small><b>" + v + "</b></div>").join("");
+  el("status").textContent = "双路目标帧一致。三个标记的最低相关系数为 " + r.corr.toFixed(4) +
+    "，拟合漂移为 " + signed(r.drift) + " ppm。参考路共同区间为 [" + r.interval.join(", ") + ")。";
+  el("numbers").textContent = m.id + " 的前导起点在参考路第 " + m.pos[0] + " 对、第二路第 " +
+    m.pos[1] + " 对，相差 " + signed(m.pos[1]-m.pos[0]) + " 对。此处拟合差为 " +
+    signed(m.pos[0] * (r.scale - 1) + r.shift) + " 对。";
+  draw();
+}
+render();
+window.addEventListener("resize", draw);
+</script>
+</body>
+</html>

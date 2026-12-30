@@ -19,10 +19,11 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .board import SERIALS, Driver, PartialReadError, scan_links
-from .board_info import enrich
+from .board_info import enrich, unavailable_csi
 from .capacity import RANGE_PROTOCOL
 from .discovery import RoutedHTTPS, Routes
 from .frames import Frame, pack
+from .hardware.port_guard import PortGuard
 from .trial import Trial
 
 
@@ -320,6 +321,7 @@ class Agent:
         scanner=None,
         probe=None,
         describe=enrich,
+        scan_ids=None,
     ):
         self.call = call
         self.peer = {"node_id": node_id, "node_instance_id": str(uuid.uuid4())}
@@ -328,6 +330,9 @@ class Agent:
         self.scanner = scanner
         self.probe = probe
         self.describe = describe
+        self.scan_ids = set(SERIALS.values() if scan_ids is None else scan_ids)
+        self.scan_guard = None
+        self.excluded = set()
         self.refresh_id = None
         self.scan = None
         self.upload = None
@@ -345,6 +350,51 @@ class Agent:
         self.trial = None
         self.showing = None
         self.preview = None
+
+    def _blocked(self, purpose):
+        policy = self.call("scan-gate", {**self.peer, "purpose": purpose})
+        if policy.get("pause", True):
+            return None
+        checks = [
+            c for c in policy["checks"] if SERIALS.get(c["serial"]) in self.scan_ids
+        ]
+        blocked = unavailable_csi(checks) if checks else set()
+        if blocked and blocked != self.excluded:
+            print(
+                f"CSI 已跳过板卡 {sorted(blocked)}。如需恢复，请在本机管理页核验有线连接并切回 CSI。",
+                flush=True,
+            )
+        self.excluded = blocked
+        return blocked
+
+    def _idle_scan(self, info):
+        guard = self.scan_guard
+        if guard and not guard.acquire(timeout=0):
+            return
+        try:
+            request_id = self.refresh_id
+            blocked = self._blocked("idle") if guard else set()
+            if blocked is None or self.allowed or self.exit.is_set():
+                return
+            latest = self.scanner(blocked) if blocked else self.scanner()
+            if blocked:
+                latest["devices"] = [
+                    b for b in latest["devices"] if b["firmware_id"] not in blocked
+                ]
+            if self.probe and info.get("accept_presence") and not self.allowed:
+                latest["presence"] = self.probe(latest["devices"], bool(request_id))
+                latest["refresh_id"] = request_id
+            if info.get("board_info") == 1 and not self.allowed:
+                self.describe(latest)
+                latest["trial_protocol"] = 1
+                if info.get("queue_protocol") == 1:
+                    latest["queue_protocol"] = 1
+            if not self.allowed:
+                self.driver.set_inventory(latest["devices"])
+                self.scan = latest
+        finally:
+            if guard:
+                guard.release()
 
     def heartbeat(self):
         offered = 0
@@ -433,6 +483,16 @@ class Agent:
         evidence = {"config_hash": p["config_hash"], "frame_epoch": p["frame_epoch"]}
         if kind in ("configure", "trial_prepare"):
             self.close()
+            if self.scan_guard:
+                with self.scan_guard:
+                    blocked = self._blocked("configure")
+                    if blocked is None or any(
+                        p["devices"][r]["firmware_id"] in blocked
+                        for r in p["assigned_roles"]
+                    ):
+                        raise Rejected(
+                            "IQ 设备尚未释放或未核实，请在本机管理页核验并切回 CSI"
+                        )
             self.session = c["session_id"]
         if (
             c["session_id"] != self.session
@@ -651,6 +711,8 @@ class Agent:
         if info.get("readout_protocol") != RANGE_PROTOCOL:
             raise Rejected("Hub 未确认 RANGE v3，请升级 Hub 并重启")
         self.peer["hub_epoch"] = info["hub_epoch"]
+        if info.get("scan_guard") == 1:
+            self.scan_guard = PortGuard(info["hub_epoch"])
         next_scan = 0
         beat = threading.Thread(target=self.heartbeat, name="heartbeat")
         with (
@@ -681,7 +743,7 @@ class Agent:
                                 self.preview.append(rows)
                         elif (
                             self.scanner
-                            and info.get("accept_scan")
+                            and (info.get("accept_scan") or self.scan_guard)
                             and not self.allowed
                             and (
                                 time.monotonic() >= next_scan
@@ -692,24 +754,7 @@ class Agent:
                                 )
                             )
                         ):
-                            request_id = self.refresh_id
-                            latest = self.scanner()
-                            if (
-                                self.probe
-                                and info.get("accept_presence")
-                                and not self.allowed
-                            ):
-                                latest["presence"] = self.probe(
-                                    latest["devices"], bool(request_id)
-                                )
-                                latest["refresh_id"] = request_id
-                            if info.get("board_info") == 1 and not self.allowed:
-                                self.describe(latest)
-                                latest["trial_protocol"] = 1
-                                if info.get("queue_protocol") == 1:
-                                    latest["queue_protocol"] = 1
-                            self.driver.set_inventory(latest["devices"])
-                            self.scan = latest
+                            self._idle_scan(info)
                             next_scan = time.monotonic() + 2
                     else:
                         self.perform(c, deadline)
@@ -751,6 +796,14 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _scan_links(args, excluded=()):
+    if excluded:
+        args = argparse.Namespace(
+            **{**vars(args), "ids": [i for i in args.ids if i not in excluded]}
+        )
+    return scan_links(args)
+
+
 def main():
     from .presence import poll
 
@@ -787,17 +840,14 @@ def main():
             if api.routes:
                 api.local = threading.local()
                 api.routes.select(api.ctx)
-            scan = scan_links(args)
-            # v1 hello accepts only one entry per device. The idle scan reports
-            # extra usable routes when the Hub advertises that extension.
-            boards = {}
-            for board in scan["devices"]:
-                boards.setdefault(board["firmware_id"], board)
+            # Even Ethernet detection sends INFO. Wait for Hub policy before
+            # the first active probe, including after an Agent reconnect.
             Agent(
                 api.call,
                 cred["node_id"],
-                list(boards.values()),
-                scanner=lambda: scan_links(args),
+                [],
+                scanner=lambda excluded=(): _scan_links(args, excluded),
+                scan_ids=args.ids,
                 probe=poll,
             ).run()
             return

@@ -28,7 +28,11 @@ static void describe_board(char *out){
     // Protocol mask, band mask, CSI mode mask, and paths are explicit.
     // An unallocated fallback pool has unknown capacity until ARM.
     snprintf(out,sizeof(((board_info_t*)0)->text),
+#ifdef LAB_CSI_IMAGE
+        "@CAP 1 %d %02x%02x%02x%02x%02x%02x 0.6.0 "
+#else
         "@CAP 1 %d %02x%02x%02x%02x%02x%02x 0.5.0 "
+#endif
         "%02x%02x%02x%02x%02x%02x%02x%02x %08x%08x %llu %d %u %d 4 %d %x %s %d |%s %s",
         id,m[0],m[1],m[2],m[3],m[4],m[5],
         sha[0],sha[1],sha[2],sha[3],sha[4],sha[5],sha[6],sha[7],boot_hi,boot_lo,

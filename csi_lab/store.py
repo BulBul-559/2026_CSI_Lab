@@ -102,6 +102,18 @@ class Store:
         return cx
 
     @contextmanager
+    def live_reader(self):
+        """Independent read-only statements, no transaction spanning device I/O."""
+        cx = self._connect()
+        try:
+            cx.execute("PRAGMA query_only=ON")
+            # _connect uses autocommit. Each completed SELECT releases its
+            # snapshot so revocations committed between probes take effect.
+            yield cx
+        finally:
+            cx.close()
+
+    @contextmanager
     def transaction(self, write=False):
         if write:
             self.writer.acquire()
@@ -142,23 +154,21 @@ class Store:
                     ) != {"sha256": checksum}:
                         raise RuntimeError("迁移摘要不一致")
                     continue
-                # The layout migration rebuilds both point tables, preserving every
-                # referenced ID. SQLite only allows FK enforcement changes outside BEGIN.
-                if index == 10:
+                # Rebuilding referenced tables requires toggling SQLite FK
+                # enforcement outside BEGIN. Validate before committing the swap.
+                rebuild = index in (10, 18)
+                if rebuild:
                     cx.execute("PRAGMA foreign_keys=OFF")
                 with cx:
                     cx.executescript("BEGIN IMMEDIATE;\n" + sql)
-                    if (
-                        index == 10
-                        and cx.execute("PRAGMA foreign_key_check").fetchone()
-                    ):
-                        raise RuntimeError("点位迁移引用校验失败，已回滚")
+                    if rebuild and cx.execute("PRAGMA foreign_key_check").fetchone():
+                        raise RuntimeError(f"迁移 {index} 引用校验失败，已回滚")
                     cx.execute(
                         "INSERT INTO schema_migration VALUES (?,?,?)",
                         (index, checksum, now()),
                     )
                     cx.execute(f"PRAGMA user_version={index}")
-                if index == 10:
+                if rebuild:
                     cx.execute("PRAGMA foreign_keys=ON")
             if not one(cx, "SELECT 1 FROM operator WHERE is_default"):
                 cx.execute(

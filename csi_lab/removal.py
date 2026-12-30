@@ -88,6 +88,12 @@ class Plan:
         # Sessions and node command numbers are protocol cursors. Preserve them
         # even when a task is gone, but never detach an active session.
         tasks = self.ids["task"] if parent else [self.station["task_id"]]
+        if parent and one(
+            cx,
+            f"SELECT 1 FROM iq_run JOIN station USING(station_id) WHERE task_id IN {IDS}",
+            encode(tasks),
+        ):
+            self.blocked = "包含 IQ 实验记录，请保留原计划和原始数据"
         queues = list(
             cx.execute(
                 f"""SELECT DISTINCT q.queue_id,q.version,q.owner,

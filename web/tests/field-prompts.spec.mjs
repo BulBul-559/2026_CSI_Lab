@@ -140,6 +140,66 @@ for (const { joint, offline } of [
   );
 }
 
+test("联合队列旧续租晚于审核和新授权返回，不误报也不掩盖本轮故障", async ({
+  page,
+}) => {
+  const { queue } = await publish(page, 2, false, 0);
+  const { queue_id } = await queue();
+  const root = "**/api/v1/queues/" + queue_id;
+  const approve = button(page, "整组通过");
+  const start = async () => {
+    await button(page, "核验本站设备").click();
+    await page.getByRole("button", { name: "现场环境已就绪" }).click();
+    await button(page, "确认并开始本站").click();
+    await expect(approve).toBeEnabled({ timeout: 12000 });
+  };
+  await page.goto("/#queue/" + queue_id);
+  await enableTransferOnly(page);
+  await button(page, "现场设置").click();
+  await flag(page, "回传完成").uncheck();
+  await button(page, "现场设置").click();
+  await start();
+
+  // Deliver a real first-visit lease to the simulated Hub only when the same
+  // terminal owns the next visit. The old request must be rejected by the Hub.
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const lease = root + "/lease";
+  await page.route(
+    lease,
+    async (route) => {
+      await gate;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  const late = await page.waitForRequest(lease);
+  try {
+    await approve.click();
+    await expect(page.locator(".console")).toContainText("1 / 2 组通过");
+    await start();
+  } finally {
+    release();
+  }
+  const rejected = await late.response();
+  expect(rejected.status()).toBe(409);
+  expect((await rejected.json()).error.code).toBe("LEASE_LOST");
+  await page.waitForResponse(root + "/status");
+  expect(await pulses(page)).toEqual([]);
+  await expect(page.locator(".console")).not.toContainText("状态更新中断");
+
+  // A request for the current lease failing is still actionable.
+  await page.route(lease, (route) => route.abort(), { times: 1 });
+  await expect
+    .poll(() => pulses(page), { timeout: 8000 })
+    .toEqual([[80, 50, 80]]);
+  await expect(approve).toBeEnabled();
+  await approve.click();
+  await expect(page.locator(".console")).toContainText("2 / 2 组通过");
+});
+
 for (const joint of [false, true]) {
   test(
     (joint ? "联合队列" : "单任务") + "静置时主动取消不触发设备异常或回传完成",

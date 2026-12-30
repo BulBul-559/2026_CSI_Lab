@@ -5,6 +5,7 @@ import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import BoundedSemaphore
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -22,6 +23,17 @@ from . import (
     control,
     coverage,
     datasets,
+    iq,
+    iq_capture,
+    iq_esr2,
+    iq_local,
+    iq_modes,
+    iq_observe,
+    iq_plans,
+    iq_recording,
+    iq_records,
+    iq_replay,
+    iq_schedule,
     joint,
     management,
     nodes,
@@ -84,7 +96,17 @@ async def stream(request, epoch, after):
             await asyncio.sleep(0.3)
 
 
-def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1]")):
+def create_app(
+    root,
+    bootstrap_code=None,
+    hosts=("127.0.0.1", "localhost", "[::1]"),
+    *,
+    iq_bindings=None,
+    iq_profiles=None,
+    iq_anchor=False,
+    iq_matlab=None,
+    iq_files=(),
+):
     store = Store(root)
     store.open_access = bootstrap_code is None
     store.live = Window()
@@ -97,6 +119,9 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
             archive.recover(store)
             with store.transaction(True) as cx:
                 joint.recover(cx)
+                iq_modes.recover(cx)
+                iq_recording.recover(cx)
+                iq_observe.recover(cx)
             removal.cleanup(store)
             manager = Coordinator(store)
             exports = publisher.Publisher(store)
@@ -105,8 +130,16 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
             try:
                 yield
             finally:
-                manager.stop()
-                exports.stop()
+                try:
+                    app.state.iq_recording.stop_capture()
+                    app.state.iq_observe.close()
+                    app.state.iq_modes.close()
+                    manager.stop()
+                    exports.stop()
+                finally:
+                    # A running offline decoder may outlive all radio work.
+                    # Keep the store open until it has retired its ticket.
+                    app.state.iq_recording.decoder.close()
         finally:
             store.close()
 
@@ -119,6 +152,25 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
     )
     app.state.store = store
     app.state.library = views.Library()
+    app.state.iq_slots = BoundedSemaphore(2)
+    app.state.iq_files = iq_replay.mounts(iq_files)
+    app.state.iq_modes = iq_local.local_service(store, iq_bindings)
+    app.state.iq_recording = iq_recording.RecordingService(store, matlab=iq_matlab)
+    if iq_anchor:
+        if not iq_bindings or iq_anchor is not True:
+            raise ValueError("主动 IQ 台架需要本机三板登记和显式启用")
+        from .iq_capture_anchor import AnchorAdapter
+
+        app.state.iq_recording.anchor = AnchorAdapter(app.state.iq_modes)
+    app.state.iq_observe = iq_observe.ObservationService(store)
+    for service in (app.state.iq_recording, app.state.iq_observe):
+        service.adapter = iq_capture.local_adapter(
+            app.state.iq_modes,
+            iq_profiles,
+            authorized=service.authorized,
+            owns_lease=service.owns_lease,
+            recording=service is app.state.iq_recording,
+        )
     app.state.secret = secrets.token_bytes(32)
     app.state.bootstrap_hash = digest(bootstrap_code) if bootstrap_code else None
     app.state.bootstrap_until = now() + 300000
@@ -237,6 +289,15 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
         management,
         recovery,
         scenes,
+        iq,
+        iq_esr2,
+        iq_modes,
+        iq_observe,
+        iq_plans,
+        iq_recording,
+        iq_schedule,
+        iq_records,
+        iq_replay,
         plans,
         queues,
         radio,

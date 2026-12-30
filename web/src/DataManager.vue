@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from "vue";
+import { ref, computed, onMounted, onUnmounted } from "vue";
 import {
   ChevronRight,
   Maximize2,
@@ -8,7 +8,14 @@ import {
   ListTree,
   ChevronLeft,
 } from "lucide-vue-next";
-import { api, action, busy, type Project, type Scene } from "./api";
+import {
+  api,
+  action,
+  busy,
+  iqSupported,
+  type Project,
+  type Scene,
+} from "./api";
 import {
   type CatalogMode,
   type CatalogRow,
@@ -27,6 +34,7 @@ import RecycleImpact from "./RecycleImpact.vue";
 import { useCatalogListing } from "./useCatalogListing";
 import RecycleBin from "./RecycleBin.vue";
 import CatalogExplorer from "./CatalogExplorer.vue";
+import IQRecords from "./IQRecords.vue";
 const props = defineProps<{
   expanded?: boolean;
   initial: CatalogMode;
@@ -37,7 +45,10 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: []; open: [row: CatalogRow] }>();
 const full = ref(props.expanded);
-const sections = ["层级", "表格", "空间", "回收站"] as const;
+const sections = ["层级", "表格", "空间", "IQ", "回收站"] as const;
+const visibleSections = computed(() =>
+  sections.filter((name) => name !== "IQ" || iqSupported.value),
+);
 const section = ref<(typeof sections)[number]>("层级");
 const reason = ref("");
 const explorer = ref<InstanceType<typeof CatalogExplorer>>();
@@ -222,7 +233,7 @@ function play(row: CatalogRow) {
         <button v-if="!full" @click="full = true"><Maximize2 />完整页面</button>
         <div class="row sections" v-else>
           <button
-            v-for="name in sections"
+            v-for="name in visibleSections"
             :key="name"
             :aria-pressed="section === name"
             @click="navigate(name)"
@@ -239,6 +250,7 @@ function play(row: CatalogRow) {
         </button>
       </div>
       <RecycleBin v-if="section === '回收站'" @changed="reload()" />
+      <IQRecords v-if="iqSupported && section === 'IQ'" :scope="context" />
       <CatalogExplorer
         v-if="full && context"
         v-show="section === '表格' || section === '空间'"
@@ -474,7 +486,7 @@ function play(row: CatalogRow) {
     justify-content: space-between;
   }
   .sections button {
-    padding-inline: 9px;
+    padding-inline: clamp(4px, 1.8vw, 9px);
   }
 }
 .drawer-shade {

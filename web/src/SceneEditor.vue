@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { X, Box } from "lucide-vue-next";
-import { api, busy, action } from "./api";
+import { api, busy, action, iqSupported } from "./api";
 const props = defineProps<{
   initializing?: boolean;
   save: (data: any) => Promise<void>;
@@ -10,6 +10,7 @@ defineEmits(["close"]);
 const description = ref("");
 const empty = ref(false);
 const job = ref("Job 01");
+const kind = ref("csi");
 const unit = ref("m"),
   up = ref("Y"),
   origin = ref("房间坐标原点"),
@@ -29,6 +30,8 @@ function change(e: Event) {
 }
 function submit() {
   action(async () => {
+    if (!iqSupported.value && kind.value !== "csi")
+      throw Error("当前 Hub 未确认支持 IQ，请刷新页面重新检查。");
     let model_asset_id = null,
       registration = null;
     if (!empty.value && file.value) {
@@ -64,6 +67,9 @@ function submit() {
     await props.save({
       description: description.value,
       first_job: job.value,
+      ...(kind.value === "csi"
+        ? {}
+        : { first_job_kind: "iq", first_job_source: kind.value }),
       model_asset_id,
       registration,
       frame: {
@@ -114,6 +120,14 @@ function submit() {
             placeholder="例如 空房，门窗关闭"
         /></label>
       </div>
+      <label v-if="iqSupported"
+        >首个 Job 采集类型
+        <select v-model="kind">
+          <option value="csi">CSI · 信道状态</option>
+          <option value="listen">IQ · 频段监听</option>
+          <option value="scheduled">IQ · 定时发射与接收</option>
+        </select>
+      </label>
       <label
         >模型文件 · GLB 或 STL<input
           type="file"

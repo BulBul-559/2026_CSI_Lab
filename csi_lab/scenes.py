@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Form, Request, Response, UploadFile
 from pydantic import Field
@@ -88,6 +89,8 @@ class Scene(Body):
     registration: Registration | None = None
     conditions: dict[str, str] = Field(default_factory=dict)
     first_job: Label | None = None
+    first_job_kind: Literal["csi", "iq"] = "csi"
+    first_job_source: Literal["listen", "scheduled"] | None = None
 
 
 def unpack_scene(scene):
@@ -153,7 +156,13 @@ def insert_scene(cx, who, project_id, data, registration):
         (now(), project_id),
     )
     if data.first_job:
-        create_layout(cx, key, data.first_job)
+        create_layout(
+            cx,
+            key,
+            data.first_job,
+            kind=data.first_job_kind,
+            iq_source=data.first_job_source,
+        )
     return Change(
         "scene.created",
         key,

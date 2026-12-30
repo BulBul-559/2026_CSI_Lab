@@ -11,8 +11,9 @@ import {
   RefreshCw,
   Radio,
 } from "lucide-vue-next";
-import { api, action, busy, who } from "./api";
+import { api, action, busy, who, iqSupported } from "./api";
 import BoardDetails from "./BoardDetails.vue";
+import BoardMode from "./BoardMode.vue";
 import DeviceCheck from "./DeviceCheck.vue";
 import Topology from "./Topology.vue";
 import type { Connections } from "./devices";
@@ -298,6 +299,11 @@ onMounted(() => action(refresh));
             }}</small
           >
           <BoardDetails :board="b" @reload="reload" />
+          <BoardMode
+            v-if="localManagement && iqSupported"
+            :device-id="b.device_id"
+            :name="b.alias || b.label"
+          />
           <template
             v-for="link in b.links.filter(
               (l, i, all) =>

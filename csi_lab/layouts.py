@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from typing import Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import Field
@@ -81,15 +82,21 @@ def lock_layout(request: Request, job_id: str, data: ConfirmLayout):
         job = find(cx, "job", job_id)
         match(request, job)
         layout = writable_points(cx, request)
+        listening = (
+            job["kind"] == "iq" and json.loads(job["scope"])["source"] == "listen"
+        )
         for table, expected in (("tx_site", data.tx_hash), ("location", data.rx_hash)):
             require(
-                cx.execute(
+                (listening and table == "tx_site")
+                or cx.execute(
                     f"SELECT 1 FROM {table} WHERE scene_version_id=? AND job_id IS ? LIMIT 1",
                     layout.params,
                 ).fetchone(),
                 409,
                 "NO_POINTS",
-                "至少保存一个发射点和一个接收点",
+                "监听至少保存一个 UE 接收点"
+                if listening
+                else "至少保存一个发射点和一个接收点",
             )
             require(
                 expected == layout_hash(cx, layout, table),
@@ -111,12 +118,24 @@ def lock_layout(request: Request, job_id: str, data: ConfirmLayout):
     return command(request, data, apply)
 
 
-def create_layout(cx, scene_id, name, source=None):
+def create_layout(cx, scene_id, name, source=None, *, kind="csi", iq_source=None):
+    require(
+        (kind == "iq" and iq_source in ("listen", "scheduled"))
+        or (kind == "csi" and iq_source is None),
+        422,
+        "BAD_SOURCE",
+        "IQ 请选择监听或主动测量，CSI 不接受 IQ 信号来源",
+    )
     key = uid()
+    scope = (
+        encode({"name": name, "source": iq_source})
+        if kind == "iq"
+        else empty_scope(name)
+    )
     cx.execute(
-        """INSERT INTO job(job_id,scene_version_id,name,scope,created_at,updated_at,independent_layout)
-           VALUES(?,?,?,?,?,?,1)""",
-        (key, scene_id, name, empty_scope(name), now(), now()),
+        """INSERT INTO job(job_id,scene_version_id,name,scope,created_at,updated_at,independent_layout,kind)
+           VALUES(?,?,?,?,?,?,1,?)""",
+        (key, scene_id, name, scope, now(), now(), kind),
     )
     if source:
         require(source.scene == scene_id, 409, "WRONG_SCENE", "只能复制本场景的点位")
@@ -135,6 +154,8 @@ def create_layout(cx, scene_id, name, source=None):
 
 class NewLayout(Body):
     name: Label
+    kind: Literal["csi", "iq"] = "csi"
+    source: Literal["listen", "scheduled"] | None = None
     copy_job_id: Label | None = None
     copy_scene_points: bool = False
 
@@ -148,7 +169,9 @@ def add_layout(request: Request, scene_id: str, data: NewLayout):
             source = layout_for(find(cx, "job", data.copy_job_id))
         elif data.copy_scene_points:
             source = layout
-        key = create_layout(cx, scene_id, data.name, source)
+        key = create_layout(
+            cx, scene_id, data.name, source, kind=data.kind, iq_source=data.source
+        )
         return Change(
             "job.created", key, {"job_id": key, "url": f"/api/v1/jobs/{key}"}, 201
         )
@@ -219,7 +242,7 @@ def locked_ids(cx, layout, table):
     # Task combination indices refer to the full ordered TX list, not just one site.
     ids = set()
     for row in cx.execute(
-        """SELECT scope FROM job j WHERE j.scene_version_id=?
+        """SELECT scope FROM job j WHERE j.kind='csi' AND j.scene_version_id=?
            AND (CASE WHEN j.independent_layout THEN j.job_id END) IS ?
            AND EXISTS (SELECT 1 FROM task t WHERE t.job_id=j.job_id)""",
         layout.params,
@@ -291,7 +314,7 @@ def adjust_tx_scope(cx, layout, order):
     # No task yet: preserve the user's subset of transmitters in the new order.
     for j in rows(
         cx,
-        """SELECT * FROM job j WHERE scene_version_id=?
+        """SELECT * FROM job j WHERE j.kind='csi' AND scene_version_id=?
                 AND (CASE WHEN independent_layout THEN job_id END) IS ?
                 AND NOT EXISTS (SELECT 1 FROM task t WHERE t.job_id=j.job_id)""",
         *layout.params,

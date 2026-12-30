@@ -36,6 +36,8 @@ def test_agent_zip_and_isolated_startup(tmp_path):
             "__init__",
             "agent",
             "hardware/__init__",
+            "hardware/port_guard",
+            "hardware/iq_mode",
             "hardware/protocol",
             "hardware/serial_io",
             "hardware/transport",

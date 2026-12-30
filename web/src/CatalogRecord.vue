@@ -53,6 +53,13 @@ function info(kind: CatalogMode, row: CatalogRow) {
     case "tasks":
       if (!row.radio)
         return [row.job_name, row.tx_code, "无射频配置"].join(" · ");
+      if (row.signal_kind === "iq")
+        return [
+          row.job_name,
+          row.radio.source === "listen" ? "IQ 监听" : "IQ 定时收发",
+          Number(row.radio.center_hz) / 1e6 + " MHz",
+          row.active_plan_version_id ? "已发布" : "草稿",
+        ].join(" · ");
       return [
         row.job_name,
         "BS " + row.tx_code,

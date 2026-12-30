@@ -9,6 +9,17 @@ import pack_source
 import pytest
 
 
+def test_firmware_sources_are_explicit_release_inputs():
+    for folder in ("dual", "iq_blocks", "iq_stream"):
+        directory = pack_source.ROOT / "firmware" / folder
+        files = {
+            p.relative_to(pack_source.ROOT).as_posix()
+            for p in directory.iterdir()
+            if p.suffix in {".h", ".c", ".inc", ".csv"}
+        }
+        assert files and files <= pack_source.REQUIRED
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -31,6 +42,8 @@ import pytest
         "csi_lab/hardware/lab_keys.h",
         "experiments/analysis/private-key.py",
         "tools/release/extra.ps1",
+        "tools/acceptance/matlab/response.json",
+        "tools/acceptance/matlab/local.m",
         "web/src/../local.ts",
     ],
 )
@@ -46,6 +59,14 @@ def test_unapproved_files_stop_export(name):
         "csi_lab/signal/waveform.py",
         "docs/design/系统总体架构设计.md",
         "tools/release/pack_source.py",
+        "pytest.ini",
+        "tools/acceptance/matlab/iq_lab_he_decode.m",
+        "tools/acceptance/iq_pair_view.html",
+        "tools/acceptance/iq_frame_view.html",
+        "firmware/dual/iq_rx_s31.h",
+        "firmware/dual/mode_bench.c",
+        "firmware/iq_blocks/s31_blocks.inc",
+        "firmware/iq_stream/s31_pump.inc",
         "experiments/analysis/thermal_report.py",
     ],
 )
@@ -69,8 +90,8 @@ def test_versions_from_shipped_files():
         "web/package-lock.json": json.dumps(
             {"version": "0.7.0", "packages": {"": {"version": "0.7.0"}}}
         ),
-        "csi_lab/capacity.py": 'RANGE_FIRMWARE="0.5.0"\nRANGE_PROTOCOL=3',
-        "main/board_info.h": '"@CAP 1 %d 0.5.0 "\n"%llu %d %u %d 4 %d %x %s %d"',
+        "csi_lab/capacity.py": 'RANGE_FIRMWARE="0.5.0"\nDUAL_CSI_FIRMWARE="0.6.0"\nRANGE_PROTOCOL=3',
+        "main/board_info.h": '#ifdef LAB_CSI_IMAGE\n"@CAP 1 %d 0.6.0 "\n#else\n"@CAP 1 %d 0.5.0 "\n#endif\n"%llu %d %u %d 4 %d %x %s %d"',
         "main/readout.h": ".version=3,",
         "csi_lab/migrations/001_schema.sql": "",
     }
@@ -83,8 +104,19 @@ def test_versions_from_shipped_files():
         with ZipFile(data) as z:
             return pack_source.versions(z)
 
-    assert read() == {"app": "0.7.0", "schema": 1, "firmware": "0.5.0", "range": 3}
+    assert read() == {
+        "app": "0.7.0",
+        "schema": 1,
+        "firmware": "0.5.0",
+        "dual_csi_firmware": "0.6.0",
+        "range": 3,
+    }
     for key, replacement in [
+        ("main/board_info.h", fields["main/board_info.h"].replace("0.6.0", "0.5.0")),
+        (
+            "csi_lab/capacity.py",
+            fields["csi_lab/capacity.py"].replace("0.6.0", "0.7.0"),
+        ),
         ("web/package.json", '{"version":"0.6.0"}'),
         ("main/board_info.h", fields["main/board_info.h"].replace(" 4 ", " 7 ")),
         ("main/readout.h", ".version=2,"),

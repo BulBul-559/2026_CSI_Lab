@@ -75,6 +75,7 @@ def scope(cx, spec):
     for plan in spec.plan_version_ids:
         pv = find(cx, "plan_version", plan)
         task = find(cx, "task", pv["task_id"])
+        require(task["kind"] == "csi", 422, "WRONG_KIND", "CSI 数据集不能包含 IQ 计划")
         job = find(cx, "job", task["job_id"])
         require(
             job["scene_version_id"] == scene["scene_version_id"]

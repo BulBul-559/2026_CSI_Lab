@@ -43,6 +43,31 @@ export type Site = {
 export const who = ref<Operator>();
 export const error = ref("");
 export const busy = ref(false);
+// Older development Hubs shared a version with CSI-only builds.
+export const hubInfo = ref<{ version: string; schema: number }>();
+export const iqSupported = ref(false);
+export async function detectIQSupport() {
+  hubInfo.value = undefined;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 3000);
+  try {
+    const response = await fetch("/api/v1/health", {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    const info = response.ok ? await response.json() : null;
+    const schema = info?.schema;
+    if (Number.isSafeInteger(schema) && typeof info?.version === "string") {
+      hubInfo.value = { version: info.version, schema };
+    }
+    iqSupported.value = Number.isSafeInteger(schema) && schema >= 21;
+  } catch {
+    // An unavailable health check must not block CSI access or reset login.
+    iqSupported.value = false;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
 // LAN phones may open the Hub over HTTP, where randomUUID is unavailable.
 export function requestId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
@@ -66,7 +91,15 @@ export async function api<T = any>(
   data?: unknown,
   method = data === undefined ? "GET" : "POST",
   version?: number,
+  signal?: AbortSignal,
 ): Promise<T> {
+  if (
+    !iqSupported.value &&
+    /^(?:iq\/|mode-operations(?:\/|$)|devices\/[^/]+\/(?:probe-bridge|capabilities)$)/.test(
+      path,
+    )
+  )
+    throw Error("当前 Hub 未确认支持 IQ，请刷新页面重新检查。");
   const headers: Record<string, string> = {};
   if (data !== undefined) {
     if (!(data instanceof FormData))
@@ -81,6 +114,7 @@ export async function api<T = any>(
   const response = await fetch("/api/v1/" + path, {
     headers,
     method,
+    signal,
     body: data instanceof FormData ? data : JSON.stringify(data),
   });
   const result = await response.json();

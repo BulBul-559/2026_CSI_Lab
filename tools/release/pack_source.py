@@ -23,6 +23,30 @@ FIXED = {
     "CMakeLists.txt",
     "main/CMakeLists.txt",
     "main/board_info.h",
+    "firmware/dual/lab_mode.h",
+    "firmware/dual/lab_mode.c",
+    "firmware/dual/partitions.csv",
+    "firmware/dual/iq_tx_wire.h",
+    "firmware/dual/iq_rx_bench.h",
+    "firmware/dual/iq_rx_s31.h",
+    "firmware/dual/iq_air_window.c",
+    "firmware/dual/iq_air_window.h",
+    "firmware/dual/iq_remote.c",
+    "firmware/dual/iq_remote.h",
+    "firmware/dual/iq_retained.h",
+    "firmware/dual/iq_retained_radio.c",
+    "firmware/dual/iq_retained_radio.h",
+    "firmware/dual/s31_core_reset.h",
+    "firmware/dual/s31_reset_uart.c",
+    "firmware/dual/mode_bench.c",
+    "firmware/dual/mode_bench.h",
+    "firmware/iq_blocks/s31_blocks.inc",
+    "firmware/iq_blocks/s31_block_plan.h",
+    "firmware/iq_stream/s31_pump.inc",
+    "firmware/iq_stream/s31_stream.c",
+    "firmware/iq_stream/s31_stream.h",
+    "firmware/dual/iq_tx.c",
+    "firmware/dual/iq_tx.h",
     "main/cache_range.h",
     "main/control.h",
     "main/die_temp.h",
@@ -38,6 +62,10 @@ FIXED = {
     "requirements.txt",
     "requirements-hub.txt",
     "requirements-dev.txt",
+    "pytest.ini",
+    "tools/acceptance/matlab/iq_lab_he_decode.m",
+    "tools/acceptance/iq_pair_view.html",
+    "tools/acceptance/iq_frame_view.html",
     "he20_com13.csv",
     "he20_c5_pair.csv",
     "Start-Hub.ps1",
@@ -163,11 +191,19 @@ def versions(z):
     )
     cap = z.read("csi_lab/capacity.py")
     firmware = constant(cap, "RANGE_FIRMWARE")
+    dual = constant(cap, "DUAL_CSI_FIRMWARE")
     protocol = constant(cap, "RANGE_PROTOCOL")
     header = z.read("main/board_info.h").decode()
     readout = z.read("main/readout.h").decode()
+    declarations = re.search(
+        r'#ifdef\s+LAB_CSI_IMAGE\s+"@CAP 1 [^"\n]+ ([0-9.]+) "\s+'
+        r'#else\s+"@CAP 1 [^"\n]+ ([0-9.]+) "\s+#endif\b',
+        header,
+    )
     check(
-        f' {firmware} "' in header
+        declarations
+        and declarations.groups() == (dual, firmware)
+        and dual != firmware
         and protocol == 3
         and "%llu %d %u %d 4 %d %x %s %d" in header
         and re.search(r"\.version\s*=\s*3\s*,", readout),
@@ -190,6 +226,7 @@ def versions(z):
         "app": app,
         "schema": len(migrations),
         "firmware": firmware,
+        "dual_csi_firmware": dual,
         "range": protocol,
     }
 

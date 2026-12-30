@@ -104,6 +104,59 @@ class Ping(Instance):
     telemetry: dict = Field(default_factory=dict)
 
 
+class ScanGate(Instance):
+    hub_epoch: Label
+    purpose: Literal["idle", "configure"]
+
+
+@wire.post("/scan-gate")
+def scan_gate(request: Request, data: ScanGate):
+    """Agent holds PortGuard while reading this snapshot and probing idle links."""
+    store = request.app.state.store
+    with store.transaction() as cx:
+        verify(request, cx, data)
+        local = getattr(store, "local_modes", None)
+        if (
+            not local
+            or one(
+                cx, "SELECT 1 FROM mode_operation WHERE state IN ('queued','switching')"
+            )
+            or one(
+                cx,
+                "SELECT 1 FROM iq_run WHERE state IN ('queued','recording','stopping')",
+            )
+            or one(
+                cx,
+                "SELECT 1 FROM iq_observation WHERE state IN ('queued','observing','stopping')",
+            )
+            or (data.purpose == "idle" and member(cx, data.node_id))
+        ):
+            return {"pause": True}
+        checks = []
+        for board in local.boards.values():
+            info = local.observed.get(board.mac)
+            state = "unknown"
+            if info:
+                state = (
+                    "csi"
+                    if (
+                        info.running == "csi"
+                        and info.running_elf == board.csi_elf
+                        and info.state == "valid"
+                    )
+                    else "blocked"
+                )
+            checks.append(
+                {
+                    "serial": board.serial,
+                    "mac": board.mac,
+                    "csi_elf": board.csi_elf,
+                    "state": state,
+                }
+            )
+        return {"pause": False, "checks": checks}
+
+
 class Revoke(Body):
     reason: Label
     interrupt: bool = False
@@ -314,7 +367,10 @@ def hello(request: Request, data: Hello):
             emit(cx, "node.hello", data.node_id, n["version"] + 1)
         return {
             "hub_epoch": store.epoch,
-            "accept_scan": True,
+            # Older Agents ignore scan_guard, so do not grant those Agents
+            # unrestricted scanning when a local IQ manifest is in use.
+            "accept_scan": not hasattr(store, "local_modes"),
+            "scan_guard": int(hasattr(store, "local_modes")),
             "accept_presence": True,
             "board_info": 1,
             "readout_protocol": RANGE_PROTOCOL,

@@ -90,10 +90,15 @@ def detail_job(cx, key):
     return decode(find(cx, "job", key), "scope")
 
 
-def detail_task(cx, key):
-    return decode(
-        find(cx, "task", key), "radio", "capture", "quality_policy", "install"
-    )
+def require_csi(row):
+    require(row["kind"] == "csi", 409, "WRONG_KIND", "IQ 计划不能使用 CSI 工作流")
+
+
+def detail_task(cx, key, *, csi_only=True):
+    task = find(cx, "task", key)
+    if csi_only:
+        require_csi(task)
+    return decode(task, "radio", "capture", "quality_policy", "install")
 
 
 def combinations(job):
@@ -153,6 +158,7 @@ def new_job(request: Request, scene_id: str, data: Job):
 def configure_job(request: Request, key: str, data: Job):
     def apply(cx, _):
         job = detail_job(cx, key)
+        require_csi(job)
         match(request, job)
         editable(cx, job["scene_version_id"])
         require(job["layout_locked"], 409, "CONFIRM_LAYOUT", "请先确认并锁定点位规划")
@@ -180,6 +186,7 @@ class ExtraTx(Body):
 def extend_tx(request: Request, key: str, data: ExtraTx):
     def apply(cx, _):
         job = detail_job(cx, key)
+        require_csi(job)
         match(request, job)
         editable(cx, job["scene_version_id"])
         require(
@@ -265,6 +272,7 @@ def location_ids(cx, job):
 
 
 def expansion(cx, job, data):
+    require_csi(job)
     require(job["layout_locked"], 409, "CONFIRM_LAYOUT", "请先确认并锁定点位规划")
     require(
         job["scope"]["tx_site_ids"],
@@ -539,7 +547,7 @@ def tasks(request: Request, job_id: str):
 @router.get("/tasks/{task_id}")
 def task_info(request: Request, task_id: str):
     with read(request) as (cx, _):
-        return detail_task(cx, task_id)
+        return detail_task(cx, task_id, csi_only=False)
 
 
 class TaskSettings(Body):
@@ -838,14 +846,23 @@ def station_info(cx, key):
 def view_station(request: Request, key: str):
     with read(request) as (cx, _):
         s = station_info(cx, key)
-        task = detail_task(cx, s["task_id"])
-        tx = find(cx, "tx_site", task["tx_site_id"])
-        s["tx"] = {
-            "code": tx["code"],
-            "xyz_m": [tx[k] for k in "xyz"],
-            "orientation": json.loads(tx["orientation"] or "null"),
-            "reference": tx["reference"],
-        }
+        task = detail_task(cx, s["task_id"], csi_only=False)
+
+        def site(key):
+            tx = find(cx, "tx_site", key)
+            return {
+                "code": tx["code"],
+                "xyz_m": [tx[k] for k in "xyz"],
+                "orientation": json.loads(tx["orientation"] or "null"),
+                "reference": tx["reference"],
+            }
+
+        if task["kind"] == "iq":
+            s["tx_sites"] = {
+                slot["bs"]: site(slot["bs"]) for slot in task["radio"]["tx_slots"]
+            }
+        else:
+            s["tx"] = site(task["tx_site_id"])
         s["job_name"] = find(cx, "job", task["job_id"])["name"]
         s["task"] = task
         return s

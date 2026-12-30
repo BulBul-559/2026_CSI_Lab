@@ -445,6 +445,12 @@ def bind_paths(cx, inventory, planned, requested, target):
         "DEVICE_CONFLICT",
         "物理设备重复",
     )
+    require(
+        len({b["info"]["firmware"] for b in mapping.values()}) == 1,
+        409,
+        "BAD_PROTOCOL",
+        "本组 CSI 固件版本不一致，请统一升级参与板卡后重新检测",
+    )
     return radio, mapping
 
 

@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>CSI Lab · 双收同帧复核</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg:#f2f6fb; --ink:#172c48; --dim:#506681; --blue:#064a9d;
+  --orange:#ad4a0a; --line:#d6e0ef; --paper:#fff; --soft:#e8f2ff;
+}
+@media(prefers-color-scheme:dark) {
+  :root {
+    color-scheme:dark;
+    --bg:#0e1b2f; --ink:#eef4ff; --dim:#b6c8e3; --blue:#8bbcff;
+    --orange:#ffae72; --line:#354f71; --paper:#162843; --soft:#203f64;
+  }
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif; font-variant-numeric:tabular-nums }
+header { background:#053980; color:white }
+header div, main { max-width:1180px; padding:18px 26px; margin:auto }
+header div, .row { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap }
+header b { font-size:19px }
+header span { font-size:13px }
+h1,h2,h3,p { margin:0 }
+h1 { font-size:clamp(23px,4vw,31px); letter-spacing:-.025em }
+h2 { font-size:18px }
+h3 { font-size:15px }
+p, small, .note { font-size:13px; color:var(--dim) }
+p { margin-top:6px }
+.warning { color:var(--orange); font-weight:650 }
+section { padding:19px 21px; background:var(--paper); border:1px solid var(--line); border-radius:14px; margin-top:16px }
+.columns { display:grid; grid-template-columns:minmax(350px, 2fr) minmax(0, 3fr); gap:16px }
+.frame { width:100%; display:grid; grid-template-columns:.8fr repeat(3,1fr); text-align:right; padding:13px 10px; background:none; color:inherit; font:inherit; align-items:center; border:1px solid transparent; border-bottom-color:var(--line) }
+.frame :first-child { text-align:left }
+.frame.caption { font-size:13px; color:var(--dim); padding-bottom:8px }
+button.frame { cursor:pointer }
+button.frame:hover, button[aria-pressed="true"] { background:var(--soft); border-radius:9px }
+button[aria-pressed="true"] { color:var(--blue); border-color:var(--blue); font-weight:600 }
+button:focus-visible { outline:2px solid var(--orange); outline-offset:2px }
+.help { margin-top:14px }
+.plot { margin:14px 0 6px; font-size:12px; color:var(--dim) }
+.lane { margin:0 4px 4px 60px; position:relative; height:89px; background:var(--bg); border-bottom:1px solid var(--line) }
+#detail .lane { height:104px }
+.lane b { position:absolute; left:-60px; top:34%; font-size:14px }
+.lane svg { display:block; width:100%; height:100% }
+.c5 { color:var(--blue) }
+.s31 { color:var(--orange) }
+.y { position:absolute; right:calc(100% + 5px); transform:translateY(-50%); color:var(--dim) }
+.axis { display:flex; justify-content:space-between; margin-left:60px; margin-right:4px; position:relative; height:19px }
+.axis span { position:absolute; transform:translateX(-50%) }
+.axis span:first-child { transform:none }
+.axis span:last-child { transform:translateX(-100%) }
+.label { position:absolute; top:1px; transform:translateX(-50%); font-weight:650; background:var(--paper); padding:0 3px; border-radius:3px }
+.scores { display:grid; grid-template-columns:repeat(5,1fr); gap:5px; margin:9px 0 }
+.scores div { text-align:center; padding:6px 0; border-radius:7px; border:1px solid var(--line) }
+.scores b { display:block; font-size:17px }
+.scores .criterion { background:var(--soft); border-color:var(--blue); color:var(--blue) }
+.scores .weak { color:var(--orange); border-color:var(--orange) }
+.scores span { display:block; font-size:12px; white-space:nowrap }
+.votes { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin:12px 0 }
+.votes div { display:grid; grid-template-columns:repeat(5,1fr); gap:3px }
+.votes strong { grid-column:1 / -1; font-size:14px }
+.votes span { height:7px; background:var(--orange); border-radius:2px }
+.votes span.ok { background:var(--blue) }
+.divider { margin-top:14px; border-top:1px solid var(--line); padding-top:14px }
+footer { color:var(--dim); margin-top:15px; font-size:13px }
+@media(max-width:885px) {
+  .columns { display:block }
+  .frame { padding:9px 8px }
+}
+@media(max-width:560px) {
+  header div, main { padding:12px }
+  section { padding:13px 10px }
+  .frame { font-size:14px; padding:9px 5px }
+  .scores small { font-size:11px }
+  .scores b { font-size:14px }
+  .plot { font-size:11px }
+  .lane,.axis { margin-left:52px }
+  .lane b { left:-52px; font-size:12px }
+  .axis span:nth-child(even) { display:none }
+}
+</style>
+</head>
+<body>
+<header><div><b>CSI Lab</b><span>IQ 研究台架　/　双收同帧复核</span></div></header>
+<main>
+  <noscript>请启用本地脚本以显示图表。此文件无需联网。</noscript>
+  <div class="row"><h1 id="headline"></h1><span class="warning">尚未验证采样同步</span></div>
+  <p id="summary"></p>
+  <section>
+    <div class="row"><h2>两路原始采样窗</h2><small id="source"></small></div>
+    <div id="overview" class="plot" role="img" aria-label="两路完整窗口的能量和已解码帧位置"></div>
+    <p>横轴从各自采样窗的首对样本起算，单位 µs。阴影为独立解码并核对过身份与校验码的帧区间，竖线标出帧首。波形保留原位，未平移、拉伸或补齐。</p>
+  </section>
+  <section hidden id="consensus">
+    <div class="row"><h2>五段一致性检查</h2><small>候选方法 · 仅供诊断，不更改归档判定</small></div>
+    <div class="votes" id="votes"></div>
+    <strong id="estimate"></strong>
+    <p id="validation"></p>
+    <p>每个标记取连续五段，每段 256 对。蓝色表示峰值达标、峰位唯一且与多数段同位，橙色表示未采用。每个标记至少需要四段一致。只用 A、B 拟合，V 和业务帧仅作独立检查。窗内偏移不代表天线的收发时差。</p>
+  </section>
+  <div class="columns">
+    <section>
+      <div class="row"><h2>帧首位置与时差</h2><small>单位 µs</small></div>
+      <div class="frame caption"><span>选帧</span><span class="c5">C5</span><span class="s31">S31</span><span>时差</span></div>
+      <div id="choices" role="group" aria-label="选一帧查看局部能量与相关峰值"></div>
+      <p class="help">点选一行可查看局部能量。A、V、B 为标记帧，D 为业务帧。时差按 S31 窗内位置减 C5 窗内位置计算。</p>
+      <h3 class="divider">如何解读</h3>
+      <p>两块板独立计时。即使每一帧的时差相等，也不能据此确定两块板的真实启动偏差、传播时延或 ADC 采样同步。</p>
+      <p id="decision" class="warning"></p>
+    </section>
+    <section id="focus">
+      <div class="row"><h2 id="frame" aria-live="polite"></h2><small>窗内时间 / µs　能量 / dB</small></div>
+      <div id="detail" class="plot" role="img" aria-label="选中帧在两路相同窗内时间范围的局部能量"></div>
+      <p id="samples"></p>
+      <h3 class="divider">分段相关峰值</h3>
+      <div class="scores" id="scores"></div>
+      <p id="levels" hidden></p>
+      <p id="verdict"></p>
+      <p id="method"></p>
+    </section>
+  </div>
+  <footer>原始 IQ8 与 H5 已逐字节回读核对。横轴按标称采样率换算。纵轴为 10 log₁₀[平均(I² + Q²) / 128²]，最低显示 −80 dB。总览每 128 对、局部每 1 µs 取一次均值，仅用完整分段。能量未经射频增益校准，请勿视为接收功率。</footer>
+</main>
+<script>
+const data=%%%DATA%%%;
+const el=id=>document.getElementById(id);
+const models=['C5','S31'];
+const signed=n=>(n>0?'+':'')+n.toFixed(2);
+const time=i=>i/data.samplesPerUs;
+const frames=data.frames;
+if(data.consensus){
+  const c=data.consensus;
+  el('consensus').hidden=false;
+  for(const name of ['A','V','B']){
+    const mark=c.matches[name];
+    const group=document.createElement('div');
+    const title=document.createElement('strong');
+    title.textContent=name+' · '+mark.segments.filter(s=>s.accepted).length+' / 5';
+    group.appendChild(title);
+    for(const s of mark.segments){
+      const bar=document.createElement('span');
+      if(s.accepted) bar.className='ok';
+      bar.title='第 '+(s.segment+1)+' 段 · '+(s.accepted?'采用':'未采用');
+      group.appendChild(bar);
+    }
+    el('votes').appendChild(group);
+  }
+  if(c.candidate_supported){
+    el('estimate').textContent=c.peer_model+' 相对 '+c.reference_model+' 的窗内偏移为 '+signed(c.candidate_offset_us)+' µs，共同区间 '+c.common_samples.toLocaleString('en-US')+' 对。';
+    const gaps=Object.values(c.targets).flatMap(t=>[Math.abs(t.first_residual_samples),Math.abs(t.end_residual_samples)]);
+    el('validation').textContent='V 残差 '+signed(c.fit.validation_residual_samples)+' 对，业务帧首尾最大绝对残差 '+Math.max(...gaps).toFixed(2)+' 对。以上基于标称采样率和整点峰位。';
+  }else{
+    el('estimate').textContent='未获得可用的候选拟合。';
+    el('validation').textContent=c.errors.join(' · ');
+  }
+}
+const target=frames.find(f=>f.checked&&f.scores[2]<0.80);
+el('headline').textContent='C5 与 S31 收到相同的 '+frames.length+' 帧';
+el('summary').textContent='已核验两个接收端的轮次、帧序号和时隙。两路均以各自采样窗的起点为零点。';
+el('source').textContent=data.centerMHz+' MHz　·　'+data.samplesPerUs+' MS/s　·　每路 '+data.n.toLocaleString('en-US')+' 对';
+el('decision').textContent=data.fit?'原相对拟合通过。本页仅展示原始位置，未应用拟合。':'原相对拟合未通过。'+(target?target.id+' 的中段峰值为 '+target.scores[2].toFixed(4)+'，低于阈值 0.80。':'本页仅展示同帧证据。');
+el('method').textContent='以帧中点前后各 640 对为范围，连续取 5 段，每段 256 对。以 '+data.reference+' 为参考，在另一路搜索 ±32 对。邻段仅供诊断，不替代原判据，也不重判。';
+
+function plot(container, lines, range, marks) {
+  const [lo, hi]=range;
+  const x=t=>(t-lo)*100/(hi-lo);
+  const y=d=>(5-d)*100/85;
+  let html='';
+  lines.forEach((line,i)=>{
+    const points=line.db.map((d,k)=>(10*x(line.start+k*line.step)).toFixed(3)+','+y(d).toFixed(2)).join(' ');
+    let labels='';
+    html+='<div class="lane '+(i?'s31':'c5')+'"><b>'+models[i]+'</b><svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">';
+    for(const db of [0,-40,-80]){
+      html+='<path d="M0 '+y(db)+'h1000" stroke="var(--line)" vector-effect="non-scaling-stroke"/>';
+      labels+='<span class="y" style="top:'+y(db)+'%">'+db+'</span>';
+    }
+    for(const f of marks){
+      const start=x(time(f.first[i])), end=x(time(f.end[i]));
+      html+='<rect x="'+(10*start)+'" y="0" width="'+(10*(end-start))+'" height="100" fill="currentColor" opacity=".11"/>';
+      html+='<path d="M'+(10*start)+' 0v100" stroke="currentColor" stroke-dasharray="4 2" vector-effect="non-scaling-stroke"/>';
+      if(marks.length>1) labels+='<span class="label" style="left:'+((start+end)/2)+'%">'+f.id+'</span>';
+    }
+    html+='<polyline points="'+points+'" fill="none" stroke="currentColor" stroke-width="1.4" vector-effect="non-scaling-stroke"/></svg>'+labels+'</div>';
+  });
+  html+='<div class="axis">';
+  for(let n=0;n<=4;n++) html+='<span style="left:'+(n*25)+'%">'+(lo+(hi-lo)*n/4).toFixed(2)+'</span>';
+  container.innerHTML=html+'</div>';
+}
+function select(f){
+  for(const button of el('choices').children) button.setAttribute('aria-pressed',button.value===f.id);
+  el('frame').textContent=f.id+' · 局部能量　'+signed(f.delta)+' µs';
+  plot(el('detail'),f.lines,f.range,[f]);
+  el('samples').textContent='首对样本索引从 0 起算。C5 为 '+f.first[0]+'，S31 为 '+f.first[1]+'，相差 '+(f.first[1]-f.first[0])+' 对。';
+  const marker=!f.id.startsWith('D');
+  el('scores').innerHTML=f.scores.map((score,i)=>{
+    const criterion=marker&&i===2;
+    const style=criterion?'criterion'+(f.checked&&score<.8?' weak':''):'';
+    const levels=f.levels?f.levels.map((lane,j)=>'<span class="'+(j?'s31':'c5')+'">'+lane.dbfs[i].toFixed(1)+'</span>').join(''):'';
+    return '<div class="'+style+'"><small>'+(criterion?'③ 原判据':'第 '+(i+1)+' 段')+'</small><b>'+score.toFixed(4)+'</b>'+levels+'</div>';
+  }).join('');
+  if(f.levels) {
+    const clips=f.levels.map(lane=>lane.clipped.reduce((sum,n)=>sum+n,0));
+    el('levels').hidden=false;
+    el('levels').textContent='峰值下方两行依次为 C5、S31 的分段电平（dBFS），按各自帧中点取样，未平移。五段内触及码值上下限的样本分别有 '+clips[0]+' 和 '+clips[1]+' 对。';
+  }
+  el('verdict').textContent=!marker?'业务帧的五段均仅作诊断，不参与标记判定。':(f.checked?'原流程检查了第 3 段，要求峰值至少为 0.80 且峰位唯一。':'原流程尚未检查该标记的第 3 段。此处仅显示诊断值。');
+}
+for(const f of frames) {
+  const button=document.createElement('button');
+  button.className='frame';
+  button.value=f.id;
+  button.setAttribute('aria-controls','focus');
+  button.innerHTML='<b>'+f.id+'</b><span>'+time(f.first[0]).toFixed(2)+'</span><span>'+time(f.first[1]).toFixed(2)+'</span><b>'+signed(f.delta)+'</b>';
+  button.onclick=()=>select(f);
+  el('choices').appendChild(button);
+}
+plot(el('overview'),data.overview,[0,time(data.n)],frames);
+select(target||frames.find(f=>f.id==='D1'));
+</script>
+</body>
+</html>

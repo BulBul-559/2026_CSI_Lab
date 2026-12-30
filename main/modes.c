@@ -15,6 +15,9 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef LAB_IQ_SYNC_BENCH
+#include "iq_tx.h"
+#endif
 
 static const uint8_t macs[][6]={{0x10,0xbd,0xa3,0xdf,0x2d,0x8c},{0x10,0xbd,0xa3,0xf3,0xc1,0x28},{0x1c,0x29,4,0xd1,0xfe,0xb0}};
 static const uint8_t bc[6]={255,255,255,255,255,255};
@@ -64,6 +67,9 @@ static void sent(const esp_now_send_info_t *info,esp_now_send_status_t status){
         xQueueSend(stream_done,&ack,0);
     }
     if(memcmp(info->des_addr,bc,6))return;
+#ifdef LAB_IQ_SYNC_BENCH
+    if(iq_tx_sent(status==ESP_NOW_SEND_SUCCESS))return;
+#endif
     if(status==ESP_NOW_SEND_SUCCESS)ok++;else fail++;
     busy=false;
 }
@@ -133,15 +139,121 @@ static esp_err_t setup(int src,int ch,int mode,int force,int interval,unsigned e
     return ESP_OK;
 }
 #include "control.h"
+#ifdef LAB_CSI_IMAGE
+#include "lab_mode.h"
+#endif
 static void command(char *line);
 #include "ether.h"
 #include "readout.h"
+#ifdef LAB_IQ_SYNC_BENCH
+typedef struct {
+    int temperature;
+    unsigned controls, frames;
+    uint8_t primary;
+    wifi_second_chan_t second;
+    esp_err_t rc;
+} tx_check_t;
+static const char *tx_last_claim="NONE";
+static esp_err_t tx_last_rc;
+
+static const char *tx_bench_radio(tx_check_t *s){
+    // S31 IDF 6.1 writes only the low byte of the secondary-channel enum.
+    // Zero the upper bytes and fail closed if the driver writes nothing.
+    s->primary=0;
+    s->second=(wifi_second_chan_t)0xff;
+    s->rc=esp_wifi_get_channel(&s->primary,&s->second);
+    if(!idle_radio())return "RADIO";
+    if(busy)return "SENDING";
+    if(lab_mode_reserved())return "MODE";
+    if(esp_timer_is_active(timer))return "TIMER";
+    if(s->rc!=ESP_OK)return "CHANNEL_API";
+    if(s->primary!=11||s->second!=WIFI_SECOND_CHAN_NONE)return "CHANNEL";
+    return NULL;
+}
+static const char *tx_bench_check(tx_check_t *s){
+    s->temperature=die_milli_c();
+    const char *err=tx_bench_radio(s);
+    s->controls=uxQueueMessagesWaiting(controls);
+    s->frames=uxQueueMessagesWaiting(queue);
+    if(err)return err;
+    if(s->temperature < -10000||s->temperature > 80000)return "TEMP";
+    if(s->controls)return "CONTROL_QUEUE";
+    if(s->frames)return "FRAME_QUEUE";
+    return NULL;
+}
+static bool tx_bench_claim(void){
+    tx_check_t s;
+    const char *err=tx_bench_check(&s);
+    if(err){tx_last_claim=err;tx_last_rc=s.rc;return false;}
+    esp_now_rate_config_t rate={.phymode=WIFI_PHY_MODE_HE20,.rate=WIFI_PHY_RATE_MCS0_LGI};
+    tx_last_rc=esp_now_set_peer_rate_config(bc,&rate);
+    tx_last_claim=tx_last_rc==ESP_OK?"OK":"RATE";
+    return tx_last_rc==ESP_OK;
+}
+static bool tx_bench_command(const char *line,char *out,size_t size){
+    if(!strcmp(line,"IREADY")){
+        if(iq_tx_reserved()){snprintf(out,size,"@ERR RESERVED\n");return true;}
+        tx_check_t s;
+        const char *err=tx_bench_check(&s);
+        uint8_t protocol=0;
+        wifi_bandwidth_t bandwidth=(wifi_bandwidth_t)0xff;
+        esp_err_t proto_rc=esp_wifi_get_protocol(WIFI_IF_STA,&protocol);
+        esp_err_t bw_rc=esp_wifi_get_bandwidth(WIFI_IF_STA,&bandwidth);
+        snprintf(out,size,"@IREADY %s %x %u %u %d %u %u %x %u %x %u %s %x\n",
+            err?err:"OK",(unsigned)s.rc,(unsigned)s.primary,(unsigned)s.second,
+            s.temperature,s.controls,s.frames,(unsigned)proto_rc,(unsigned)protocol,
+            (unsigned)bw_rc,(unsigned)bandwidth,tx_last_claim,(unsigned)tx_last_rc);
+        return true;
+    }
+    if(!iq_tx_command(line,out,size))return false;
+    if((!strncmp(line,"IPREP ",6)||!strncmp(line,"IPREPC ",7))&&
+       !strcmp(out,"@ERR BUSY\n")&&!iq_tx_reserved())
+        snprintf(out,size,"@ERR %s_%x\n",tx_last_claim,(unsigned)tx_last_rc);
+    return true;
+}
+static bool tx_bench_submit(const iq_tx_frame_t *frame,int64_t latest,iq_tx_submission_t *call){
+    if(!idle_radio()||busy||lab_mode_reserved())return false;
+    int64_t enter=esp_timer_get_time();
+    if(enter>latest)return false;
+    call->enter_us=enter;
+    esp_err_t rc=esp_now_send(bc,(const uint8_t*)frame,sizeof(*frame));
+    call->return_us=esp_timer_get_time();
+    return rc==ESP_OK;
+}
+static bool tx_bench_home(void){
+    xQueueReset(controls);home();
+    tx_check_t s;
+    return !tx_bench_radio(&s);
+}
+static void tx_bench_init(const uint8_t mac[6]){
+    char status[256], boot[17]={0};
+    if(lab_mode_command("MINFO",false,status,sizeof(status)))
+        (void)sscanf(status,"@MODE 1 %*12s %16s",boot);
+    iq_tx_init(mac,boot,(iq_tx_hooks_t){.now_us=esp_timer_get_time,.claim=tx_bench_claim,
+        .submit=tx_bench_submit,.home=tx_bench_home});
+}
+#endif
 static void command(char *line){
     int src,ch,mode,force,interval;
     unsigned epoch,ms;
     esp_err_t rc=ESP_OK;
     static char out[1250];
     out[0]=0;
+#ifdef LAB_IQ_SYNC_BENCH
+    if(iq_tx_reserved()){
+        if(!strcmp(line,"STOP"))iq_tx_cancel();
+        reply_line("@ERR RESERVED\n",14);
+        return;
+    }
+#endif
+#ifdef LAB_CSI_IMAGE
+    // Only the physical UART loop accepts slot changes. Existing network and
+    // radio handlers cannot select a partition, even during maintenance.
+    if(lab_mode_reserved() && strcmp(line,"INFO") && strcmp(line,"STOP")){
+        reply_line("@ERR RESERVED\n",14);
+        return;
+    }
+#endif
     if(!strncmp(line,"READ3 ",6)){
         stream_range(line);
         return;
@@ -226,12 +338,34 @@ void app_main(void){
 #ifdef CONFIG_IDF_TARGET_ESP32S31
     ethernet_init();
 #endif
-    char line[80];int pos=0;
+#ifdef LAB_CSI_IMAGE
+    lab_mode_init();
+#ifdef LAB_IQ_SYNC_BENCH
+    tx_bench_init(mac);
+#endif
+#endif
+    char line[192];int pos=0;
+    bool discard=false;
     while(true){
-        service_control();
+#ifdef LAB_IQ_SYNC_BENCH
+        iq_tx_poll();
+        if(!iq_tx_reserved())
+#endif
+        {
+#ifdef LAB_CSI_IMAGE
+            if(lab_mode_reserved())xQueueReset(controls);
+            else
+#endif
+            service_control();
+        }
         ethernet_poll();
         frame_t frame;
+#ifdef LAB_IQ_SYNC_BENCH
+        TickType_t wait=iq_tx_urgent(1000LL*(2*portTICK_PERIOD_MS+2))?0:pdMS_TO_TICKS(2);
+        if(xQueueReceive(queue,&frame,wait)){
+#else
         if(xQueueReceive(queue,&frame,pdMS_TO_TICKS(2))){
+#endif
             if(recorder>=0){
                 if(!frozen&&frame.epoch==gen&&store_frame(&frame))touch_cache();
                 continue;
@@ -247,8 +381,30 @@ void app_main(void){
 #endif
         count=uart_read_bytes(UART_NUM_0,bytes,sizeof(bytes),0);
         for(int j=0;j<count;j++){
-            if(bytes[j]=='\n'){line[pos]=0;if(pos)command(line);pos=0;}
-            else if(bytes[j]!='\r'&&pos<79)line[pos++]=bytes[j];
+            if(bytes[j]=='\n'){
+                line[pos]=0;
+                if(pos&&!discard){
+#ifdef LAB_CSI_IMAGE
+                    char answer[256];
+                    bool idle=idle_radio()&&!busy;
+#ifdef LAB_IQ_SYNC_BENCH
+                    idle=idle&&!iq_tx_reserved();
+                    if(tx_bench_command(line,answer,sizeof(answer))){
+                        emit(answer,strlen(answer));
+                    }else
+#endif
+                    if(lab_mode_command(line,idle,answer,sizeof(answer))){
+                        emit(answer,strlen(answer));
+                        lab_mode_sent();
+                    }else
+#endif
+                    command(line);
+                }
+                pos=0;discard=false;
+            }else if(bytes[j]!='\r'){
+                if(!bytes[j]||pos>=sizeof(line)-1)discard=true;
+                else line[pos++]=bytes[j];
+            }
         }
     }
 }

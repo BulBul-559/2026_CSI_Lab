@@ -36,7 +36,11 @@ export type CatalogRow = {
   direction?: "DL" | "UL";
   leg?: string;
   tx_site_id: string;
-  radio: Task["radio"];
+  signal_kind?: "csi" | "iq";
+  radio: Task["radio"] & {
+    source?: "listen" | "scheduled";
+    center_hz?: number;
+  };
   capture: Task["capture"];
   active_plan_version_id: string | null;
   status: string;

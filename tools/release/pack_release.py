@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -57,7 +58,14 @@ def build(folder, offline=False):
             cwd=web,
             check=True,
         )
-        subprocess.run([npm, "run", "build"], cwd=web, check=True)
+        # The extracted archive has no .git. Keep the pinned revision even
+        # when the staging directory sits inside another checkout.
+        subprocess.run(
+            [npm, "run", "build"],
+            cwd=web,
+            check=True,
+            env={**os.environ, "CSI_LAB_SOURCE_COMMIT": report["commit"]},
+        )
         check((web / "dist/index.html").is_file(), "缺少页面入口")
         hub = folder / f"CSI-Lab-PC-A-{version}.zip"
         with (

@@ -201,6 +201,12 @@ def inspect(request: Request, body: Inspect):
         if body.task_ids:
             for key in dict.fromkeys(body.task_ids):
                 task = find(cx, "task", key)
+                require(
+                    task.get("kind") != "iq",
+                    422,
+                    "WRONG_KIND",
+                    "IQ 采集不使用 CSI 相位模板",
+                )
                 name = task["name"] or find(cx, "tx_site", task["tx_site_id"])["code"]
                 for leg in legs(json.loads(task["radio"])):
                     if (
