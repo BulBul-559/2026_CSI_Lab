@@ -327,7 +327,7 @@ def test_second_usb_loss_preserves_consumed_rows(monkeypatch):
 
 
 def test_broken_port_close_does_not_skip_peer(capsys):
-    from modes import Lab
+    from csi_lab.hardware.protocol import Lab
 
     closed = []
 

@@ -79,6 +79,7 @@ export type Board = Device & {
   last_fault?: { at: number; fault: string };
 };
 type Node = {
+  peer_ip?: string | null;
   completed_refresh?: string;
   node_id: string;
   name: string;
@@ -93,6 +94,17 @@ type Node = {
   devices: { firmware_id: number; port: string }[];
 };
 export type Inventory = {
+  network?: {
+    adapters: { name: string; address: string }[];
+    active?: { name: string; address: string };
+    adapter: string;
+    hostname?: string;
+    issue?: string;
+    discovery?: boolean;
+    url?: string;
+    qr?: string;
+    node_port?: number;
+  };
   binding?: {
     session_id: string;
     state: string;

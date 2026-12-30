@@ -112,7 +112,7 @@ button,select,input[type=number]{box-sizing:border-box;min-height:36px;padding-b
  <select id="mode" aria-label="显示方式"><option value="polar">CFR · 幅度与相位</option><option value="iq">CFR · I / Q</option><option value="cir">CIR · 时延响应</option><option value="pdp">PDP · 功率时延谱</option></select>
  <button id="align" aria-pressed="true">相位对齐</button>
  <button id="slope" aria-pressed="true">去线性斜率</button>
- <button id="template" aria-pressed="false" disabled title="两路共用固定 COM13 相位模板，保留原始 CSI 和双天线相位差">模板补偿</button>
+ <button id="template" aria-pressed="false" disabled title="按实际收发板匹配固定相位模板，保留原始 CSI 和双天线相位差">模板补偿</button>
  <button id="paired" aria-pressed="true">仅看同包</button>
  <button id="showSpace" aria-pressed="true" hidden>双天线相位差</button>
  <label><span id="axisTitle">纵轴</span> <select id="axis"><option value="time">时间 · 2 秒</option><option value="packet">逐包 · 200 包</option></select></label>
@@ -388,8 +388,9 @@ function draw(meta,pixels){
  tpl.setAttribute('aria-pressed',String(!!meta.templateOn))
  info.hidden=!tpl.disabled&&!meta.templateOn
  info.classList.toggle('dim',tpl.disabled)
- const msg=meta.templateReason?"未补偿 · "+meta.templateReason+"。仅支持 S31 · CH 1 / 6 / 11 · HE SU 20 MHz · 自动 LTF。":!meta.templateLoaded?'模板文件缺失或无效，未补偿。':!meta.templateAllowed?'模板补偿仅适用于 S31 发射 · CH 1 / 6 / 11 · HE SU · 按帧选择 LTF。':
- '已应用 COM13 固定相位模板 · HE20 · 242 个子载波 · 两路共用，原始数据和双天线相位差不变。'
+ const hint='支持 CH 1 / 6 / 11 · HE SU 20 MHz · 自动 LTF。'
+ const msg=meta.templateReason?'未补偿 · '+meta.templateReason+'。'+hint:!meta.templateLoaded?'模板文件缺失或无效，未补偿。':!meta.templateAllowed?'未补偿 · 收发链路或配置不匹配。'+hint:
+ '已应用 '+(meta.templateName||'COM13 固定相位模板 · HE20')+' · 242 个子载波 · '+(meta.links.length===2?'两路共用，原始数据和双天线相位差不变。':'原始数据不变。')
  if(info.textContent!==msg)info.textContent=msg
  const single=meta.links.length===1||ch===157
  items('article')[1].hidden=single

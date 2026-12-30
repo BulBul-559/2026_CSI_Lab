@@ -5,12 +5,11 @@ from contextlib import ExitStack, suppress
 
 from serial.tools import list_ports
 
-from modes import Lab
-from radio import open_port
-from transport import ETH, Burst, Ethernet, wire_row
-
 from .board_info import SERIALS, query, verify_identity, verify_usb
 from .capacity import CACHE_TARGET, cache_duration_ms
+from .hardware.protocol import Lab
+from .hardware.serial_io import open_port
+from .hardware.transport import ETH, Burst, Ethernet, wire_row
 from .readout import Reader, transfer_stats
 
 

@@ -4,6 +4,7 @@ import { Check, X, ScanLine, ChevronRight } from "lucide-vue-next";
 import { busy } from "./api";
 import type { Group, Decision } from "./useFieldConsole";
 import type { Report } from "./Quality.vue";
+import { checkLabel, groupLevel, metric, observation } from "./stability";
 import PacketSummary from "./PacketSummary.vue";
 import WindowContinuity, { type Continuity } from "./WindowContinuity.vue";
 import { sealedCounts } from "./captureCounts";
@@ -20,44 +21,58 @@ const counts = computed(() => sealedCounts(props.group));
 const pending = computed(() => props.group.status === "pending_review");
 const revise = ref(false);
 const reviewing = computed(() => pending.value || revise.value);
-const evidence = ref<Record<string, string>>({});
+const level = computed(() => groupLevel(props.reports));
+const alert = computed(() => level.value === "retake");
+const advice = computed(() => checkLabel(props.reports));
+const edits = ref<Record<string, string>>({});
 const reason = ref("");
+const rejectionNote = ref<string>();
+const refusal = computed({
+  get: () =>
+    alert.value ? (rejectionNote.value ?? advice.value) : reason.value,
+  set: (text: string) => {
+    if (alert.value) rejectionNote.value = text;
+    else reason.value = text;
+  },
+});
 const lanes = computed(() =>
   props.group.items.map((item) => {
-    const m = props.reports.find((q) => q.item_id === item.item_id)?.metrics;
-    const quality =
-      m && !m.reason && m.correlation
-        ? "P05 " +
-          m.correlation.p05.toFixed(4) +
-          " · CRC " +
-          (m.end?.crc_errors ?? "未知") +
-          " · 丢弃 " +
-          (m.end?.drops ?? "未知")
-        : "";
-    return { ...item, quality, problem: m?.reason, excluded: m?.excluded };
+    const r = props.reports.find((q) => q.item_id === item.item_id);
+    return {
+      ...item,
+      quality: r ? observation(r) : "",
+      evidence:
+        edits.value[item.item_id] ?? (r && !alert.value ? metric(r) : ""),
+      problem: r?.metrics.reason,
+      excluded: r?.metrics.excluded,
+    };
   }),
 );
-// Show an editable factual excerpt. A person always makes the decision, and
-// an unavailable report cannot silently count as supporting evidence.
+// Late reads and re-evaluations update defaults without replacing manual text.
 watch(
-  () =>
-    [props.group.status, ...props.reports.map((q) => q.quality_id)].join("/"),
+  () => [props.group.package_id, props.group.status].join("/"),
   () => {
-    evidence.value = Object.fromEntries(
-      lanes.value.map((i) => [i.item_id, i.quality]),
-    );
+    edits.value = {};
     reason.value = "";
+    rejectionNote.value = undefined;
     revise.value = false;
   },
-  { immediate: true },
 );
-const incomplete = computed(
-  () =>
-    busy.value ||
-    props.disabled ||
-    lanes.value.some((i) => !evidence.value[i.item_id]?.trim()),
-);
+function canDecide(decision: Decision["decision"]) {
+  if (busy.value || props.disabled) return false;
+  if (decision === "rejected") {
+    return (
+      !!refusal.value.trim() &&
+      lanes.value.every((i) => !!(alert.value ? i.quality : i.evidence).trim())
+    );
+  }
+  return (
+    (pending.value || !!reason.value.trim()) &&
+    lanes.value.every((i) => !!i.evidence.trim())
+  );
+}
 function decide(decision: Decision["decision"]) {
+  if (!canDecide(decision)) return;
   if (
     decision === "rejected" &&
     !window.confirm("确认整组拒收？将保留原始记录和拒收原因。")
@@ -65,8 +80,16 @@ function decide(decision: Decision["decision"]) {
     return;
   emit("decide", {
     decision,
-    evidence: { ...evidence.value },
-    reason: reason.value.trim(),
+    evidence: Object.fromEntries(
+      lanes.value.map((i) => [
+        i.item_id,
+        (decision === "rejected" && alert.value
+          ? i.quality
+          : i.evidence
+        ).trim(),
+      ]),
+    ),
+    reason: (decision === "rejected" ? refusal.value : reason.value).trim(),
   });
 }
 </script>
@@ -79,6 +102,15 @@ function decide(decision: Decision["decision"]) {
       </button>
     </div>
     <PacketSummary :stats="counts" />
+    <div v-if="group.status !== 'incomplete'" class="advice" :class="level">
+      <strong>{{ advice }}</strong>
+      <span v-if="alert && reviewing"
+        >已生成拒收依据和批注，请确认后拒收。若仍要通过，请手填每路通过依据。</span
+      >
+      <span v-else-if="level === 'review' && reviewing"
+        >已预填判断依据，请查看报告后决定是否保存。</span
+      >
+    </div>
     <p v-if="group.failure" class="warning">{{ group.failure }}</p>
     <WindowContinuity :summary="continuity" />
     <p v-if="gaps" class="warning">
@@ -97,35 +129,51 @@ function decide(decision: Decision["decision"]) {
       <small v-if="i.missing_reason || i.problem" class="warning">{{
         i.missing_reason || i.problem
       }}</small>
+      <small v-if="reviewing && alert">拒收依据 · {{ i.quality }}</small>
       <input
         v-if="reviewing"
         maxlength="160"
         :aria-label="i.role + ' 路判断依据'"
         :placeholder="i.role + ' 路判断依据'"
-        v-model.trim="evidence[i.item_id]"
+        :value="i.evidence"
+        @input="edits[i.item_id] = ($event.target as HTMLInputElement).value"
         :disabled="busy || disabled"
       />
       <small v-else-if="i.quality">{{ i.quality }}</small>
     </article>
     <template v-if="reviewing">
-      <small>判断依据可修改。P05 为复相关幅值的第 5 百分位。</small>
+      <small v-if="!alert"
+        >判断依据可修改。P05 为复相关幅值的第 5 百分位。</small
+      >
+      <label v-if="alert">
+        拒收批注
+        <textarea rows="2" v-model="refusal" :disabled="busy || disabled" />
+      </label>
       <input
+        v-else
         v-model="reason"
         placeholder="拒收或修订原因"
         aria-label="拒收或修订原因"
         :disabled="busy || disabled"
       />
+      <input
+        v-if="alert && !pending"
+        v-model="reason"
+        placeholder="修订为通过的原因"
+        aria-label="修订为通过的原因"
+        :disabled="busy || disabled"
+      />
       <div class="decision">
         <button
           class="outline reject"
-          :disabled="incomplete || !reason.trim()"
+          :disabled="!canDecide('rejected')"
           @click="decide('rejected')"
         >
           <X />整组拒收
         </button>
         <button
           class="primary"
-          :disabled="incomplete || (!pending && !reason.trim())"
+          :disabled="!canDecide('accepted')"
           @click="decide('accepted')"
         >
           <Check />整组通过
@@ -154,6 +202,23 @@ function decide(decision: Decision["decision"]) {
 .review {
   overflow-wrap: anywhere;
 }
+.advice {
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
+  font-size: 13px;
+  border-radius: 8px;
+  color: var(--warm);
+  background: var(--warn-bg);
+}
+.advice.stable {
+  color: var(--success);
+  background: var(--success-bg);
+}
+.advice.retake {
+  color: var(--bad);
+  background: var(--bad-bg);
+}
 h2,
 .line {
   display: flex;
@@ -178,7 +243,8 @@ h2 svg {
 .receipt small {
   grid-column: 1/-1;
 }
-.review input {
+.review input,
+.review textarea {
   padding: 7px 9px;
   font-size: 13px;
 }
@@ -207,7 +273,8 @@ h2 svg {
   .review {
     gap: 8px;
   }
-  .review input {
+  .review input,
+  .review textarea {
     font-size: 16px;
   }
   .decision {

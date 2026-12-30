@@ -2,25 +2,22 @@
 
 import json
 import time
-from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import FileResponse
 
-from multi_view import LabFrame
-from spatial import differential
-from viewer import ROWS, render
-
 from . import calibration, control, live, packages
 from .frames import Frame, unpack
 from .http import find, read, require
 from .objects import load
+from .resources import PLOT_PAGE
+from .signal.waveform import ROWS, LabFrame, differential, render
 from .store import now
 
 router = APIRouter()
-page = Path(__file__).resolve().parents[1] / "multi.html"
+page = PLOT_PAGE
 
 
 @router.get("/sessions/{key}/plots")
@@ -142,8 +139,10 @@ def draw(s, data, q, replay):
             )
         )
     eligible = tx == 2 and cfg["channel"] in (1, 6, 11)
-    reference, error = calibration.load()
-    reason = error or calibration.mismatch(cfg, tx)
+    link = calibration.transmitter(s["devices"])
+    key = calibration.family(link)
+    reference, error = calibration.load(key) if key else (None, "收发设备不匹配")
+    reason = error or calibration.mismatch(cfg, link)
     factor = reference if not reason and q.get("template") == ["1"] else None
     # Only the new archive controls request a variable grid. Keep the legacy
     # packet response at 200 rows for already-open pages and live monitors.
@@ -163,7 +162,9 @@ def draw(s, data, q, replay):
                 "逐包窗口应为 all 或正整数",
             )
             packet_limit = int(window)
-    meta, pixels = render(receivers, q, size // 2, factor, packet_limit=packet_limit)
+    meta, pixels = render(
+        receivers, q, size // 2, factor, packet_limit=packet_limit, clock=time.monotonic
+    )
     if not meta:
         meta.update(paired=0, union=0)
     if eligible and len(receivers) == 2 and q.get("spatial") == ["1"]:
@@ -172,6 +173,7 @@ def draw(s, data, q, replay):
         pairs = meta.get("packetPairs", ROWS)
         meta["spatial"] = differential(receivers, limit=pairs) if pairs else None
     meta.update(
+        templateName=calibration.NAMES.get(key),
         templateLoaded=reference is not None,
         templateAllowed=not reason,
         templateReason=reason,

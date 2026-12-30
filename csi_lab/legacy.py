@@ -67,7 +67,7 @@ def records(source):
 
 
 def convert(archive):
-    from modes import expected
+    from .hardware.protocol import expected
 
     radio = archive["meta"]["radio"]
     fmt, length = expected(radio["mode"], radio["force"])

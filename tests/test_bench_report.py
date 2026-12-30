@@ -189,7 +189,6 @@ def test_missing_bridge_stats_and_bad_replay_cannot_be_waived(
 
 
 def test_cli_requires_exact_series_and_rejects_injection(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
     d = sample(10)
     folder = tmp_path / "lab-backups" / "bench" / d["id"]
     folder.mkdir(parents=True)
@@ -197,14 +196,22 @@ def test_cli_requires_exact_series_and_rejects_injection(tmp_path, monkeypatch, 
     path = folder / "report.json"
     path.write_text(json.dumps(d))
     for name, code in [("formal", 1), (d["id"][:5], 2)]:
-        monkeypatch.setattr(sys, "argv", ["bench_report", "--p01", name])
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["bench_report", "--reports-dir", str(folder.parent), "--p01", name],
+        )
         with pytest.raises(SystemExit) as exc:
             bench.main()
         assert exc.value.code == code
     result = json.loads(capsys.readouterr().out)
     assert not result["p01"]["passed"] and result["samples"][0]["error"]
     path.write_text(json.dumps({**d, "fault": "once"}))
-    monkeypatch.setattr(sys, "argv", ["bench_report", "--p01", "formal"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bench_report", "--reports-dir", str(folder.parent), "--p01", "formal"],
+    )
     with pytest.raises(SystemExit) as exc:
         bench.main()
     assert exc.value.code == 2
@@ -504,7 +511,6 @@ def test_control_checks_local_agent_and_sealed_raw_receipts(monkeypatch):
 def test_controls_cli_matches_whole_series_only(
     tmp_path, monkeypatch, capsys, read_control
 ):
-    monkeypatch.chdir(tmp_path)
     for name in ("base", "next", "next-remote"):
         d = control(0, series=name)
         if name == "next-remote":
@@ -519,7 +525,18 @@ def test_controls_cli_matches_whole_series_only(
         ("next-remote", 2),
         (" ", 2),
     ]:
-        monkeypatch.setattr(sys, "argv", ["bench_report", "--controls", "base", name])
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "bench_report",
+                "--reports-dir",
+                str(folder.parent),
+                "--controls",
+                "base",
+                name,
+            ],
+        )
         with pytest.raises(SystemExit) as exc:
             bench.main()
         assert exc.value.code == code

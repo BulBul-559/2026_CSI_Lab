@@ -9,9 +9,10 @@ from test_hub import hub as hub_fixture
 from test_plans import checked, publish, setup_job
 from test_publication import sample
 from test_recording import Bench
-from test_scene import FRAME, upload
+from test_scene import upload
 
 from csi_lab.store import uid
+from tools.acceptance.support import FRAME
 
 hub = hub_fixture
 ROUTES = [("locations", "location_id"), ("tx-sites", "tx_site_id")]

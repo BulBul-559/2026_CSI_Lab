@@ -3,13 +3,16 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [switch]$Preview,
+    [switch]$OpenBrowser,
     [switch]$Ethernet,
-    [string]$RuntimeDir = (Join-Path $PSScriptRoot 'runtime'),
-    [string]$DataRoot = (Join-Path $PSScriptRoot 'lab-data'),
+    [string]$RuntimeDir,
+    [string]$DataRoot,
     [ValidateRange(1, 65535)][int]$LocalPort = 8790,
     [ValidateRange(1, 65535)][int]$WebPort = 8792
 )
 $ErrorActionPreference = 'Stop'
+if (!$RuntimeDir) { $RuntimeDir = Join-Path $PSScriptRoot 'runtime' }
+if (!$DataRoot) { $DataRoot = Join-Path $PSScriptRoot 'lab-data' }
 
 function Resolve-LabFile([string]$Path) {
     if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Missing file: $Path" }
@@ -62,7 +65,7 @@ if (!$schema) { throw 'Missing Hub migrations.' }
 $localUrl = "http://127.0.0.1:$LocalPort"
 $route = if ($Ethernet) { 'Ethernet first' } else { 'USB first' }
 Write-Output "CSI Lab $version (schema $schema) | $DataRoot"
-Write-Output "Local $localUrl/ | Web https://$($lan):$WebPort/ | Agent HTTPS port $($node.Port)"
+Write-Output "Local $localUrl/ | Web dynamic HTTPS port $WebPort | Agent HTTPS port $($node.Port)"
 Write-Output "Agent --all-boards --auto-paths ($route)"
 Write-Output 'Open access. Use only on a trusted network.'
 if ($Preview -or $WhatIfPreference) {
@@ -93,11 +96,22 @@ try {
     try { $owned = $lock.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $owned = $true }
     if (!$owned) { throw 'Another PC-A startup is in progress.' }
+    if ($OpenBrowser) {
+        $existing = $null
+        try {
+            $existing = Invoke-RestMethod -Uri "$localUrl/api/v1/health" -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 2
+        } catch { }
+        if ($existing -and $existing.version -eq $version -and $existing.schema -eq $schema) {
+            Write-Output 'CSI Lab is already running.'
+            Start-Process -FilePath "$localUrl/"
+            return
+        }
+    }
     $addresses = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
         Where-Object { $_.OperationalStatus -eq 'Up' } |
         ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
         ForEach-Object { $_.Address.ToString() }
-    if ($lan -notin $addresses) { throw 'The configured LAN address is not active on PC-A.' }
+    if ($lan -notin $addresses) { Write-Output 'LAN changed. Check the current address in local Management.' }
     $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
     foreach ($port in $ports) {
         if ($port -in $listeners.Port) { throw "TCP port $port is already in use." }
@@ -137,7 +151,7 @@ else:
     Write-Output "Logs $logs"
     $hub = Start-LabWorker hub @(
         '-u', '-m', 'csi_lab', '--root', $DataRoot, '--port', $LocalPort,
-        '--tls-address', $lan, '--web-host', $lan, '--node-port', $node.Port,
+        '--dynamic-lan', '--tls-address', $lan, '--web-host', $lan, '--node-port', $node.Port,
         '--web-port', $WebPort, '--cert', $cert, '--key', $key
     )
     Write-Output "Hub PID $($hub.Id)"
@@ -158,13 +172,14 @@ else:
     }
     $agentArgs = @(
         '-u', '-m', 'csi_lab.agent', '--url', $node.Url, '--ca', $cert,
-        '--name', $node.Name, '--credentials', $credentials, '--all-boards', '--auto-paths'
+        '--name', $node.Name, '--credentials', $credentials, '--route', 'local', '--all-boards', '--auto-paths'
     )
     if ($Ethernet) { $agentArgs += '--ethernet' }
     $agent = Start-LabWorker agent $agentArgs
     Start-Sleep -Seconds 2
     if ($agent.HasExited) { throw "Agent exited. Check $logs\agent.err. Hub PID $($hub.Id) was left running." }
     Write-Output "Hub healthy. Agent PID $($agent.Id) started. Verify heartbeats in Inventory."
+    if ($OpenBrowser) { Start-Process -FilePath "$localUrl/" }
 } finally {
     if ($owned) { $lock.ReleaseMutex() }
     $lock.Dispose()

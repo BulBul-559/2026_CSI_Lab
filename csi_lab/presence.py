@@ -3,11 +3,10 @@
 import secrets
 from contextlib import closing
 
-from modes import Lab
-from radio import open_port
-from transport import Ethernet
-
 from .board_info import verify_usb
+from .hardware.protocol import Lab
+from .hardware.serial_io import open_port
+from .hardware.transport import Ethernet
 
 
 def _read(lab, bridge, peer, nonce):

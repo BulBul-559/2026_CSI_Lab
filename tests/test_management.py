@@ -13,10 +13,11 @@ from test_layouts import layout
 from test_plans import checked, setup_job
 from test_publication import sample, start, wait
 from test_recording import Bench
-from test_scene import FRAME, upload
+from test_scene import upload
 
 from csi_lab import hdf, removal
 from csi_lab.store import uid
+from tools.acceptance.support import FRAME
 
 hub = hub_fixture
 

@@ -23,7 +23,10 @@ def main():
     cli.add_argument(
         "--require-auth", action="store_true", help="启用引导码和终端、节点配对"
     )
+    cli.add_argument("--dynamic-lan", action="store_true")
     args = cli.parse_args()
+    if args.dynamic_lan and not (args.web_port and args.node_port):
+        cli.error("--dynamic-lan requires both HTTPS ports")
     code = secrets.token_urlsafe(24) if args.require_auth else None
     app = create_app(
         args.root,
@@ -32,7 +35,7 @@ def main():
             "127.0.0.1",
             "localhost",
             "::1",
-            (args.web_host or args.tls_address).lower(),
+            "" if args.dynamic_lan else (args.web_host or args.tls_address).lower(),
         ),
     )
     if args.web_port or args.node_port:
@@ -44,7 +47,12 @@ def main():
             and not args.web_host
         ):
             cli.error("请指定 --web-host")
-        attach(
+        start = attach
+        if args.dynamic_lan:
+            from .lan import attach_dynamic
+
+            start = attach_dynamic
+        start(
             app,
             address=args.tls_address,
             cert=args.cert,

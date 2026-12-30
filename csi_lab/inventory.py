@@ -102,6 +102,7 @@ def directory(cx, epoch):
         )
         n["devices"] = caps.get("devices", [])
         n["route_revision"] = caps.get("route_revision", 0)
+        n["peer_ip"] = caps.get("peer_ip")
         n["registration_id"] = caps.get("registration_id")
         for b in n["devices"]:
             if (

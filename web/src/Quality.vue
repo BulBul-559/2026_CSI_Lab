@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import WindowContinuity, { type Continuity } from "./WindowContinuity.vue";
+import StabilityDetails from "./StabilityDetails.vue";
+import type { Stability } from "./stability";
 type Stats = { median: number; p05: number; std: number };
 export type Report = {
   item_id: string;
@@ -11,6 +13,7 @@ export type Report = {
     first?: number;
     last?: number;
     count: number;
+    stability?: Stability;
     correlation: Stats;
     curve: number[];
     rssi_dbm?: Stats;
@@ -20,7 +23,7 @@ export type Report = {
     span_us: number;
     max_gap_us: number;
     excluded: number;
-    end?: { crc_errors: number; drops: number };
+    end?: { crc_errors: number; drops: number; end_reason?: string };
   };
 };
 defineProps<{
@@ -45,18 +48,31 @@ const show = (v?: number) => (v == null ? "未知" : v.toFixed(2));
   <div>
     <div class="line">
       <strong>原始频响稳定性</strong
-      ><small>未校准 · 全组有效序号并集缺口 {{ gaps }}</small>
+      ><small>全组有效序号并集缺口 {{ gaps }}</small>
     </div>
     <WindowContinuity :summary="continuity" detail />
     <small v-if="continuity"
       >只统计正式窗口首尾之间的有效包。全组并集包含未配对和冗余数据。</small
     >
     <div class="qualityGrid">
-      <article v-for="{ metrics: m, role } in reports">
+      <article
+        v-for="{ metrics: m, role, quality_id } in reports"
+        :key="quality_id"
+      >
         <b>{{ role }} 路</b>
-        <span v-if="m.reason">不可评估 · {{ m.reason }}</span>
+        <span v-if="m.count"
+          >第 {{ m.first ?? 1 }}–{{ m.last ?? m.count }} 包</span
+        >
+        <StabilityDetails v-if="m.stability" :result="m.stability" />
+        <p v-else>
+          旧报告未计算窗口稳定性，可在单任务的「复算质检与现场标注」中重新质检。
+        </p>
+        <span v-if="m.reason || !m.correlation"
+          >复相关不可评估 · {{ m.reason || "数据不足" }}</span
+        >
         <template v-else>
-          <strong>{{ m.correlation.median.toFixed(4) }}</strong> 中位数　P05
+          原始复相关 · 中位数
+          <strong>{{ m.correlation.median.toFixed(4) }}</strong>　P05
           {{ m.correlation.p05.toFixed(4) }}
           <svg
             viewBox="0 0 320 44"
@@ -78,10 +94,8 @@ const show = (v?: number) => (v == null ? "未知" : v.toFixed(2));
             />
           </svg>
           <small
-            >第 {{ m.first ?? 1 }}–{{ m.last ?? m.count }} 包 · 参考 #{{
-              m.reference
-            }}
-            · 纵轴 {{ Math.min(0.99, ...m.curve).toFixed(4) }}–1</small
+            >参考 #{{ m.reference }} · 纵轴
+            {{ Math.min(0.99, ...m.curve).toFixed(4) }}–1</small
           >
         </template>
         <p>
@@ -104,7 +118,8 @@ const show = (v?: number) => (v == null ? "未知" : v.toFixed(2));
       </article>
     </div>
     <small
-      >复相关幅值对整体旋转、缩放不敏感。逐路独立绘制，未设置自动拒收阈值。</small
+      >P05 为原始复相关幅值的第 5
+      百分位。整体缩放、公共相位旋转和少量局部异常都可能保留高相关。最终由你决定整组是否通过。</small
     >
   </div>
 </template>
@@ -117,6 +132,7 @@ const show = (v?: number) => (v == null ? "未知" : v.toFixed(2));
 }
 article {
   min-width: 0;
+  overflow-wrap: anywhere;
   border-radius: 9px;
   padding: 12px 15px;
   background: var(--soft);

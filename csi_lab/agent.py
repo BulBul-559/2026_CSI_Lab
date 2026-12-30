@@ -21,12 +21,28 @@ from . import __version__
 from .board import SERIALS, Driver, PartialReadError, scan_links
 from .board_info import enrich
 from .capacity import RANGE_PROTOCOL
+from .discovery import RoutedHTTPS, Routes
 from .frames import Frame, pack
 from .trial import Trial
 
 
 class Rejected(RuntimeError):
     pass
+
+
+class CommandExpired(Rejected):
+    """The Hub has explicitly rejected an expired or revoked command."""
+
+
+def reject_response(path, status, raw):
+    if path == "pair" and status == 403 and b"PAIRING_REQUIRED" in raw:
+        raise PairingRequired("需要节点配对码")
+    message = f"{path} {status} {raw[:180]!r}"
+    if status == 409:
+        with suppress(ValueError, KeyError, TypeError):
+            if json.loads(raw)["error"]["code"] == "EXPIRED":
+                raise CommandExpired(message)
+    raise Rejected(message)
 
 
 class PairingRequired(Rejected):
@@ -45,6 +61,7 @@ class Endpoint:
             or u.fragment
         ):
             raise ValueError("需要节点 HTTPS 地址")
+        self.routes = None
         self.host = u.hostname
         self.port = u.port or 443
         self.ctx = ssl.create_default_context(cafile=str(ca) if ca else None)
@@ -60,19 +77,30 @@ class Endpoint:
             h["Authorization"] = "Bearer " + self.token
         for attempt in range(2):
             if not getattr(self.local, "connection", None):
-                self.local.connection = http.client.HTTPSConnection(
-                    self.host, self.port, timeout=1.8, context=self.ctx
+                self.local.connection = (
+                    RoutedHTTPS(
+                        self.host,
+                        self.port,
+                        self.ctx,
+                        self.routes.route,
+                        self.routes.pin,
+                    )
+                    if self.routes
+                    else http.client.HTTPSConnection(
+                        self.host, self.port, timeout=1.8, context=self.ctx
+                    )
                 )
             c = self.local.connection
             try:
                 c.request(method, "/node/v1/" + path, data, h)
                 res = c.getresponse()
                 raw = res.read()
-                if path == "pair" and res.status == 403 and b"PAIRING_REQUIRED" in raw:
-                    raise PairingRequired("需要节点配对码")
                 if res.status >= 400:
-                    raise Rejected(f"{path} {res.status} {raw[:180]!r}")
-                return json.loads(raw)
+                    reject_response(path, res.status, raw)
+                body = json.loads(raw)
+                if path == "hello" and self.routes and body.get("hub_hostname"):
+                    self.routes.remember(body["hub_hostname"])
+                return body
             except (http.client.HTTPException, OSError):
                 c.close()
                 self.local.connection = None
@@ -591,7 +619,15 @@ class Agent:
         if c["type"] != "void" and not (
             c["type"] == "drain" and c["run_id"] in self.revoked
         ):
-            self.call("commands/" + c["command_id"] + "/ack", data, method="PUT")
+            try:
+                self.call("commands/" + c["command_id"] + "/ack", data, method="PUT")
+            except CommandExpired:
+                # A peer can fail after our drain completes but before its ACK.
+                # The next heartbeat would mark this same run revoked. Advance
+                # the cursor once so the explicit abort/stop can still arrive.
+                if c["type"] != "drain" or not c["run_id"]:
+                    raise
+                self.revoked.add(c["run_id"])
         self.last = c["command_no"]
 
     def run(self):
@@ -688,6 +724,7 @@ class Agent:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
+    parser.add_argument("--route", choices=["local", "discover"])
     parser.add_argument("--name", required=True)
     parser.add_argument("--ca")
     known = sorted(set(SERIALS.values()))
@@ -739,10 +776,17 @@ def main():
             encoding="utf-8",
         ) as out:
             json.dump(cred, out)
+    if args.route:
+        api.routes = Routes(
+            file.parent, args.ca, api.host, api.port, args.route == "local"
+        )
     api.token = cred["token"]
     print(args.name, "ready", flush=True)
     while True:
         try:
+            if api.routes:
+                api.local = threading.local()
+                api.routes.select(api.ctx)
             scan = scan_links(args)
             # v1 hello accepts only one entry per device. The idle scan reports
             # extra usable routes when the Hub advertises that extension.

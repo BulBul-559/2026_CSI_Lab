@@ -83,7 +83,22 @@ test("新建与复制 Job 共用项目模型且收发点位独立", async ({ pag
   await job.selectOption(original);
   await click("UE 终端点");
   await expect(rows.first()).toContainText("U001");
-  const clone = await addJob("复制布局", true);
+  const clone = await addJob("工位模拟 · 手机集中复核 · 17 站 × 6 组", true);
+  const desktop = page.viewportSize();
+  for (const [width, height] of [[320,640], [390,844], [430,800], [768,1024], [844,390]]) {
+    await page.setViewportSize({ width, height });
+    const bar = page.locator(".jobTools");
+    const bounds = await bar.evaluate(el => [...el.children].map(child => child.getBoundingClientRect().y));
+    expect(Math.max(...bounds) - Math.min(...bounds)).toBeLessThan(4);
+    expect(await bar.evaluate(el => el.scrollWidth <= el.clientWidth)).toBeTruthy();
+    await expect(page.locator(".visual .viewport :is(.floating,.xyz)")).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    if (width < 500) {
+      expect((await canvas.boundingBox()).y).toBeLessThan(240);
+      await page.screenshot({path: info.outputPath("phone-"+width+".png")});
+    }
+  }
+  await page.setViewportSize(desktop);
   await expect(rows.first()).toContainText("U001");
   expect(new Set([original, blank, clone]).size).toBe(3);
   for (const [key, field] of [

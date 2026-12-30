@@ -1,20 +1,14 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted, nextTick } from "vue";
+import { ref, onMounted, onUnmounted } from "vue";
 import {
   ChevronRight,
   Maximize2,
-  Shield,
   X,
   Search,
-  Pencil,
-  Trash2,
-  ArrowUpRight,
   ListTree,
-  Radio,
-  AlertTriangle,
   ChevronLeft,
 } from "lucide-vue-next";
-import { api, action, busy, error, type Project, type Scene } from "./api";
+import { api, action, busy, type Project, type Scene } from "./api";
 import {
   type CatalogMode,
   type CatalogRow,
@@ -22,14 +16,15 @@ import {
   labels,
   levels,
   titleFor,
-  affected,
   statuses,
-  bytesText,
 } from "./catalog";
 import { sealedCounts, type SealedCounts } from "./captureCounts";
 import type { Job } from "./planning";
 import Waves from "./Waves.vue";
 import PacketSummary from "./PacketSummary.vue";
+import CatalogRecord from "./CatalogRecord.vue";
+import RecycleImpact from "./RecycleImpact.vue";
+import { useCatalogListing } from "./useCatalogListing";
 import RecycleBin from "./RecycleBin.vue";
 import CatalogExplorer from "./CatalogExplorer.vue";
 const props = defineProps<{
@@ -47,15 +42,31 @@ const section = ref<(typeof sections)[number]>("层级");
 const reason = ref("");
 const explorer = ref<InstanceType<typeof CatalogExplorer>>();
 const context = ref<Record<string, string>>();
-const located = ref("");
-function layerScope() {
-  const f: Record<string, string> = { q: q.value, status: status.value };
-  for (const p of parents.value) f[p.level.slice(0, -1) + "_id"] = p.id!;
-  if (scope.value.scene_version_id && index.value > 0)
-    f.scene_version_id = scope.value.scene_version_id;
-  return f;
-}
+const {
+  kind,
+  scope,
+  parents,
+  index,
+  noteMode,
+  loadedKind,
+  list,
+  loading,
+  q,
+  status,
+  total,
+  offset,
+  limit,
+  pane,
+  located,
+  layerScope,
+  jump: jumpTo,
+  load,
+} = useCatalogListing(props);
 let lastScope = "";
+function jump(kind: CatalogMode, row?: CatalogRow) {
+  lastScope = "";
+  jumpTo(kind, row);
+}
 function navigate(name: (typeof sections)[number]) {
   if (section.value === "层级" && name !== "层级") {
     const f = layerScope();
@@ -76,140 +87,14 @@ function locate(row: CatalogRow) {
   // Inspecting one Item must not implicitly narrow the search to its Package.
   lastScope = JSON.stringify(layerScope());
 }
-const kind = ref(props.initial);
-const scope = ref<Partial<CatalogRow>>({
-  ...(props.project
-    ? {
-        project_id: props.project.project_id,
-        project_name: props.project.name,
-        scene_version_id: props.scene?.scene_version_id,
-      }
-    : {}),
-  ...(kind.value === "tasks" && props.job
-    ? { job_id: props.job.job_id, job_name: props.job.name }
-    : {}),
-});
-const parents = computed(() =>
-  [
-    {
-      level: "projects" as const,
-      id: scope.value.project_id,
-      name: scope.value.project_name,
-    },
-    {
-      level: "jobs" as const,
-      id: scope.value.job_id,
-      name: scope.value.job_name,
-    },
-    {
-      level: "tasks" as const,
-      id: scope.value.task_id,
-      name: scope.value.task_name || scope.value.tx_code,
-    },
-    {
-      level: "packages" as const,
-      id: scope.value.package_id,
-      name: scope.value.package_id?.slice(-8),
-    },
-  ].filter((p, i) => p.id && i < index.value),
-);
-const index = computed(() => levels.indexOf(kind.value));
-// Leave the previous page inert until the matching rows and renderer can swap together.
-const loadedKind = ref(kind.value);
-const rowIndex = computed(() => levels.indexOf(loadedKind.value));
-const rowNotes = computed(() => rowIndex.value > 2);
-const list = ref<CatalogRow[]>([]);
-const loading = ref(false),
-  q = ref(""),
-  status = ref(""),
-  total = ref(0),
-  offset = ref(0);
-const limit = 30;
-const focus = ref<HTMLButtonElement>(),
-  pane = ref<HTMLElement>();
+const focus = ref<HTMLButtonElement>();
 const modal = ref<"edit" | "delete" | "preview" | "protect">();
 const current = ref<CatalogRow>();
 const form = ref({ name: "", place: "", owner: "", description: "", note: "" });
 const impact = ref<Impact>(),
   preview = ref<SealedCounts>();
-const removing = computed(() =>
-  Object.entries(affected).filter(([k]) => impact.value?.counts[k]),
-);
 const title = (r: CatalogRow) => titleFor(loadedKind.value, r);
-const noteMode = computed(() => index.value > 2);
 const path = (r: CatalogRow) => "manage/" + kind.value + "/" + r.id;
-let serial = 0;
-async function load() {
-  const request = ++serial,
-    requestedKind = kind.value;
-  loading.value = true;
-  const search = new URLSearchParams({
-    q: q.value.trim(),
-    limit: String(limit),
-    offset: String(offset.value),
-  });
-  for (const p of parents.value)
-    search.set(p.level.slice(0, -1) + "_id", p.id!);
-  if (scope.value.scene_version_id && index.value > 0)
-    search.set("scene_version_id", scope.value.scene_version_id);
-  if (noteMode.value && status.value) search.set("status", status.value);
-  try {
-    const result = await api<{ total: number; items: CatalogRow[] }>(
-      "manage/" + kind.value + "?" + search,
-    );
-    if (request !== serial) return;
-    loadedKind.value = requestedKind;
-    list.value = result.items;
-    total.value = result.total;
-    if (!list.value.length && total.value && offset.value) {
-      offset.value = 0;
-      return;
-    }
-    if (pane.value) pane.value.scrollTop = 0;
-    if (located.value) {
-      await nextTick();
-      pane.value
-        ?.querySelector('[aria-current="true"]')
-        ?.scrollIntoView({ block: "nearest" });
-    }
-  } catch (e) {
-    if (request === serial) {
-      list.value = [];
-      total.value = 0;
-      error.value = (e as Error).message;
-    }
-  } finally {
-    if (request === serial) loading.value = false;
-  }
-}
-let debounce: number;
-watch([q, status, kind, scope], () => {
-  offset.value = 0;
-});
-watch([kind, scope, q, status, offset], () => {
-  clearTimeout(debounce);
-  serial++;
-  loading.value = true;
-  debounce = window.setTimeout(load, q.value ? 180 : 0);
-});
-function jump(k: CatalogMode, r?: CatalogRow) {
-  located.value = "";
-  lastScope = "";
-  if (r) scope.value = r;
-  else {
-    const next = { ...scope.value };
-    const at = levels.indexOf(k);
-    if (at < 4) delete next.package_id;
-    if (at < 3) delete next.task_id;
-    if (at < 2) delete next.job_id;
-    if (!at) scope.value = {};
-    else scope.value = next;
-  }
-  kind.value = k;
-  q.value = "";
-  status.value = "";
-  offset.value = 0;
-}
 function close() {
   if (busy.value) return;
   if (modal.value) {
@@ -227,8 +112,6 @@ onMounted(() => {
 });
 onUnmounted(() => {
   window.removeEventListener("keydown", escape);
-  clearTimeout(debounce);
-  serial++;
 });
 function openEditor(r: CatalogRow) {
   current.value = r;
@@ -290,8 +173,6 @@ function confirmDelete(r: CatalogRow) {
     impact.value = await api<Impact>(path(r) + "/impact");
     current.value = r;
     modal.value = "delete";
-    await nextTick();
-    document.querySelector<HTMLElement>(".safe-cancel")?.focus();
   });
 }
 function remove() {
@@ -323,44 +204,6 @@ function play(row: CatalogRow) {
     current.value = row;
     modal.value = "preview";
   });
-}
-function info(r: CatalogRow) {
-  switch (loadedKind.value) {
-    case "projects":
-      return [r.place, r.owner, r.archived ? "已归档" : "", r.description]
-        .filter(Boolean)
-        .join(" · ");
-    case "jobs":
-      return [
-        r.project_name,
-        "场景 V" + r.scene_revision,
-        r.layout_locked ? "点位已锁定" : "布点中",
-      ].join(" · ");
-    case "tasks":
-      if (!r.radio) return [r.job_name, r.tx_code, "无射频配置"].join(" · ");
-      return [
-        r.job_name,
-        "BS " + r.tx_code,
-        r.radio.direction === "BOTH"
-          ? "双向"
-          : r.radio.direction === "UL"
-            ? "上行"
-            : "下行",
-        "CH " + r.radio.channel,
-        r.radio.phy,
-        r.radio.period_us / 1000 + " ms",
-        r.active_plan_version_id ? "已发布" : "草稿",
-      ].join(" · ");
-    default:
-      return [
-        r.job_name,
-        r.task_name || r.tx_code,
-        r.direction === "UL" ? "上行 · UE " + r.leg?.slice(3) : "下行",
-        "计划 V" + r.plan_revision,
-        "第 " + r.ordinal + " 站",
-        new Date(r.triggered_at).toLocaleString("zh-CN", { hour12: false }),
-      ].join(" · ");
-  }
 }
 </script>
 <template>
@@ -456,84 +299,22 @@ function info(r: CatalogRow) {
                   : "暂无" + labels[kind] + " 记录"
             }}
           </p>
-          <article
+          <CatalogRecord
             v-for="r in list"
             :key="loadedKind + r.id"
-            class="record"
-            :aria-current="
-              loadedKind === 'items' && located === r.id ? 'true' : undefined
-            "
+            :loaded-kind="loadedKind"
+            :row="r"
+            :located="loadedKind === 'items' && located === r.id"
+            :full="full"
+            :busy="busy"
             :inert="loading"
-          >
-            <div class="summary">
-              <strong :title="r.id">{{ title(r) }}</strong>
-              <span
-                v-if="loadedKind === 'items' && located === r.id"
-                class="badge"
-                >已定位</span
-              >
-              <span v-if="rowNotes" class="badge" :class="r.status">{{
-                statuses[r.status] || r.status
-              }}</span>
-              <p>{{ info(r) }}</p>
-              <p v-if="r.protected" class="memo">已保护 · {{ r.protected }}</p>
-              <p v-if="r.note" class="memo">{{ r.note }}</p>
-            </div>
-            <div class="numbers">
-              <template v-if="!rowNotes">
-                <button v-if="!rowIndex" @click="jump('jobs', r)">
-                  {{ r.job_count }} Job
-                </button>
-                <button v-if="rowIndex < 2" @click="jump('tasks', r)">
-                  {{ r.task_count }} Task
-                </button>
-                <button @click="jump('packages', r)">
-                  {{ r.package_count }} Package
-                </button>
-                <button @click="jump('items', r)">
-                  {{ r.item_count }} Item
-                </button>
-              </template>
-              <template v-else-if="loadedKind === 'packages'">
-                <small>有效 {{ r.matched }} / 目标 {{ r.target_count }}</small>
-                <button @click="jump('items', r)">
-                  查看 Item <ChevronRight />
-                </button>
-              </template>
-              <template v-else
-                ><small
-                  >实收 {{ r.record_count }} · 有效 {{ r.valid_count ?? "—" }} ·
-                  未配对 {{ r.unmatched_count ?? "—" }}</small
-                ></template
-              >
-            </div>
-            <div class="actions">
-              <button
-                v-if="rowNotes && r.status !== 'collecting'"
-                class="link"
-                @click="play(r)"
-                :disabled="busy"
-              >
-                <Radio />回放
-              </button>
-              <button
-                class="link"
-                @click="emit('open', r)"
-                :disabled="busy || !!r.archived"
-              >
-                <ArrowUpRight />{{ rowNotes ? "到站" : "打开" }}
-              </button>
-              <button @click="openEditor(r)" :disabled="busy || !!r.archived">
-                <Pencil />{{ rowNotes ? "备注" : "编辑" }}
-              </button>
-              <button v-if="full" @click="protect(r)" :disabled="busy">
-                <Shield />{{ r.protected ? "解除保护" : "保护" }}
-              </button>
-              <button class="danger" @click="confirmDelete(r)" :disabled="busy">
-                <Trash2 />回收
-              </button>
-            </div>
-          </article>
+            @jump="jump"
+            @open="emit('open', $event)"
+            @edit="openEditor"
+            @play="play"
+            @protect="protect"
+            @recycle="confirmDelete"
+          />
         </div>
         <div class="row foot">
           <small>{{
@@ -633,57 +414,16 @@ function info(r: CatalogRow) {
           </button>
         </div>
       </form>
-      <section
+      <RecycleImpact
         v-if="modal === 'delete' && impact"
-        role="alertdialog"
-        aria-label="核对回收范围"
-        class="dialog stack"
-      >
-        <h2 class="row danger">
-          <AlertTriangle />回收{{ labels[kind] }}「{{ title(current) }}」？
-        </h2>
-        <strong v-if="kind === 'items'"
-          >回收此 Item 将一并回收同一 Package 内所有接收机的数据。</strong
-        >
-        <strong v-if="impact.counts.packages"
-          >存在采集数据。原始文件和复测关系会保留，覆盖进度将重新计算。</strong
-        >
-        <div class="tokens">
-          <span v-for="[k, unit] in removing" :key="k"
-            >{{ impact.counts[k] }} {{ unit }}</span
-          >
-        </div>
-        <p v-if="impact.counts.updated_datasets">
-          另外有
-          {{ impact.counts.updated_datasets }} 份数据集草稿需要重新核对来源。
-        </p>
-        <p class="danger" v-if="impact.blocked">{{ impact.blocked }}</p>
-        <template v-else>
-          <p>
-            独占 {{ bytesText(impact.exclusive_bytes) }} · 共享
-            {{ impact.shared_files }} 个文件。移入后保留 30 天，到期需人工清理。
-          </p>
-          <p v-if="impact.counts.queues">
-            关联队列将一同回收。恢复后请重新核对站次与计划。
-          </p>
-          <label
-            >回收原因<input
-              maxlength="160"
-              v-model.trim="reason"
-              placeholder="例如重复采集"
-          /></label>
-        </template>
-        <div class="row">
-          <button class="outline safe-cancel" @click="close">取消</button
-          ><span class="grow" /><button
-            :disabled="busy || !!impact.blocked || !reason"
-            class="primary destructive"
-            @click="remove"
-          >
-            确认回收
-          </button>
-        </div>
-      </section>
+        :kind="kind"
+        :title="title(current)"
+        :impact="impact"
+        :busy="busy"
+        v-model:reason="reason"
+        @confirm="remove"
+        @close="close"
+      />
       <section
         v-if="modal === 'preview' && preview"
         class="dialog stack replay"
@@ -737,7 +477,6 @@ function info(r: CatalogRow) {
     padding-inline: 9px;
   }
 }
-
 .drawer-shade {
   z-index: 7;
   justify-items: end;
@@ -785,10 +524,7 @@ function info(r: CatalogRow) {
 .filters select {
   width: auto;
 }
-.crumbs,
-.numbers,
-.actions,
-.tokens {
+.crumbs {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -827,78 +563,6 @@ function info(r: CatalogRow) {
   opacity: 0.6;
   pointer-events: none;
 }
-.record {
-  display: grid;
-  align-items: center;
-  grid-template-columns: minmax(0, 1fr) minmax(160px, 230px) auto;
-  gap: 12px;
-  padding: 18px 24px;
-  border-bottom: 1px solid var(--line);
-}
-.record:hover {
-  background: var(--soft);
-}
-.record[aria-current="true"] {
-  background: var(--shade);
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-.record button {
-  padding: 6px 7px;
-  gap: 4px;
-  font-size: 13px;
-}
-.summary {
-  overflow-wrap: anywhere;
-}
-.summary p {
-  font-size: 13px;
-  margin-top: 4px;
-}
-.summary strong {
-  font-size: 15px;
-}
-.badge,
-.tokens span {
-  padding: 3px 8px;
-  border-radius: 6px;
-  background: var(--soft);
-  font-size: 12px;
-}
-.badge {
-  margin-left: 8px;
-}
-.accepted {
-  background: var(--success-bg);
-  color: var(--success);
-}
-.pending_review {
-  background: var(--warn-bg);
-  color: var(--warm);
-}
-.rejected,
-.incomplete,
-.interrupted,
-.failed {
-  background: var(--bad-bg);
-  color: var(--bad);
-}
-.memo {
-  white-space: pre-wrap;
-}
-.numbers button {
-  background: var(--soft);
-  color: var(--accent);
-}
-.actions {
-  justify-content: flex-end;
-}
-.danger {
-  color: var(--bad);
-  overflow-wrap: anywhere;
-}
-button.danger:hover {
-  background: var(--bad-bg);
-}
 .foot {
   border-top: 1px solid var(--line);
 }
@@ -914,19 +578,11 @@ button.danger:hover {
   padding-block: 8px;
 }
 @media (max-width: 840px) {
-  .record {
-    grid-template-columns: 1fr;
-    gap: 7px;
-  }
   .top,
   .tabs,
   .filters,
-  .foot,
-  .record {
+  .foot {
     padding: 12px 16px;
-  }
-  .actions {
-    justify-content: flex-start;
   }
   .search {
     flex: 1;
@@ -936,9 +592,6 @@ button.danger:hover {
   }
   .foot small {
     display: none;
-  }
-  .record button {
-    min-height: 36px;
   }
   .tabs {
     gap: 0;

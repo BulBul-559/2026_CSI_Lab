@@ -2,26 +2,10 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from fastapi.testclient import TestClient
 
 from csi_lab.app import create_app
 from csi_lab.store import Store, rows
-
-
-def client(app):
-    return TestClient(
-        app, base_url="http://127.0.0.1/api/v1/", client=("127.0.0.1", 5000)
-    )
-
-
-def auth(c, code="first", route="local"):
-    result = c.post("access/" + route, json={"code": code, "name": "PC-A"})
-    assert result.status_code == 200, result.text
-    who = result.json()
-    c.headers.update(
-        {"X-Operator-ID": who["operator_id"], "X-CSRF-Token": who["csrf_token"]}
-    )
-    return who
+from tools.acceptance.support import auth, client, create, headers
 
 
 @pytest.fixture
@@ -29,18 +13,6 @@ def hub(tmp_path):
     with client(create_app(tmp_path, "first")) as c:
         auth(c)
         yield c
-
-
-def headers(key="K", version=1):
-    return {"Idempotency-Key": key, "If-Match": f'"{version}"'}
-
-
-def create(c, key="K", name="室内"):
-    return c.post(
-        "projects",
-        json={"name": name, "place": "115", "owner": "个人"},
-        headers=headers(key),
-    )
 
 
 def test_pair_and_revoke(hub):

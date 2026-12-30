@@ -10,7 +10,7 @@ from test_hub import headers
 from test_hub import hub as hub_fixture
 from test_plans import checked, create_plans
 
-from csi_lab.agent import Agent
+from csi_lab.agent import Agent, CommandExpired, Rejected, reject_response
 from csi_lab.frames import Frame
 from csi_lab.nodes import node_app
 from csi_lab.store import uid
@@ -234,7 +234,10 @@ def two_nodes(hub, drivers):
 
             def call(path, data, headers=None, method="POST", client=c):
                 kw = {"content": data} if isinstance(data, bytes) else {"json": data}
-                return checked(client.request(method, path, headers=headers, **kw))
+                response = client.request(method, path, headers=headers, **kw)
+                if response.status_code >= 400:
+                    reject_response(path, response.status_code, response.content)
+                return checked(response)
 
             from test_control import info as board_info
 
@@ -426,3 +429,62 @@ def test_wired_loss_keeps_last_block_and_requires_new_visit(hub, stage):
         assert (
             checked(hub.get("packages/" + run["package_id"]))["status"] == "incomplete"
         )
+
+
+def test_drain_revoked_before_next_heartbeat(monkeypatch):
+    acks = []
+
+    def ack(path, data, method):
+        acks.append((path, data["evidence"]["state"]))
+        if len(acks) == 1:
+            reject_response(path, 409, b'{"error":{"code":"EXPIRED"}}')
+
+    agent = Agent(ack, "node", [], Fake())
+    agent.session = agent.allowed = "session"
+    agent.expires = time.monotonic() + 30
+    cmd = {
+        "session_id": "session",
+        "run_id": "run",
+        "type": "drain",
+        "command_id": "one",
+        "command_no": 1,
+        "payload": {"config_hash": "cfg", "frame_epoch": 2},
+    }
+
+    # Force the race at the network boundary, after the lane is sealed.
+    def sealed(command, deadline):
+        agent.drained_run = command["run_id"]
+        return {"state": "drained"}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent, "process", sealed)
+        agent.perform(cmd, agent.expires)
+    assert agent.last == 1 and agent.revoked == {"run"}
+    agent.perform(
+        {**cmd, "type": "abort", "command_id": "two", "command_no": 2}, agent.expires
+    )
+    assert agent.last == 2
+    assert acks == [("commands/one/ack", "drained"), ("commands/two/ack", "aborted")]
+
+
+@pytest.mark.parametrize(
+    "kind,status,body",
+    [
+        ("trigger", 409, b'{"error":{"code":"EXPIRED"}}'),
+        ("drain", 403, b'{"error":{"code":"EXPIRED"}}'),
+        ("drain", 409, b'{"error":{"code":"ACK_CONFLICT"}}'),
+        ("drain", 409, b"not JSON"),
+    ],
+)
+def test_other_ack_errors_still_stop_agent(monkeypatch, kind, status, body):
+    def ack(path, data, method):
+        reject_response(path, status, body)
+
+    agent = Agent(ack, "node", [], Fake())
+    monkeypatch.setattr(agent, "process", lambda c, deadline: {})
+    with pytest.raises(Rejected) as failure:
+        agent.perform(
+            {"type": kind, "run_id": "run", "command_id": "cmd", "command_no": 1}, 0
+        )
+    assert isinstance(failure.value, CommandExpired) == (kind == "trigger")
+    assert agent.last == 0 and not agent.revoked

@@ -6,9 +6,8 @@ import time
 import zlib
 from dataclasses import dataclass
 
-from transport import unpack_frame
-
 from .capacity import CACHE_TARGET, cache_slots
+from .hardware.transport import unpack_frame
 
 HEADER = struct.Struct("<4sBBBBIIHHHHH")
 CHECK = struct.Struct("<I")

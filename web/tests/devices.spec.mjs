@@ -146,3 +146,40 @@ test("设备身份、接法差异、只读检查与独立试发", async ({ page 
   await expect(page.locator(".boards h3").first()).toHaveText("C5 A");
   expect(errors).toEqual([]);
 });
+
+test("本机管理页展示换址信息、二维码并提交网卡名称", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/v1/inventory", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const active = { name: "WLAN", address: "192.168.8.1" };
+    json.network = {
+      adapter: "",
+      adapters: [active],
+      active,
+      discovery: true,
+      node_port: 8781,
+      url: "https://192.168.8.1:8792/",
+      qr: "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=",
+    };
+    json.binding = json.trial = null;
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/v1/network", (route) => route.fulfill({ json: {} }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "管理", exact: true }).click();
+  const lan = page.locator(".lan");
+  await lan.locator("summary").click();
+  await expect(lan.getByAltText("手机访问二维码")).toBeVisible();
+  await expect(lan.getByRole("link")).toHaveAttribute(
+    "href",
+    "https://192.168.8.1:8792/",
+  );
+  expect(
+    await lan.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  await lan.getByLabel("Hub 网卡").selectOption("WLAN");
+  const sent = page.waitForRequest("**/api/v1/network");
+  await lan.getByRole("button", { name: "应用" }).click();
+  expect((await sent).postDataJSON()).toEqual({ adapter: "WLAN" });
+});

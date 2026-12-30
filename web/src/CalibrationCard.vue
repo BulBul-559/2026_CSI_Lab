@@ -9,14 +9,26 @@ const props = defineProps<{
   enabled?: boolean;
 }>();
 const emit = defineEmits<{ compatible: [ok: boolean] }>();
-type Entry = { label: string; radio: string; reason: string; allowed: boolean };
-type Template = {
+type Entry = {
+  name?: string;
+  label: string;
+  radio: string;
+  reason: string;
+  allowed: boolean;
+};
+type Reference = {
+  created_at: string | null;
   name: string;
   version: string;
   source: string;
   support: string;
   sha256: string | null;
   error: string;
+};
+type Template = {
+  name: string;
+  error: string;
+  templates: Reference[];
   entries: Entry[];
 };
 const info = ref<Template>(),
@@ -70,7 +82,7 @@ watch(() => JSON.stringify(scope.value), refresh, { immediate: true });
 <template>
   <details class="calibration">
     <summary>
-      COM13 固定相位模板 · HE20
+      {{ info?.name || "固定相位模板 · HE20" }}
       <span
         :class="{
           warning:
@@ -100,23 +112,27 @@ watch(() => JSON.stringify(scope.value), refresh, { immediate: true });
         failure || info?.error
       }}</b>
       <template v-if="info">
-        <div>{{ info.support }}</div>
         <ul v-if="info.entries.length">
           <li v-for="(e, i) in info.entries" :key="i">
-            {{ e.label }} · {{ e.radio }}
+            {{ e.label }} · {{ e.radio
+            }}<span v-if="e.name"> · {{ e.name }}</span>
             <b :class="{ warning: !e.allowed }">{{
               e.allowed ? "适用" : "不适用 · " + e.reason
             }}</b>
           </li>
         </ul>
-        <div>
-          {{ info.source }} · 实现 {{ info.version }} · 建立时间和来源 Package
-          未记录
+        <div v-for="ref in info.templates" :key="ref.source" class="reference">
+          <strong>{{ ref.name }}</strong>
+          <div>{{ ref.support }}</div>
+          <div>
+            {{ ref.source }} · {{ ref.version }} ·
+            {{ ref.created_at || "建立日期未记录" }}
+          </div>
+          <code v-if="ref.sha256">系数 SHA-256 · {{ ref.sha256 }}</code>
         </div>
-        <code v-if="info.sha256">系数 SHA-256 · {{ info.sha256 }}</code>
         <div>
-          COM13 为建立时的串口标记。对 k = −122…−2、2…122 施加单位旋转，跳过中央
-          3 槽。双路共用时保留对应频点的相位差，原始 CSI 不变。
+          按实际收发板匹配模板。对 k = −122…−2、2…122 施加单位旋转，跳过中央 3
+          槽。双路共用时保留对应频点的相位差，原始 CSI 不变。
         </div>
         <div>
           实测参考可能包含环境多径。曲线变平不能证明已分离出硬件响应，也不能保证双路相干。
@@ -161,6 +177,11 @@ b {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
+}
+.reference {
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+  overflow-wrap: anywhere;
 }
 ul {
   list-style: none;

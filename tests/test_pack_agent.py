@@ -30,11 +30,16 @@ def test_agent_zip_and_isolated_startup(tmp_path):
     assert result.returncode == 0, result.stderr
     assert hashlib.sha256(target.read_bytes()).hexdigest() in result.stdout
     install = tmp_path / "isolated"
-    expected = {"modes.py", "radio.py", "transport.py"} | {
+    expected = {
         f"csi_lab/{module}.py"
         for module in (
             "__init__",
             "agent",
+            "hardware/__init__",
+            "hardware/protocol",
+            "hardware/serial_io",
+            "hardware/transport",
+            "discovery",
             "board",
             "board_info",
             "capacity",
@@ -56,15 +61,18 @@ def test_agent_zip_and_isolated_startup(tmp_path):
             assert hashlib.sha256(data).hexdigest() == checksum
         package.extractall(install)
 
-    # Isolated Python ignores this checkout and PYTHONPATH. Block the legacy
-    # modes module's import-time serial enumeration before loading the Agent.
+    # A fresh interpreter must neither find the old modules nor touch devices.
     probe = """
 import json
 import sys
 from pathlib import Path
 from serial.tools import list_ports
 
-list_ports.comports = lambda: []
+import serial
+import socket
+def unexpected(*args, **kwargs):
+    raise AssertionError("unexpected hardware probe during import or --help")
+list_ports.comports = serial.Serial = socket.socket.connect = socket.socket.sendto = unexpected
 root = Path.cwd()
 sys.path.insert(0, str(root))
 import csi_lab
@@ -102,7 +110,7 @@ def test_agent_checkout_line_endings(tmp_path, monkeypatch):
     for ending, name in ((b"\n", "lf"), (b"\r\n", "crlf")):
         for path in pack_agent.SOURCES:
             out = tmp_path / path
-            out.parent.mkdir(exist_ok=True)
+            out.parent.mkdir(exist_ok=True, parents=True)
             out.write_bytes(
                 (ROOT / path)
                 .read_bytes()

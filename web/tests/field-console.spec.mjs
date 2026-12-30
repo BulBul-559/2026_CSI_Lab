@@ -419,6 +419,7 @@ test("手机集中复核区分全组并集和正式配对窗口的缺号", async
   await expect(line).toContainText("仅 B 缺 0");
   await expect(line).toContainText("70.001 ms");
   await expect(page.getByLabel("勾选通过")).not.toBeChecked();
+  await expect(button("勾选合格组（0）")).toBeDisabled();
   await line.screenshot({ path: info.outputPath("continuity.png") });
   await button("查看 Package").click();
   await button("查看报告").click();
@@ -596,12 +597,18 @@ test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶�
   page,
 }, info) => {
   test.skip(!!process.env.LAB_TEST_CODE, "Uses the disposable open-access Hub");
-  test.setTimeout(80000);
+  test.setTimeout(120000);
   const errors = [];
   const fullMaps = [];
+  const events = [];
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("request", (r) => {
     if (r.url().endsWith("/map")) fullMaps.push(r.url());
+    if (
+      r.method() === "POST" &&
+      /\/(sessions|runs|reviews|stop|cancel|claim)$/.test(r.url())
+    )
+      events.push(r.url().split("/").at(-1));
   });
   const { stops } = await publish(page);
   const button = (name) => page.getByRole("button", { name, exact: true });
@@ -714,8 +721,34 @@ test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶�
   await expect(button("下一站")).toBeInViewport();
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.evaluate(() => window.scrollTo(0, 0));
-  await page.screenshot({ path: info.outputPath("review.png") });
   const theme = page.getByLabel("外观主题");
+  const beforeResize = events.slice();
+  for (const [width, height] of [
+    [390, 844],
+    [844, 390],
+    [1440, 900],
+  ]) {
+    await page.setViewportSize({ width, height });
+    for (const mode of ["light", "dark"]) {
+      await theme.selectOption(mode);
+      await expect(wave.locator("html")).toHaveAttribute("data-theme", mode);
+      await expectFullWave();
+      await expect(
+        page.getByRole("slider", { name: "回放至第几包" }),
+      ).toHaveValue("100");
+      await expect(page.locator(".visitStatus")).toHaveText("待复核");
+      await expect
+        .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+        .toBeLessThanOrEqual(width);
+      await page.screenshot({
+        path: info.outputPath("review-" + width + "-" + mode + ".png"),
+        fullPage: true,
+      });
+    }
+  }
+  expect(events).toEqual(beforeResize);
+  await theme.selectOption("light");
+  await page.screenshot({ path: info.outputPath("review.png") });
   await theme.selectOption("dark");
   await expect(wave.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(wave.locator("#common")).toHaveText("100 对");
@@ -821,6 +854,13 @@ test("现场切站复用三维地图，录制进度、CSI 与整组审核按阶�
   await button("质检详情").click();
   await expect(page.getByText("原始频响稳定性")).toBeVisible();
   await button("停止会话").click();
+  await expect
+    .poll(() => events)
+    .toEqual(["sessions", "runs", "reviews", "stop"]);
+  await info.attach("field-actions", {
+    body: JSON.stringify(events),
+    contentType: "application/json",
+  });
   await expect(page.getByText("设备已停发")).toBeVisible();
   await page.getByText("第 2 站", { exact: true }).click();
   await page.getByLabel("跳转站号").fill("18");
@@ -912,6 +952,46 @@ test("筛选跨页站次、连接失败提示与整组接受后切站", async ({
   expect(errors).toEqual([]);
 });
 
+test("到访切页、调序和切换筛选不会启动录制，重新选站需重新确认", async ({
+  page,
+}) => {
+  test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
+  test.setTimeout(60000);
+  const { queue } = await publish(page, 13, false, 0);
+  const { queue_id } = await queue();
+  const writes = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /\/(start|runs|reorder)$/.test(r.url()))
+      writes.push(r.url().split("/").at(-1));
+  });
+  await page.goto("/#queue/" + queue_id);
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const ready = page.getByRole("button", { name: "现场环境已就绪" });
+  await button("专业").click();
+  await ready.click();
+  await expect(ready).toHaveAttribute("aria-pressed", "true");
+  await page.getByText(/全部到访与排序/).click();
+  const rows = page.getByRole("button", { name: /^#\d+\s/ });
+  await expect(rows).toHaveCount(12);
+  const second = (await rows.nth(1).innerText()).slice(2).trim();
+  await button("到访下移").first().click();
+  await expect(rows.first()).toContainText(second);
+  await button("下一页").click();
+  await expect(rows).toHaveCount(1);
+  await rows.first().click();
+  await expect(
+    page.getByRole("heading", { name: /第 13 \/\s*13 次到访/ }),
+  ).toBeVisible();
+  await button("现场设置").click();
+  await page.getByLabel("仅显示未采集").check();
+  await expect(rows).toHaveCount(12);
+  await expect(button("到访下移")).toHaveCount(0);
+  await button("前往待采站").click();
+  await expect(ready).toHaveAttribute("aria-pressed", "false");
+  await expect(button("确认并开始本站")).toBeDisabled();
+  expect(writes).toEqual(["reorder"]);
+});
+
 test("联合队列，同点跨 Task 逐组审核与集中复核", async ({ page }, info) => {
   test.skip(!!process.env.LAB_TEST_CODE, "使用免登录隔离库");
   test.setTimeout(90000);
@@ -965,8 +1045,12 @@ test("联合队列，同点跨 Task 逐组审核与集中复核", async ({ page 
       const pick = page.getByLabel("勾选通过");
       await expect(pick).toHaveCount(2, { timeout: 22000 });
       await expect(button("通过已选 0 组")).toBeDisabled();
+      await button("勾选合格组（2）").click();
+      await expect(pick.first()).toBeChecked();
+      await expect(pick.last()).toBeChecked();
+      await pick.first().uncheck();
+      await expect(button("通过已选 1 组")).toBeEnabled();
       await pick.first().check();
-      await pick.last().check();
       await button("通过已选 2 组").click();
     }
     await expect(page.locator(".console")).toContainText("2 / 2 组通过");

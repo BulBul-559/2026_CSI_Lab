@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 $taskName = 'CSI-Lab-MiniHost-Agent'
 $base = Join-Path $env:ProgramData 'CSI-Lab-MiniHost'
 $python = Join-Path $base 'runtime\python.exe'
+$verifier = Join-Path $PSScriptRoot 'AgentBundle.py'
 $registration = Get-Content -LiteralPath (Join-Path $base 'node-credentials.json') -Raw | ConvertFrom-Json
 if ($registration.name -cne 'MiniHost' -or !$registration.token -or
     $registration.url -notmatch '^https://[a-zA-Z0-9.-]+:[0-9]{1,5}$' -or
@@ -18,8 +19,9 @@ if ($registration.name -cne 'MiniHost' -or !$registration.token -or
 function Get-AgentArguments([string]$release) {
     $init = "import sys,os,runpy;sys.path.insert(0,os.path.abspath('$release'));"
     $run = $init + "runpy.run_module('csi_lab.agent',run_name='__main__')"
+    $route = if (Test-Path -LiteralPath (Join-Path $base "$release\csi_lab\discovery.py")) { ' --route discover' } else { '' }
     return '-B -u -c "' + $run + '" --url ' + $registration.url +
-        ' --ca hub.pem --name MiniHost --all-boards --credentials node-credentials.json'
+        ' --ca hub.pem --name MiniHost --all-boards --credentials node-credentials.json' + $route
 }
 
 # Update-MiniHostAgent stores the incoming archive alongside the outgoing action.
@@ -35,7 +37,7 @@ $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\'
 if ($old -eq $current -or $task.State -notin @('Ready', 'Running') -or
     $task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $python -or
     $task.Actions[0].WorkingDirectory -ne $base -or
-    $task.Actions[0].Arguments -cne (Get-AgentArguments $current)) {
+    $task.Actions[0].Arguments -cnotin @((Get-AgentArguments $current), ((Get-AgentArguments $current) + ' --auto-paths'))) {
     throw 'Active task does not correspond to the latest upgrade.'
 }
 $xml = New-Object System.Xml.XmlDocument
@@ -43,6 +45,7 @@ $xml.XmlResolver = $null
 $xml.Load((Join-Path $last 'task.xml'))
 $exec = $xml.Task.Actions.Exec
 $arguments = Get-AgentArguments $old
+if ($exec.Arguments -ceq ($arguments + ' --auto-paths')) { $arguments += ' --auto-paths' }
 if ($xml.Task.Actions.ChildNodes.Count -ne 1 -or $exec.Command -ne $python -or
     $exec.WorkingDirectory -ne $base -or $exec.Arguments -cne $arguments) {
     throw 'The specified release is not the previous MiniHost action.'
@@ -60,36 +63,8 @@ foreach ($entry in ($history | Select-Object -Skip 1)) {
 }
 if (!$source) { throw 'No retained ZIP matches the trusted digest.' }
 $target = Join-Path $base $old
-$files = @{}
-foreach ($dir in @($target, (Join-Path $target 'csi_lab'))) {
-    if ((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw 'Linked release directories are not supported.'
-    }
-    foreach ($item in Get-ChildItem -LiteralPath $dir -Force) {
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link.' }
-        if ($item.PSIsContainer -and $item.FullName -eq (Join-Path $target 'csi_lab')) { continue }
-        if ($item.PSIsContainer) { throw 'Unexpected subdirectory.' }
-        $files[$item.FullName.Substring($target.Length + 1).Replace('\','/')] = $item.FullName
-    }
-}
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [IO.Compression.ZipFile]::OpenRead($source)
-try {
-    foreach ($entry in $zip.Entries) {
-        $path = $files[$entry.FullName]
-        if (!$path) { throw "Missing release file: $($entry.FullName)" }
-        $stream = $entry.Open()
-        try { $expected = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
-        finally { $stream.Dispose() }
-        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {
-            throw "Release file differs: $path"
-        }
-        $files.Remove($entry.FullName)
-    }
-    if ($files.Count) { throw 'Unexpected files in the old release.' }
-} finally { $zip.Dispose() }
-$manifest = Get-Content -LiteralPath (Join-Path $target 'manifest.json') -Raw | ConvertFrom-Json
-if ($manifest.readout -ne 'RANGE v3') { throw 'Incompatible release.' }
+& $python -I -S -B $verifier verify $source $PreviousSha256 $target
+if ($LASTEXITCODE) { throw 'Previous Agent verification failed.' }
 if (!$PSCmdlet.ShouldProcess($taskName, "Restore $old instead of $current")) { return }
 
 # Never import task XML or restore credentials. Keep the current principal and triggers.

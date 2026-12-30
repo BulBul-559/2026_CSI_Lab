@@ -9,20 +9,13 @@ import { fieldMode, mapGuide } from "./useFieldPrompts";
 import type { Origin } from "./movement";
 import {
   ArrowLeft,
-  ChevronLeft,
-  ChevronRight,
   Activity,
   MapPin,
   ScanLine,
   Radio,
   Square,
   CirclePlay,
-  ChevronDown,
   RotateCcw,
-  Expand,
-  Shrink,
-  AlertTriangle,
-  CircleCheck,
 } from "lucide-vue-next";
 import { action, busy, api, backFromField } from "./api";
 import { outstanding, useQueueOptions } from "./stationQueue";
@@ -32,6 +25,9 @@ import Waves from "./Waves.vue";
 import Quality from "./Quality.vue";
 import ReviewTools from "./ReviewTools.vue";
 import ProcessPreview from "./ProcessPreview.vue";
+import StationSignal from "./StationSignal.vue";
+import StationNotice from "./StationNotice.vue";
+import StationNavigation from "./StationNavigation.vue";
 import StationMap from "./StationMap.vue";
 import TaskConnect from "./TaskConnect.vue";
 import ObserveForm from "./ObserveForm.vue";
@@ -148,11 +144,6 @@ const visitState = computed(() => {
   if (station.value?.skip_reason) return "skipped";
   return group.value?.status || history.value[0]?.status || "unvisited";
 });
-const state = computed(() =>
-  visitState.value === "skipped"
-    ? "已跳过"
-    : labels[visitState.value] || "未采样",
-);
 const visits = shallowRef<MapStation[]>([]),
   coverage = shallowRef<PlanCoverage>(),
   progress = shallowRef<Progress>({});
@@ -163,12 +154,6 @@ function updateProgress(next: Progress, counts: PlanCoverage) {
 const { onlyNew, advance } = useQueueOptions(() => station.value?.task.task_id);
 const queue = computed(() =>
   onlyNew.value ? outstanding(visits.value, progress.value) : visits.value,
-);
-const prevVisit = computed(() =>
-  queue.value.filter((s) => s.ordinal < (station.value?.ordinal || 0)).at(-1),
-);
-const nextVisit = computed(() =>
-  queue.value.find((s) => s.ordinal > (station.value?.ordinal || 0)),
 );
 const queueNote = ref("");
 async function accepted() {
@@ -190,24 +175,9 @@ async function accepted() {
   if (next) proceed(next);
   else queueNote.value = "已接受，后续没有待采站次。";
 }
-const jumpInput = ref<number>(),
-  jumping = ref(false);
 const tab = ref<"map" | "csi" | "report">("map"),
   expanded = ref(true);
-// Keep an opened recording mounted when moving between its map and reports.
-// Unviewed archives and live streams on the map do not need an iframe.
-const viewed = ref("");
-watch([tab, visible], ([panel, source]) => {
-  if (panel === "csi" && source) viewed.value = source;
-});
-const showingWave = computed(
-  () =>
-    visible.value &&
-    (!props.stationId ||
-      tab.value === "csi" ||
-      (!!group.value && viewed.value === visible.value)),
-);
-const stationBar = ref<HTMLElement>();
+const stationBar = ref<InstanceType<typeof StationNavigation>>();
 const blocked = computed(() => busy.value || changing.value || !!here.value);
 const otherSession = computed(
   () =>
@@ -215,16 +185,10 @@ const otherSession = computed(
     !!session.value &&
     session.value.task_id !== station.value.task.task_id,
 );
-function jump(n?: number) {
-  if (blocked.value || !n || !queue.value.some((v) => v.ordinal === n)) return;
-  jumping.value = false;
-  proceed(visits.value[n - 1]);
-}
 function tabTo(which: typeof tab.value) {
   tab.value = which;
   expanded.value = true;
-  if (stationBar.value?.getBoundingClientRect().top === 0)
-    window.scrollTo(0, 0);
+  if (stationBar.value?.isPinned()) window.scrollTo(0, 0);
 }
 function choose(id: string) {
   action(async () => {
@@ -240,7 +204,6 @@ watch(
     recorded.value = undefined;
     nextId.value = "";
     queueNote.value = "";
-    jumping.value = false;
     tabTo("map");
   },
 );
@@ -273,114 +236,24 @@ function back() {
 </script>
 <template>
   <main class="desk" :class="{ field: stationId }">
-    <div
+    <StationNavigation
       v-if="stationId"
-      class="stationBar"
       ref="stationBar"
-      role="navigation"
-      aria-label="切换站次"
-    >
-      <button class="outline backButton" aria-label="返回" @click="back">
-        <ArrowLeft /><span>返回</span>
-      </button>
-      <h1>现场采集</h1>
-      <template v-if="station">
-        <div class="cycling">
-          <button
-            class="outline"
-            aria-label="上一站"
-            :disabled="blocked || !prevVisit"
-            @click="jump(prevVisit?.ordinal)"
-          >
-            <ChevronLeft /><span>上一站</span>
-          </button>
-          <button
-            class="ordinal"
-            :aria-expanded="jumping"
-            :disabled="blocked || !visits.length"
-            @click="
-              jumpInput = station.ordinal;
-              jumping = !jumping;
-            "
-          >
-            <strong>第 {{ station.ordinal }} 站</strong
-            ><span v-if="visits.length">{{
-              onlyNew ? "待采 " + queue.length : "/ " + visits.length
-            }}</span
-            ><ChevronDown />
-          </button>
-          <button
-            class="outline"
-            aria-label="下一站"
-            :disabled="blocked || !nextVisit"
-            @click="jump(nextVisit?.ordinal)"
-          >
-            <span>下一站</span><ChevronRight />
-          </button>
-          <form
-            v-if="jumping"
-            @submit.prevent="jump(jumpInput)"
-            class="picker"
-            @keydown.esc="jumping = false"
-          >
-            <select
-              v-if="onlyNew"
-              v-model.number="jumpInput"
-              aria-label="跳转站号"
-            >
-              <option v-for="v in queue" :key="v.station_id" :value="v.ordinal">
-                第 {{ v.ordinal }} 站
-              </option>
-            </select>
-            <input
-              v-else
-              type="number"
-              v-model.number="jumpInput"
-              aria-label="跳转站号"
-              min="1"
-              :max="visits.length"
-              required
-            />
-            <button
-              class="primary"
-              :disabled="!queue.some((v) => v.ordinal === jumpInput)"
-            >
-              前往
-            </button>
-            <button type="button" @click="jumping = false">取消</button>
-          </form>
-        </div>
-        <span class="visitStatus" role="status" :class="visitState">{{
-          state
-        }}</span>
-        <div v-if="coverage" class="coverage">
-          <template v-if="coverage.required">
-            <span
-              >已采样 {{ coverage.completed }} /
-              {{ coverage.required }} 站</span
-            >
-            <progress
-              aria-label="全计划已采样站次"
-              :max="coverage.required"
-              :value="coverage.completed"
-            />
-          </template>
-          <span v-else>无必采项</span>
-        </div>
-      </template>
-      <span class="grow" />
-      <template v-if="session">
-        <span class="stationLink"><Radio />{{ labels[session.state] }}</span>
-        <button
-          v-if="!managed && !otherTerminal"
-          class="outline stop"
-          :disabled="!!run || busy || session.state === 'stopping'"
-          @click="stop"
-        >
-          <Square />停止会话
-        </button>
-      </template>
-    </div>
+      :key="stationId"
+      :ordinal="station?.ordinal"
+      :total="visits.length"
+      :queue="queue"
+      :only-new="onlyNew"
+      :visit-state="visitState"
+      :coverage="coverage"
+      :blocked="blocked"
+      :session-state="session?.state"
+      :show-stop="!managed && !otherTerminal"
+      :stop-disabled="!!run || busy || session?.state === 'stopping'"
+      @back="back"
+      @select="proceed"
+      @stop="stop"
+    />
     <div v-else class="line heading">
       <button class="outline" @click="back"><ArrowLeft />返回</button>
       <h1>实时观测</h1>
@@ -579,56 +452,18 @@ function back() {
             :points="targets"
             :previous="previous"
           />
-          <template v-if="tab === 'csi' && !simple">
-            <div v-if="!visible" class="panelBox placeholder">
-              <Activity />
-              <strong>{{
-                group
-                  ? "没有可回放的有效包"
-                  : cached.length
-                    ? "无线缓存，封存后回放"
-                    : "等待 CSI"
-              }}</strong>
-              <p v-if="!group && !session">
-                连接任务设备后，可查看 USB 接收板的实时波形。
-              </p>
-              <p v-else-if="!here && !group && cached.length">
-                缓存数据在录制结束后回传。
-              </p>
-            </div>
-            <button
-              v-else
-              class="link enlarge"
-              :aria-expanded="expanded"
-              @click="expanded = !expanded"
-            >
-              <Shrink v-if="expanded" /><Expand v-else />{{
-                expanded ? "收起波形" : "展开全部波形"
-              }}
-            </button>
-          </template>
-          <div
-            v-if="!simple && showingWave"
-            v-show="tab === 'csi'"
-            class="signal"
-            :class="{ expanded }"
-          >
-            <Waves
-              :key="visible"
-              :path="visible"
-              field
-              :mixed="cached.length > 0 && !group"
-              :total="counts?.replay"
-              :unit="
-                group?.status === 'incomplete'
-                  ? '个事件'
-                  : counts?.paired
-                    ? '对'
-                    : '包'
-              "
-              :incomplete="group?.status === 'incomplete'"
-            />
-          </div>
+          <StationSignal
+            v-if="!simple"
+            v-model:expanded="expanded"
+            :active="tab === 'csi'"
+            :visible="visible"
+            :counts="counts"
+            :archived="!!group"
+            :incomplete="group?.status === 'incomplete'"
+            :session="!!session"
+            :recording="!!here"
+            :cached="cached.length > 0"
+          />
           <section
             v-if="!simple && group && tab === 'report'"
             class="panelBox report"
@@ -754,26 +589,12 @@ function back() {
                 :disabled="!!run || busy"
               />
             </details>
-            <div
-              v-if="stateMessage || !online"
-              class="deviceNotice"
-              :class="{ fault: isFault }"
-              :role="isFault ? 'alert' : 'status'"
-            >
-              <AlertTriangle v-if="isFault" /><CircleCheck v-else />
-              <div>
-                <b>{{
-                  !online
-                    ? "Hub 连接中断"
-                    : isFault
-                      ? "设备或采集异常"
-                      : "连接状态"
-                }}</b><br />{{ stateMessage || "正在重新连接…" }}
-              </div>
-            </div>
-            <div v-if="queueNote" role="status" class="deviceNotice">
-              <CircleCheck />{{ queueNote }}
-            </div>
+            <StationNotice
+              :state-message="stateMessage"
+              :online="online"
+              :is-fault="isFault"
+              :queue-note="queueNote"
+            />
             <template
               v-if="
                 !run &&
@@ -980,105 +801,14 @@ function back() {
   gap: 16px;
   --toolbar: 78px;
 }
-.stationBar,
-.stationLink,
-.cycling,
 .switcher,
 .views,
 .coordinates > div,
-.picker,
 .config,
 .sockets {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-.stationBar {
-  position: sticky;
-  top: 0;
-  z-index: 20;
-  gap: 16px;
-  min-height: var(--toolbar);
-  background: var(--page);
-  border-bottom: 1px solid var(--line);
-}
-.stationBar h1 {
-  font-size: 21px;
-}
-.stationLink {
-  color: var(--accent);
-  font-weight: 600;
-  gap: 6px;
-}
-.stationLink svg {
-  width: 17px;
-}
-.cycling {
-  position: relative;
-  padding-left: 16px;
-  border-left: 1px solid var(--line);
-  gap: 6px;
-  font-variant-numeric: tabular-nums;
-}
-.cycling button {
-  height: 42px;
-  font-size: 15px;
-}
-.ordinal span {
-  color: var(--secondary);
-  font-size: 14px;
-}
-.picker {
-  top: calc(100% + 5px);
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 12px;
-  width: 250px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  box-shadow: 0 10px 24px #12263b20;
-}
-.visitStatus {
-  color: var(--accent);
-  background: var(--shade);
-  border-radius: 18px;
-  padding: 4px 12px;
-  font-size: 14px;
-  font-weight: 600;
-}
-.visitStatus.unvisited,
-.visitStatus.skipped,
-.visitStatus.cancelled {
-  background: var(--soft);
-  color: var(--secondary);
-}
-.visitStatus.accepted {
-  background: var(--success-bg);
-  color: var(--success);
-}
-.visitStatus.pending_review {
-  background: var(--warn-bg);
-  color: var(--warm);
-}
-.visitStatus.rejected,
-.visitStatus.incomplete,
-.visitStatus.failed,
-.visitStatus.interrupted {
-  background: var(--bad-bg);
-  color: var(--bad);
-}
-.coverage {
-  display: grid;
-  gap: 3px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--secondary);
-}
-.coverage progress {
-  height: 7px;
-  width: 144px;
 }
 .connectionNote {
   color: var(--secondary);
@@ -1114,7 +844,6 @@ function back() {
   border: 1px solid var(--line);
   border-radius: 10px;
 }
-
 .fieldBody.simple :deep(.stationMap .viewport) {
   height: clamp(185px, 27svh, 355px);
   border-top: 0;
@@ -1268,58 +997,10 @@ summary {
 .side :deep(.task-connect) {
   min-width: 0;
 }
-.enlarge {
-  justify-self: end;
-  font-size: 13px;
-}
-.signal {
-  min-width: 0;
-  border-radius: 12px;
-}
-.signal:not(.expanded) {
-  overflow-y: auto;
-  max-height: max(320px, calc(100dvh - 250px));
-}
-.recording ~ .signal:not(.expanded) {
-  max-height: max(240px, calc(100dvh - 400px));
-}
-.signal:not(.expanded) :deep(.waves .tools) {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: var(--panel);
-  padding-block: 5px;
-}
-.placeholder {
-  align-content: center;
-  justify-items: center;
-  min-height: 280px;
-  color: var(--ink);
-  background: var(--soft);
-}
-.placeholder svg {
-  width: 40px;
-  height: 40px;
-  color: var(--accent);
-}
-.placeholder p {
-  color: var(--secondary);
-  text-align: center;
-}
 .report {
   min-width: 0;
   overflow-wrap: anywhere;
   grid-template-columns: minmax(0, 1fr);
-}
-@media (max-width: 1200px) {
-  .stationBar {
-    gap: 10px;
-  }
-  .stationBar h1,
-  .backButton span,
-  .stationLink {
-    display: none;
-  }
 }
 @media (max-width: 950px) {
   .desk.field {
@@ -1329,16 +1010,8 @@ summary {
     gap: 12px;
     grid-template-columns: minmax(0, 1fr) 306px;
   }
-  .cycling {
-    padding: 0;
-    border: 0;
-  }
-  .cycling button,
   .views button {
     padding-inline: 7px;
-  }
-  .coverage progress {
-    width: 110px;
   }
 }
 @media (max-width: 800px) {
@@ -1371,7 +1044,7 @@ summary {
   .simple .stationPanel .startAction {
     order: -5;
   }
-  .simple .stationPanel .deviceNotice {
+  .simple .stationPanel :deep(.stationNotice) {
     order: -6;
   }
   .stationPanel .config {
@@ -1394,7 +1067,7 @@ summary {
   .stationPanel :deep(.task-connect > .primary:enabled) {
     order: -1;
   }
-  .stationPanel .deviceNotice {
+  .stationPanel :deep(.stationNotice) {
     order: -3;
   }
   .config b {
@@ -1414,25 +1087,6 @@ summary {
   .memo {
     font-size: 16px;
   }
-  .stationBar {
-    flex-wrap: wrap;
-    padding-block: 7px;
-    gap: 6px;
-  }
-  .stationBar .stop,
-  .backButton {
-    padding: 7px;
-  }
-  .ordinal {
-    gap: 4px;
-  }
-  .stationBar .visitStatus {
-    font-size: 12px;
-    padding: 4px 9px;
-  }
-  .coverage {
-    font-size: 12px;
-  }
   .stage {
     gap: 6px;
   }
@@ -1443,29 +1097,10 @@ summary {
   .field :deep(.stationMap .mapNav) {
     font-size: 12px;
   }
-  .signal:not(.expanded) {
-    /* Keep one complete spectrum and its axis visible above the review. */
-    max-height: clamp(372px, 44svh, 460px);
-  }
-  .recording ~ .signal:not(.expanded) {
-    max-height: clamp(320px, 52svh, 530px);
-  }
-  .placeholder {
-    min-height: 180px;
-  }
 }
 @media (max-width: 665px) {
-  .stationBar .cycling button {
-    min-width: 44px;
-    min-height: 44px;
-    padding-inline: 6px;
-  }
-  .cycling .outline span,
   .views button svg {
     display: none;
-  }
-  .cycling {
-    gap: 2px;
   }
   .views {
     gap: 1px;
@@ -1477,42 +1112,11 @@ summary {
     flex: 1 1 78px;
     padding-inline: 4px;
   }
-  .stationBar .coverage {
-    order: 1;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-basis: 100%;
-  }
-  .coverage progress {
-    flex: 1;
-  }
-  .stationBar .stop {
-    font-size: 12px;
-  }
-  .stationBar .stop svg {
-    display: none;
-  }
   .views button {
     padding-inline: 8px;
   }
 }
 @media (max-width: 405px) {
-  .stationBar {
-    gap: 4px;
-  }
-  .stationBar .backButton {
-    padding-inline: 5px;
-  }
-  .ordinal span {
-    display: none;
-  }
-  .stationBar .visitStatus {
-    padding-inline: 6px;
-  }
-  .stationBar .cycling button {
-    font-size: 14px;
-  }
   .views button {
     padding-inline: 5px;
   }

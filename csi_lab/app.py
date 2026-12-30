@@ -146,9 +146,11 @@ def create_app(root, bootstrap_code=None, hosts=("127.0.0.1", "localhost", "[::1
     async def boundary(req, call_next):
         req.state.request_id = uid()
         origin = req.headers.get("origin")
-        if req.url.hostname not in hosts or (
-            origin and origin != str(req.base_url).rstrip("/")
-        ):
+        network = getattr(app.state, "network", None)
+        if (
+            req.url.hostname not in hosts
+            and not (network and req.url.hostname in network.hosts)
+        ) or (origin and origin != str(req.base_url).rstrip("/")):
             reply = await failed(req, Problem(403, "WRONG_SCOPE", "拒绝非本站请求"))
         else:
             fresh = None

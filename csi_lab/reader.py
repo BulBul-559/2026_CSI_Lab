@@ -156,7 +156,8 @@ def check_template_link(g, package, pid, k, freq):
             "radio/" + key,
         )
     tx = [json.loads(d["mapping"]) for d in manifest["devices"] if d["role"] == "tx"]
-    check(len(tx) == 1 and tx[0].get("firmware_id") == 2, "tx/firmware_id")
+    key = calibration.family(calibration.archived_tx(manifest))
+    check(len(tx) == 1 and key is not None, "tx/firmware_id")
     reason = calibration.mismatch(cfg, tx[0]["firmware_id"], k)
     check(not reason, "radio · " + reason)
     expected_k, expected_hz = dsp.axis(cfg)
@@ -171,9 +172,10 @@ def check_template_link(g, package, pid, k, freq):
     }.items():
         field = child(grid, name)
         check(field.shape == () and field[()] == value, name)
+    return key
 
 
-def embedded_correction(processing, pid, k):
+def embedded_correction(processing, pid, k, key):
     group = child(processing, pid)
     require("correction" in group, 422, "BAD_TEMPLATE", "文件未内嵌此配置的模板")
     corr = child(group, "correction")
@@ -195,7 +197,21 @@ def embedded_correction(processing, pid, k):
             group.attrs["correction_sha256"] == calibration.digest(factor),
             "correction_sha256",
         )
-    _, expected = calibration_info(processing)
+    card, expected = calibration_info(processing)
+    if card and "references" in card:
+        cards = card["references"]
+        check(
+            isinstance(cards, dict)
+            and set(cards) == set(calibration.NAMES)
+            and calibration.combined_digest(cards) == expected,
+            "template_digest",
+        )
+        card = cards[key]
+        expected = card["sha256"]
+    # Files predating per-link references were calibrated only on S31.
+    check((card or {}).get("family", "s31") == key, "tx/firmware_id")
+    if card and "source" in group.attrs:
+        check(card["source"] == group.attrs["source"], "template/source")
     if expected is not None:
         # The card covers all 245 slots, including the three unused central ones.
         check(np.array_equal(k, calibration.K), "template_k")
@@ -473,8 +489,8 @@ def read_slice(path, meta, q):
                 check(
                     card is None or card.get("enabled") is True, "calibration/enabled"
                 )
-                check_template_link(g, package, pid, k, freq)
-                correction = embedded_correction(child(f, "processing"), pid, k)
+                family = check_template_link(g, package, pid, k, freq)
+                correction = embedded_correction(child(f, "processing"), pid, k, family)
                 if raw:
                     factor = correction
             if raw:

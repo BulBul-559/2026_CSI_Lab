@@ -25,12 +25,32 @@ import pytest
         "rooms/scene.glb",
         "tests/private_key.py",
         "docs/pairs.csv",
+        "docs/research/model.h5",
+        "docs/archive/credentials.md",
+        "csi_lab/hardware/local/ports.py",
+        "csi_lab/hardware/lab_keys.h",
+        "experiments/analysis/private-key.py",
+        "tools/release/extra.ps1",
         "web/src/../local.ts",
     ],
 )
 def test_unapproved_files_stop_export(name):
     with pytest.raises(ValueError, match="源码范围"):
         pack_source.paths(f"100644 blob 123\t{name}\0".encode())
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "csi_lab/hardware/protocol.py",
+        "csi_lab/signal/waveform.py",
+        "docs/design/系统总体架构设计.md",
+        "tools/release/pack_source.py",
+        "experiments/analysis/thermal_report.py",
+    ],
+)
+def test_allowed_subpackages(name):
+    assert pack_source.paths(f"100644 blob 123\t{name}\0".encode()) == {name}
 
 
 def test_source_rejects_links_and_windows_collisions():

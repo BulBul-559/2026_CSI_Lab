@@ -2,112 +2,14 @@
 
 import time
 
-from test_hub import headers
 from test_hub import hub as hub_fixture
-from test_plans import checked, publish
-from test_scene import scene
+from test_plans import checked
 
 from csi_lab.store import uid
+from tools.acceptance.support import post, save, six
 from web.tests.simulator import simulate
 
 hub = hub_fixture
-
-
-def post(c, path, data, version=1):
-    return c.post(path, headers=headers(uid(), version), json=data)
-
-
-def six(c, points=17, n=6, settle_ms=0, direction="DL"):
-    root = "scenes/" + checked(scene(c))["scene_version_id"] + "/"
-    tx = checked(
-        post(
-            c,
-            root + "tx-sites",
-            {"items": [{"code": "T001", "reference": "base", "xyz_m": [1, 1, 1]}]},
-        )
-    )["items"][0]
-    loc = checked(
-        post(
-            c,
-            root + "locations",
-            {
-                "items": [
-                    {
-                        "code": f"R{i:03}",
-                        "reference": "base",
-                        "xyz_m": [i % 6, i // 6, 1],
-                    }
-                    for i in range(1, points + 2)
-                ]
-            },
-        )
-    )["items"]
-    a, b, s = [d["device_id"] for d in checked(c.get("devices"))["items"]]
-    if direction == "UL":
-        b, s = s, b
-    job = checked(
-        post(
-            c,
-            root + "jobs",
-            {
-                "name": "六种配置",
-                "direction": direction,
-                "tx_site_ids": [tx["tx_site_id"]],
-                "radio_options": [
-                    {"channel": ch, "mode_id": mode, "period_us": 10000}
-                    for ch in (1, 6, 11)
-                    for mode in (4, 1)
-                ][:n],
-                "device_sets": [
-                    {
-                        "tx_device_id": a if direction == "BOTH" else s,
-                        "rx": [
-                            {
-                                "role": "A",
-                                "device_id": a,
-                                "movement": "fixed",
-                                "purpose": "reference",
-                            },
-                            {"role": "B", "device_id": b},
-                        ][1 if direction == "BOTH" else 0 :],
-                    }
-                ],
-            },
-        )
-    )
-    path = "jobs/" + job["job_id"] + "/"
-    data = {
-        "combinations": [f"0.{i}.0" for i in range(n)],
-        "stations": [
-            {
-                "rx": [
-                    {"role": "A", "location_id": loc[0]["location_id"]},
-                    {"role": "B", "location_id": x["location_id"]},
-                ]
-            }
-            for x in loc[1:]
-        ],
-        "capture": {"target_count": 100, "settle_ms": settle_ms},
-    }
-    if direction == "BOTH":
-        for station in data["stations"]:
-            station["rx"] = station["rx"][1:]
-    data["preview_hash"] = checked(c.post(path + "task-preview", json=data))[
-        "preview_hash"
-    ]
-    tasks = checked(post(c, path + "tasks", data))["items"]
-    for task in tasks:
-        checked(publish(c, task))
-    return path + "queues", {
-        "task_ids": [task["task_id"] for task in tasks],
-        "setup_note": "确认本次各配置的安装及朝向相同",
-    }
-
-
-def save(c, base, scope):
-    snap = checked(c.post(base + "/preview", json=scope))
-    out = checked(post(c, base, {"scope": scope, "preview_hash": snap["preview_hash"]}))
-    return "queues/" + out["queue_id"]
 
 
 def test_joint_orders(hub):

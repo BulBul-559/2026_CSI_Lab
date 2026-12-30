@@ -821,10 +821,34 @@ footer b {
   header.bar .status { display: none; }
   header.bar .modeNav button { padding-inline: 8px; }
 }
+.jobTools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.jobTools select { min-width: 0; text-overflow: ellipsis; }
+.jobTools button { flex: none; }
 @media (max-width: 820px) {
-  header.bar { height: auto; flex-wrap: wrap; gap: 4px; padding-block: 5px; }
-  header.bar .modeNav { order: 6; flex-basis: 100%; display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 4px; }
-  header.bar .modeNav button { min-width: 44px; min-height: 44px; padding: 0 4px; justify-content: center; }
+  header.bar { height: 48px; gap: 2px; padding: 0 6px; }
+  header.bar .modeNav { flex: 1; display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 1px; }
+  header.bar .modeNav button { min-width: 0; min-height: 42px; padding: 0; font-size: 13px; }
+  header.bar .modeNav svg, header.bar .grow, header.bar .divider { display: none; }
+  header.bar .person { font-size: 0; padding: 0; justify-content: center; gap: 0; width: 36px; }
+  header.bar .brand { padding: 0; font-size: 15px; gap: 3px; }
+  .bar.projectNav { gap: 4px 8px; padding: 4px 10px 6px; }
+  .projectNav .divider, .projectNav .grow { display: none; }
+  .projectNav strong { flex: 1; max-width: none; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .projectNav .jobTools, .projectNav .switch { width: 100%; gap: 5px; }
+  .jobTools select { flex: 1; max-width: none; width: 0; }
+  .projectNav button, .projectNav select { padding: 3px 7px; min-height: 38px; font-size: 13px; gap: 4px; }
+  .projectNav .link { padding: 0; min-height: 34px; }
+  .projectNav .switch { padding: 2px; }
+}
+@media (max-width: 420px) {
+  header.bar .brand { font-size: 0; gap: 0; width: 32px; }
+  header.bar .brand svg { display: block; }
+  .jobTools button svg { display: none; }
 }
 
 .planning {

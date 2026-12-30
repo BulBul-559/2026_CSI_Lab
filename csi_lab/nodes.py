@@ -155,7 +155,40 @@ def verify(request, cx, peer=None, instance=True):
 @router.get("/inventory")
 def inventory(request: Request):
     with read(request) as (cx, _):
-        return status(cx, request.app.state.store.epoch)
+        result = status(cx, request.app.state.store.epoch)
+        network = getattr(request.app.state, "network", None)
+        if network:
+            result["network"] = network.info
+        return result
+
+
+class NetworkChoice(Body):
+    adapter: str = Field(max_length=256)
+
+
+@router.post("/network")
+def change_network(request: Request, data: NetworkChoice):
+    def apply(cx, who):
+        net = getattr(request.app.state, "network", None)
+        require(net is not None, 409, "STATIC_NETWORK", "未开启动态网络")
+        state = status(cx, request.app.state.store.epoch)
+        require(
+            not state.get("binding") and not state.get("trial"),
+            409,
+            "SESSION_BUSY",
+            "请先结束设备会话或试发",
+        )
+        require(
+            not data.adapter
+            or any(a["name"] == data.adapter for a in net.info["adapters"]),
+            422,
+            "NO_INTERFACE",
+            "网卡不可用",
+        )
+        net.select(data.adapter)
+        return Change("network.select", "hub", {"adapter": data.adapter})
+
+    return command(request, data, apply, admin=True)
 
 
 @router.post("/inventory/refresh")
@@ -272,6 +305,7 @@ def hello(request: Request, data: Hello):
             "节点内设备编号、端口和硬件标识必须唯一",
         )
         if not same or not live:
+            caps["peer_ip"] = request.client.host if request.client else None
             caps["registration_id"] = uid()
             cx.execute(
                 "UPDATE node SET node_instance_id=?,capabilities=?,last_seen_at=?,version=version+1 WHERE node_id=?",
@@ -285,6 +319,7 @@ def hello(request: Request, data: Hello):
             "board_info": 1,
             "readout_protocol": RANGE_PROTOCOL,
             "queue_protocol": 1,
+            "hub_hostname": getattr(store, "lan_hostname", None),
             "heartbeat_ms": 1000,
             "lease_ms": LEASE,
             "protocol": 1,
@@ -302,6 +337,7 @@ def exchange(request: Request, data: Ping):
         n = verify(request, cx, data)
         caps = json.loads(n["capabilities"])
         require(caps["hub_epoch"] == store.epoch, 409, "STALE_INSTANCE", "需要重新登记")
+        caps["peer_ip"] = request.client.host if request.client else None
         caps["telemetry"] = data.telemetry
         compatible = caps.get("readout_protocol") == RANGE_PROTOCOL
         session = member(cx, data.node_id)

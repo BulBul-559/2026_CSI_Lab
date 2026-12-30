@@ -9,6 +9,9 @@ import {
   watch,
 } from "vue";
 import {
+  Box,
+  Compass,
+  Scan,
   MapPin,
   RadioTower,
   Grid2X2,
@@ -278,7 +281,26 @@ async function readCsv(event: Event) {
       <p v-if="model.warning">{{ model.warning }}</p>
     </aside>
     <div class="visual">
+      <div class="viewBar">
+        <div class="switch">
+          <button :class="{ on: !view?.top }" @click="view?.fit(false)">
+            <Box />三维
+          </button>
+          <button :class="{ on: view?.top }" @click="view?.fit(true)">
+            <Compass />俯视
+          </button>
+        </div>
+        <button
+          title="适应视图"
+          aria-label="适应视图"
+          @click="view?.fitCurrent()"
+        >
+          <Scan />
+        </button>
+        <span class="axes">X 北 · Y 东 · Z 上 (m)</span>
+      </div>
       <Viewport
+        external-controls
         ref="view"
         :scene="scene"
         :sites="savedRx"
@@ -305,8 +327,17 @@ async function readCsv(event: Event) {
         @focus="focus"
       />
       <footer class="row">
-        <b>{{ sets.rx.saved.length }}</b> UE 终端点
-        <b>{{ sets.tx.saved.length }}</b> BS 基站点
+        <div class="legend">
+          <span
+            ><i />UE <b>{{ sets.rx.saved.length }}</b></span
+          >
+          <span
+            ><i />BS <b>{{ sets.tx.saved.length }}</b></span
+          >
+          <span v-if="!locked"
+            ><i />待保存 <b>{{ drafts.length }}</b></span
+          >
+        </div>
         <span class="grow" />
         <label
           v-if="model.tab === 'saved' && model.filtered.length > 1"
@@ -348,7 +379,65 @@ async function readCsv(event: Event) {
   margin: 0;
   accent-color: var(--accent);
 }
+.viewBar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.axes {
+  margin-left: auto;
+}
+.legend {
+  display: flex;
+  gap: 12px;
+  padding: 0;
+  align-items: center;
+}
 footer {
   flex-wrap: wrap;
+  gap: 6px;
+}
+@media (max-width: 850px) {
+  .visual {
+    height: auto;
+  }
+  .visual .viewport {
+    flex: none;
+    height: clamp(180px, 33svh, 360px);
+  }
+  .viewBar,
+  footer {
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+  .viewBar .switch {
+    padding: 2px;
+  }
+  .viewBar button,
+  footer select {
+    padding-inline: 6px;
+    min-height: 36px;
+  }
+  .legend,
+  .legend span {
+    gap: 5px;
+  }
+  footer b {
+    font-size: 13px;
+  }
+  footer select {
+    max-width: 32vw;
+    font-size: 12px;
+  }
+  .append {
+    order: 1;
+    width: 100%;
+  }
+  .axes {
+    font-size: 11px;
+  }
 }
 </style>

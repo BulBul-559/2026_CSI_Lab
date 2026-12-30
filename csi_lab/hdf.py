@@ -15,10 +15,22 @@ CONTRACT = "csi_lab_measurement_hdf5"
 SCHEMA = "1.0.0"
 
 
-def template_digest(spec):
+def references(snapshot):
+    keys = {
+        cell.get("template_family", "s31")
+        for group in snapshot["groups"].values()
+        for cell in group["cells"]
+    }
+    return calibration.describe_set(keys or {"s31"})
+
+
+def template_digest(spec, snapshot=None):
     if not spec["recipe"]["processing"]["template"]:
         return None
-    return calibration.digest(calibration.checked())
+    # Pre-C5 snapshots and the legacy field benchmark use COM13 only.
+    if snapshot is None:
+        return calibration.digest(calibration.checked())
+    return references(snapshot)["sha256"]
 
 
 def extract(store, group, cell, spec):
@@ -180,8 +192,13 @@ def write_package(root, group, spec, cell, number, store, data, capture):
     if factor is not None:
         full = np.ones(245, dtype=np.complex64)
         full[k + 122] = factor
+        key = calibration.family(calibration.archived_tx(manifest))
+        desc = json.loads(root["processing/calibration"][()])
+        bound = desc["references"].get(key) if "references" in desc else desc
         require(
-            calibration.digest(full) == root["processing"].attrs["template_digest"],
+            bound
+            and bound["family"] == key == cell.get("template_family", "s31")
+            and calibration.digest(full) == bound["sha256"],
             409,
             "SOURCE_CHANGED",
             "写入期间模板已变更",
@@ -189,7 +206,7 @@ def write_package(root, group, spec, cell, number, store, data, capture):
         process.attrs["correction_sha256"] = calibration.digest(factor)
         process["template_k"] = k
         process["correction"] = factor
-        process.attrs.update(source="he20_com13.csv", unit="complex rotation")
+        process.attrs.update(source=bound["source"], unit="complex rotation")
     roles = cell.get("roles", spec["roles"])
     actual = json.loads(manifest["session"]["config"])
     for di, role in enumerate(roles):
@@ -310,7 +327,7 @@ def write_package(root, group, spec, cell, number, store, data, capture):
 def export(store, path, snapshot, meta, progress):
     spec = snapshot["spec"]
     require(
-        template_digest(spec) == snapshot["template_digest"],
+        template_digest(spec, snapshot) == snapshot["template_digest"],
         409,
         "SOURCE_CHANGED",
         "模板已更新",
@@ -330,7 +347,7 @@ def export(store, path, snapshot, meta, progress):
         f["processing"]["recipe"] = encode(spec["recipe"])
         f["processing"].attrs["version"] = processing.VERSION
         if snapshot["template_digest"]:
-            desc = calibration.descriptor(calibration.checked())
+            desc = references(snapshot)
             require(
                 desc["sha256"] == snapshot["template_digest"],
                 409,
@@ -372,7 +389,7 @@ def export(store, path, snapshot, meta, progress):
                 raise ValueError("输出有效掩码不一致")
     verify_boundaries(store, path, snapshot)
     require(
-        template_digest(spec) == snapshot["template_digest"],
+        template_digest(spec, snapshot) == snapshot["template_digest"],
         409,
         "SOURCE_CHANGED",
         "写入期间模板已变更",

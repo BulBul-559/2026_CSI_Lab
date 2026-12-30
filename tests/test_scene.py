@@ -4,31 +4,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from test_hub import create, headers
+from test_hub import headers
 from test_hub import hub as hub_fixture
 
+from tools.acceptance.support import scene
+
 hub = hub_fixture
-FRAME = {
-    "origin": "西南角",
-    "axis_directions": ["north", "east", "up"],
-    "handedness": "left",
-    "ground_z_m": 0,
-    "reference": "底座",
-}
-
-
-def scene(c, model=None, registration=None):
-    project = create(c).json()["id"]
-    return c.post(
-        f"projects/{project}/scenes",
-        headers=headers("S"),
-        json={
-            "description": "教四",
-            "frame": FRAME,
-            "model_asset_id": model,
-            "registration": registration,
-        },
-    )
 
 
 def upload(hub, name, blob, key):

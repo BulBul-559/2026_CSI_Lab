@@ -100,6 +100,35 @@ test("统一建档、锁定、追加 BS、管理任务与整组回收预检", as
     await expect(drawer.locator(".rows")).toHaveAttribute("aria-busy", "false");
   }
   await expect(record).toHaveCount(2);
+  // Hold one Package response until the Item and Task requests have both finished.
+  const packageRows = /\/api\/v1\/manage\/packages\?/;
+  let release;
+  const wait = new Promise((resolve) => (release = resolve));
+  await page.route(
+    packageRows,
+    async (route) => {
+      await wait;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  const started = page.waitForRequest(packageRows);
+  const late = page.waitForResponse(packageRows);
+  await click("Package", drawer);
+  await started;
+  try {
+    await expect(record.first()).toHaveJSProperty("inert", true);
+    await click("Item", drawer);
+    await expect(drawer.locator(".rows")).toHaveAttribute("aria-busy", "false");
+    await click("Task", drawer);
+    await expect(record).toHaveCount(2);
+    await expect(record.first()).toHaveJSProperty("inert", false);
+  } finally {
+    release();
+  }
+  await (await late).finished();
+  await expect(record).toHaveCount(2);
+  await expect(record.first()).toContainText("CH ");
   await rename("T001", "Task名称", "近端复测");
   await page.screenshot({ path: info.outputPath("tasks.png") });
   await click("打开", record.filter({ hasText: "近端复测" }));
@@ -107,6 +136,7 @@ test("统一建档、锁定、追加 BS、管理任务与整组回收预检", as
   await click("管理任务与记录");
   await click("回收", record.filter({ hasText: "T002" }));
   await expect(warning).toContainText("1 个 Task");
+  await expect(button("取消", warning)).toBeFocused();
   await warning.getByLabel("回收原因").fill("计划调整");
   await click("确认回收", warning);
   await expect(record).toHaveCount(1);

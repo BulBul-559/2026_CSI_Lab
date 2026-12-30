@@ -7,13 +7,10 @@ import {
   ArrowUp,
   GripVertical,
   MapPin,
-  Play,
   Pause,
   ClipboardCheck,
-  RefreshCw,
   Activity,
   ChevronRight,
-  Trash2,
 } from "lucide-vue-next";
 import { api, action, error, busy, requestId, type XYZ } from "./api";
 import {
@@ -24,7 +21,6 @@ import {
   titles,
   type Queue,
   type Point,
-  type Visit,
   type Line,
 } from "./joint";
 import {
@@ -33,18 +29,24 @@ import {
   type Decision,
   type Run,
 } from "./useFieldConsole";
-import Quality, { type Report } from "./Quality.vue";
-import CaptureReview from "./CaptureReview.vue";
-import WindowContinuity, { type Continuity } from "./WindowContinuity.vue";
+import {
+  checkLabel,
+  groupLevel,
+  metric,
+  observation,
+  stableGroup,
+} from "./stability";
+import WindowContinuity from "./WindowContinuity.vue";
 import CaptureProgress from "./CaptureProgress.vue";
 import FieldSettings from "./FieldSettings.vue";
 import MoveGuide from "./MoveGuide.vue";
-import FieldReady from "./FieldReady.vue";
+import VisitVerification, { type Check } from "./VisitVerification.vue";
+import VisitRoute from "./VisitRoute.vue";
+import VisitPackage, { type RecordView } from "./VisitPackage.vue";
 import VisitMap from "./VisitMap.vue";
 import { mapGuide, fieldMode } from "./useFieldPrompts";
 import { origin, type Origin } from "./movement";
 import { useQueueOptions } from "./stationQueue";
-import Waves from "./Waves.vue";
 const props = defineProps<{ queueId: string; direct?: boolean }>(),
   emit = defineEmits<{ exit: [] }>();
 const root = "queues/" + props.queueId,
@@ -61,29 +63,6 @@ const activeLine = ref(""),
 const lostConnection = () => {
   placed.value = previous.value = undefined;
   clearInspection();
-};
-type Check = {
-  visit_id: string;
-  can_start: boolean;
-  fingerprint: string;
-  lines: {
-    line_id: string;
-    can_start: boolean;
-    items: { name: string; state: string; reason: string }[];
-    paths: Record<string, { port: string; path: string }>;
-    differences: {
-      role: string;
-      field: string;
-      actual: string;
-      expected: string;
-    }[];
-  }[];
-};
-type RecordView = {
-  g: Group;
-  reports: Report[];
-  gaps: number;
-  continuity?: Continuity | null;
 };
 const q = shallowRef<Queue>(),
   visitId = ref(""),
@@ -113,8 +92,7 @@ const records = shallowRef<Record<string, RecordView>>({}),
   readingReview = ref(false),
   reviewError = ref(""),
   selected = ref<string[]>([]),
-  show = ref(""),
-  report = ref(false);
+  show = ref("");
 const visit = computed(() =>
   q.value?.visits.find((v) => v.visit_id === visitId.value),
 );
@@ -168,6 +146,22 @@ const pending = computed(
 const changes = computed(
   () => scan.value?.lines.flatMap((l) => l.differences) || [],
 );
+const retakePlan = computed(() => {
+  const lines = visit.value?.lines || [];
+  const retakes = lines.flatMap((l, i) =>
+    l.state === "rejected" || l.state === "failed" ? [i + 1] : [],
+  );
+  if (!retakes.length) return "";
+  const waiting = lines.filter((l) => l.state === "waiting").length;
+  const groups = "补采第 " + retakes.join("、") + " 组";
+  const scope = waiting ? groups + "，另有 " + waiting + " 组未采" : groups;
+  return (
+    scope +
+    (q.value?.review === "visit"
+      ? "。确认后按本站顺序连续采集，采完集中复核。"
+      : "。每组审核通过后才采下一组。")
+  );
+});
 function airRole(leg: string | undefined, key: string) {
   if (!leg?.startsWith("UL:")) return sceneRole(key);
   return key === "tx" ? "UE " + leg.slice(3) : "BS";
@@ -205,7 +199,6 @@ function reset() {
   positions.value = {};
   override.value = {};
   show.value = "";
-  report.value = false;
   reason.value = "";
   for (const p of visit.value?.setup.points || [])
     positions.value[p.role] = [...p.xyz_m];
@@ -461,12 +454,18 @@ function open(line: Line) {
     if (!alive || selectedVisit !== visit.value) return;
     records.value = { ...records.value, ...fresh };
     show.value = id;
-    report.value = false;
   });
 }
 function submit(ids: string[], decision?: Decision) {
   action(async () => {
     if (!ids.length || !canReview.value) return;
+    if (
+      !decision &&
+      !ids.every((id) =>
+        pending.value.some((l) => l.package_id === id && eligible(l)),
+      )
+    )
+      return;
     const items = ids.map((id) => {
       const { g, reports } = records.value[id];
       const quality_ids = Object.fromEntries(
@@ -513,28 +512,41 @@ function submit(ids: string[], decision?: Decision) {
     }
   });
 }
-function metric(r: Report) {
-  const m = r.metrics;
-  return m.reason || !m.correlation
-    ? ""
-    : r.role +
-        " · P05 " +
-        m.correlation.p05.toFixed(4) +
-        " · CRC " +
-        (m.end?.crc_errors ?? "未知") +
-        " · 丢弃 " +
-        (m.end?.drops ?? "未知");
-}
 function eligible(l: Line) {
   const rec = records.value[l.package_id!];
   return (
     rec &&
     rec.g.status === "pending_review" &&
     rec.g.version === l.package_version &&
+    rec.reports.length > 0 &&
     rec.reports.length === rec.g.items.length &&
+    rec.g.items.every((i) =>
+      rec.reports.some((r) => r.item_id === i.item_id && r.role === i.role),
+    ) &&
     rec.reports.every((r) => !!metric(r))
   );
 }
+const recommended = computed(() =>
+  pending.value
+    .filter((line) => {
+      if (!eligible(line)) return false;
+      const { g, reports, continuity } = records.value[line.package_id!];
+      return (
+        continuity?.missing === 0 &&
+        continuity.selected === g.target_count &&
+        stableGroup(reports, g.target_count)
+      );
+    })
+    .map((line) => line.package_id!),
+);
+// Opening a freshly evaluated package invalidates its previous checkmark.
+watch(records, (now, prior) => {
+  selected.value = selected.value.filter((id) =>
+    now[id]?.reports.every((r) =>
+      prior[id]?.reports.some((old) => old.quality_id === r.quality_id),
+    ),
+  );
+});
 // When a station spans DL and several UL transmissions, move its lines as a unit.
 const blocks = computed(() => {
   const groups = new Map<string, Line[]>();
@@ -602,30 +614,6 @@ function discard() {
     emit("exit");
   });
 }
-const page = ref(0);
-const visibleVisits = computed(
-  () =>
-    q.value?.visits.filter(
-      (v) => !onlyNew.value || v.lines.some((l) => l.state !== "accepted"),
-    ) || [],
-);
-watch(onlyNew, () => (page.value = 0));
-watch(
-  visibleVisits,
-  (list) =>
-    (page.value = Math.max(
-      0,
-      Math.min(page.value, Math.ceil(list.length / 12) - 1),
-    )),
-);
-const route = computed(() =>
-  visibleVisits.value.slice(page.value * 12, page.value * 12 + 12),
-);
-const frozen = (v: Visit) =>
-  simple.value ||
-  onlyNew.value ||
-  !editable.value ||
-  v.lines.some((l) => l.attempts > 0);
 function groupStatus(l: Line) {
   const state =
     l.run_id && l.run_id === run.value?.run_id ? run.value?.state : l.state;
@@ -819,79 +807,31 @@ function groupStatus(l: Line) {
           </div>
         </div>
       </details>
-      <div
-        v-if="!q.held && q.next_visit_id === visitId && !q.pending"
-        class="stack verification"
+      <p
+        v-if="
+          retakePlan && !q.held && q.next_visit_id === visitId && !q.pending
+        "
+        class="notice"
+        role="status"
       >
-        <div class="flow manualCheck">
-          <button class="outline" :disabled="busy || !!lost" @click="inspect()">
-            <RefreshCw />核验本站设备</button
-          ><small>{{ pathSummary || "确认就绪时自动核验设备与接法" }}</small>
-        </div>
-        <template v-if="scan">
-          <div v-if="!scan.can_start" class="fault" role="alert">
-            <strong>暂时无法开始</strong>
-            <div
-              v-for="l in scan.lines.filter((x) => !x.can_start)"
-              :key="l.line_id"
-            >
-              {{
-                l.items
-                  .filter((i) =>
-                    ["warning", "unknown", "fail"].includes(i.state),
-                  )
-                  .map((i) => i.name + " · " + i.reason)
-                  .join(" · ")
-              }}
-            </div>
-          </div>
-          <template v-else>
-            <div class="notice" v-if="changes.length">
-              <p v-for="(d, i) in changes" :key="i">
-                {{ d.role }} · {{ d.field }}　{{ d.expected }} → {{ d.actual }}
-              </p>
-              <label class="row"
-                ><input
-                  type="checkbox"
-                  v-model="accept"
-                  @change="confirm = false"
-                />按当前接法继续</label
-              >
-            </div>
-            <input
-              class="visitMemo"
-              placeholder="本站摆位备注（可选）"
-              v-model.trim="reason"
-            />
-          </template>
-        </template>
-        <div class="startAction">
-          <FieldReady
-            :model-value="confirm"
-            @update:model-value="setReady"
-            :disabled="
-              busy ||
-              !!lost ||
-              preview ||
-              (!!changes.length && !!scan?.can_start && !accept)
-            "
-          />
-          <button
-            class="primary"
-            :disabled="
-              busy ||
-              preview ||
-              !scan?.can_start ||
-              !confirm ||
-              (!!changes.length && !accept) ||
-              !!lost
-            "
-            @click="begin"
-          >
-            <Play />确认并开始本站
-          </button>
-        </div>
-      </div>
+        {{ retakePlan }} 已通过的组不会重录。
+      </p>
+      <VisitVerification
+        v-if="!q.held && q.next_visit_id === visitId && !q.pending"
+        :simple="simple"
+        :busy="busy"
+        :lost="!!lost"
+        :path-summary="pathSummary"
+        :scan="scan"
+        :changes="changes"
+        :confirm="confirm"
+        :preview="preview"
+        v-model:accept="accept"
+        v-model:reason="reason"
+        @inspect="inspect()"
+        @ready="setReady"
+        @begin="begin"
+      />
       <CalibrationCard
         v-if="!simple"
         :tasks="[...new Set(visit.lines.map((l) => l.task_id))]"
@@ -904,6 +844,7 @@ function groupStatus(l: Line) {
           :class="l.state"
           :draggable="!!canMove(blockIndex(l))"
           @dragstart="dragging = { id: visitId, index: blockIndex(l) }"
+          @dragend="dragging = undefined"
           @dragover.prevent
           @drop.prevent="drop(visitId, blockIndex(l))"
         >
@@ -972,6 +913,11 @@ function groupStatus(l: Line) {
               v-if="q.review === 'visit'"
               :summary="records[l.package_id].continuity"
             />
+            <strong
+              class="health"
+              :class="groupLevel(records[l.package_id].reports)"
+              >{{ checkLabel(records[l.package_id].reports) }}</strong
+            >
             <label v-if="q.review === 'visit' && canReview" class="row"
               ><input
                 type="checkbox"
@@ -983,7 +929,7 @@ function groupStatus(l: Line) {
             <small
               v-for="r in records[l.package_id].reports"
               :key="r.item_id"
-              >{{ metric(r) || "请打开查看详情" }}</small
+              >{{ observation(r) }}</small
             >
           </div>
         </article>
@@ -992,8 +938,17 @@ function groupStatus(l: Line) {
         v-if="q.review === 'visit' && pending.length && canReview"
         class="flow batchReview"
       >
-        <small>逐组核对数据后勾选。拒收请进入对应 Package 填写原因。</small
+        <small
+          >合格组可一起勾选。提醒组请逐项核对，警戒组请打开 Package
+          确认。</small
         ><span class="grow" />
+        <button
+          class="outline"
+          :disabled="!recommended.length || busy"
+          @click="selected = [...new Set([...selected, ...recommended])]"
+        >
+          勾选合格组（{{ recommended.length }}）
+        </button>
         <button
           class="primary"
           :disabled="!selected.length || busy"
@@ -1003,105 +958,29 @@ function groupStatus(l: Line) {
         </button>
       </div>
     </section>
-    <section v-if="current" :key="show" class="paper stack">
-      <div class="flow">
-        <h2>Package · {{ show.slice(-8) }}</h2>
-        <small>{{ current.g.matched }} 个共同事件</small
-        ><span class="grow" /><button class="outline" @click="show = ''">
-          关闭详情
-        </button>
-      </div>
-      <CaptureReview
-        v-if="current.g.status === 'pending_review'"
-        :group="current.g"
-        :reports="current.reports"
-        :gaps="current.gaps"
-        :continuity="current.continuity"
-        :disabled="!canReview"
-        @detail="report = !report"
-        @decide="(d) => submit([show], d)"
-      />
-      <Quality
-        v-if="report || current.g.status !== 'pending_review'"
-        :reports="current.reports"
-        :gaps="current.gaps"
-        :continuity="current.continuity"
-      />
-      <Waves
-        v-if="current.g.matched"
-        :path="'packages/' + show"
-        :total="Math.min(current.g.matched, current.g.target_count)"
-        :unit="current.g.items.length === 2 ? '对' : '包'"
-        :incomplete="current.g.status === 'incomplete'"
-      />
-    </section>
-    <details class="paper">
-      <summary>全部到访与排序　{{ q.visits.length }} 站</summary>
-      <div
-        class="flow lined"
-        v-for="v in route"
-        :key="v.visit_id"
-        :draggable="!frozen(v)"
-        @dragstart="dragging = { id: '', index: v.ordinal - 1 }"
-        @dragover.prevent
-        @drop.prevent="drop('', v.ordinal - 1)"
-      >
-        <div class="row controls" v-if="!frozen(v)">
-          <GripVertical />
-          <button
-            class="icon"
-            aria-label="到访上移"
-            :disabled="v.ordinal === 1 || frozen(q.visits[v.ordinal - 2])"
-            @click="move('', v.ordinal - 1, v.ordinal - 2)"
-          >
-            <ArrowUp />
-          </button>
-          <button
-            class="icon"
-            aria-label="到访下移"
-            :disabled="
-              v.ordinal === q.visits.length || frozen(q.visits[v.ordinal])
-            "
-            @click="move('', v.ordinal - 1, v.ordinal)"
-          >
-            <ArrowDown />
-          </button>
-        </div>
-        <button
-          class="link"
-          :disabled="q.held || busy || !!lost"
-          @click="
-            lostConnection();
-            choose(v.visit_id);
-          "
-        >
-          #{{ v.ordinal }}　{{ label(v) }}
-        </button>
-        <span class="grow" /><small
-          >通过 {{ v.lines.filter((l) => l.state === "accepted").length }} /
-          {{ v.lines.length }}</small
-        >
-      </div>
-      <small v-if="!visibleVisits.length">当前筛选已无待采站。</small>
-      <div class="flow lined">
-        <button class="outline" :disabled="page === 0" @click="page--">
-          上一页</button
-        >{{ page + 1 }} / {{ Math.max(1, Math.ceil(visibleVisits.length / 12))
-        }}<button
-          class="outline"
-          :disabled="(page + 1) * 12 >= visibleVisits.length"
-          @click="page++"
-        >
-          下一页</button
-        ><span class="grow" /><button
-          class="link"
-          :disabled="!editable || !!q.pending"
-          @click="discard"
-        >
-          <Trash2 />移除队列
-        </button>
-      </div>
-    </details>
+    <VisitPackage
+      v-if="current"
+      :key="show"
+      :current="current"
+      :can-review="canReview"
+      @close="show = ''"
+      @decide="(d) => submit([show], d)"
+    />
+    <VisitRoute
+      :visits="q.visits"
+      :only-new="onlyNew"
+      :simple="simple"
+      :editable="!!editable"
+      :pending="!!q.pending"
+      @select="
+        (id) => {
+          lostConnection();
+          choose(id);
+        }
+      "
+      @move="(from, to) => move('', from, to)"
+      @discard="discard"
+    />
   </div>
   <p v-else>{{ lost || "读取队列…" }}</p>
 </template>
@@ -1122,19 +1001,10 @@ function groupStatus(l: Line) {
 .simple .slot {
   padding-block: 9px;
 }
-.startAction {
-  display: grid;
-  gap: 8px;
-  grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr));
-}
 .measuredXYZ {
   display: grid;
   gap: 5px;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-.simple .verification .manualCheck,
-.simple .visitMemo {
-  order: 1;
 }
 .simple .placements {
   order: 1;
@@ -1142,11 +1012,6 @@ function groupStatus(l: Line) {
 .simple .configuration,
 .simple .batchReview {
   order: 2;
-}
-.simple .startAction {
-  background: var(--panel);
-  padding-block: 8px;
-  border-block: 1px solid var(--line);
 }
 .simple .paper {
   min-width: 0;
@@ -1177,6 +1042,8 @@ function groupStatus(l: Line) {
 }
 .point,
 .notice,
+.verification :deep(.notice),
+.verification :deep(.fault),
 .fault {
   background: var(--soft);
   border-radius: 9px;
@@ -1191,6 +1058,7 @@ function groupStatus(l: Line) {
 .point span {
   font-variant-numeric: tabular-nums;
 }
+.verification :deep(.fault),
 .fault {
   color: var(--bad);
   border-left: 4px solid var(--bad);
@@ -1224,13 +1092,27 @@ function groupStatus(l: Line) {
 }
 .details {
   margin-top: 10px;
+  overflow-wrap: anywhere;
 }
-.controls {
+.health {
+  flex-basis: 100%;
+}
+.health.stable {
+  color: var(--success);
+}
+.health.review,
+.health.insufficient {
+  color: var(--warm);
+}
+.health.retake {
+  color: var(--bad);
+}
+:deep(.controls) {
   gap: 5px;
   cursor: grab;
   color: var(--muted);
 }
-.controls button {
+:deep(.controls button) {
   height: 30px;
   width: 30px;
   padding: 0;
@@ -1243,27 +1125,13 @@ summary {
   font-size: 15px;
   font-weight: 600;
 }
-.lined {
-  margin: 12px 0;
-}
 @media (max-width: 640px) {
   .console :deep(button),
   .console :deep(summary),
   .console :deep(label),
-  .controls button {
+  :deep(.controls button) {
     min-height: 44px;
     min-width: 44px;
-  }
-  .simple .startAction {
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-    padding-block: 0;
-    border: none;
-  }
-  .simple .startAction .primary {
-    padding-inline: 4px;
-    gap: 4px;
-    font-size: 13px;
   }
   .simple .primary {
     width: 100%;
@@ -1288,7 +1156,7 @@ summary {
   .slot .flow small {
     flex-basis: 100%;
   }
-  .controls {
+  :deep(.controls) {
     order: 3;
   }
 }

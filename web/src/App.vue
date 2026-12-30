@@ -516,28 +516,30 @@ function addPerson() {
             V{{ s.revision_no }} · {{ s.description }}
           </option>
         </select>
-        <select
-          v-if="jobs.length"
-          aria-label="当前 Job"
-          :value="selectedJob"
-          :disabled="busy"
-          @change="switchJob(($event.target as HTMLSelectElement).value)"
-        >
-          <option v-for="j in jobs" :key="j.job_id" :value="j.job_id">
-            {{ j.name }}{{ j.independent_layout ? "" : " · 旧版共享点位" }}
-          </option>
-        </select>
-        <button
-          v-if="scene"
-          class="outline"
-          :disabled="busy"
-          @click="promptJob"
-        >
-          <Plus /> 新建 Job
-        </button>
-        <button v-if="scene" class="outline" @click="manager = 'jobs'">
-          <ListTree />管理 Job
-        </button>
+        <div class="jobTools" v-if="scene || jobs.length">
+          <select
+            v-if="jobs.length"
+            aria-label="当前 Job"
+            :value="selectedJob"
+            :disabled="busy"
+            @change="switchJob(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="j in jobs" :key="j.job_id" :value="j.job_id">
+              {{ j.name }}{{ j.independent_layout ? "" : " · 旧版共享点位" }}
+            </option>
+          </select>
+          <button
+            v-if="scene"
+            class="outline"
+            :disabled="busy"
+            @click="promptJob"
+          >
+            <Plus /> 新建 Job
+          </button>
+          <button v-if="scene" class="outline" @click="manager = 'jobs'">
+            <ListTree />管理 Job
+          </button>
+        </div>
         <div class="grow" />
         <div class="switch" v-if="scene">
           <button

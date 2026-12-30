@@ -570,7 +570,7 @@ defineExpose({ top, fit, fitCurrent: () => fit(top.value) });
       </button>
     </div>
     <div v-if="hint" class="hint">{{ hint }}</div>
-    <div v-if="mode !== 'inspect'" class="floating legend">
+    <div v-if="!externalControls && mode !== 'inspect'" class="floating legend">
       <span><i />UE</span><span><i />BS</span><span><i />待保存</span>
     </div>
     <div

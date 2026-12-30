@@ -89,15 +89,7 @@ def compute(bundle, req):
     k, hz = dsp.axis(cfg)
     factor = None
     if req.processing.template:
-        tx = next(
-            (
-                json.loads(d["mapping"])
-                for d in manifest["devices"]
-                if d["role"] == "tx"
-            ),
-            {},
-        )
-        factor = calibration.checked(cfg, tx.get("firmware_id"), k)[k + 122]
+        factor = calibration.checked(cfg, calibration.archived_tx(manifest), k)[k + 122]
     raw = {}
     adjusted = {}
     params = {}

@@ -5,9 +5,8 @@ from typing import Literal
 from fastapi import APIRouter, Request
 from pydantic import Field
 
-from modes import MODES, choices, expected
-
 from .capacity import CACHE_TARGET, WIRED_TARGET
+from .hardware.protocol import MODES, choices, expected
 from .http import Body, Change, Label, command, find, match, read, require
 from .store import now, one, rows, uid
 

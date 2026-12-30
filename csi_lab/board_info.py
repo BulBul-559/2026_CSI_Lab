@@ -6,11 +6,10 @@ from contextlib import closing
 
 from serial.tools import list_ports
 
-from modes import Lab
-from radio import open_port
-from transport import Ethernet
-
 from .capacity import range_issue
+from .hardware.protocol import Lab
+from .hardware.serial_io import open_port
+from .hardware.transport import Ethernet
 
 SERIALS = {"68B1A67CFFBCF0118841157148E9DE0F": 2, "5C94142152": 0, "5C94141790": 1}
 

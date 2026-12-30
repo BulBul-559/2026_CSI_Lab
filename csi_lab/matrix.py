@@ -98,9 +98,8 @@ def scope(cx, spec):
                 continue
             radio_cfg = runtime_radio(cfg, leg)
             if spec.recipe.processing.template:
-                calibration.checked(
-                    *calibration.task_config(cx, task, leg), label=task["name"]
-                )
+                actual, tx = calibration.task_config(cx, task, leg)
+                calibration.checked(actual, tx, label=task["name"])
             radio = radio_key(radio_cfg)
             group_id = digest(encode(radio))[:20]
             for row in rows(
@@ -124,6 +123,11 @@ def scope(cx, spec):
                 sid = row["station_id"]
                 key = slot(sid, leg)
                 stations[key] = {
+                    **(
+                        {"template_family": calibration.family(tx)}
+                        if spec.recipe.processing.template
+                        else {}
+                    ),
                     "station_id": sid,
                     "slot_key": key,
                     "leg": leg,

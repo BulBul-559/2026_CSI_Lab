@@ -1,57 +1,111 @@
-"""One measured phase reference for preview, planning and frozen exports."""
+"""Fixed phase references matched to physical links, independent of BS/UE roles."""
 
 import io
 import json
 from functools import lru_cache
 from hashlib import sha256
-from pathlib import Path
 
 import numpy as np
 from fastapi import APIRouter, Request
 from pydantic import Field
 
-from multi_view import load_template
-
 from . import processing
 from .http import Body, find, read, require
 from .radio import legs, runtime_radio
+from .resources import C5_TEMPLATE, S31_TEMPLATE
+from .signal.spectrum import HE20_TONES, load_template
 from .store import rows
 
 router = APIRouter()
-FILE = Path(__file__).resolve().parents[1] / "he20_com13.csv"
-K = np.r_[np.arange(-122, -1), np.arange(2, 123)]
-SUPPORT = "S31 发射（ID 2） · CH 1 / 6 / 11 · HE SU 20 MHz · mode 4 · 自动 LTF · 242 个有效子载波"
+FILE = S31_TEMPLATE
+PAIR_FILE = C5_TEMPLATE
+K = HE20_TONES
+SUPPORT = "CH 1 / 6 / 11 · HE SU 20 MHz · mode 4 · 自动 LTF · 242 个有效子载波"
+NAMES = {"s31": "COM13 固定相位模板 · HE20", "c5": "C5 双向固定相位模板 · HE20"}
+
+
+def family(tx):
+    if type(tx) is int and tx in (0, 1):
+        return "c5"
+    if type(tx) is int and tx == 2:
+        return "s31"
+    return None
+
+
+def transmitter(devices):
+    """Only the measured C5 pair (0 → 1 or 1 → 0) can use the C5 reference."""
+    tx = devices.get("tx", {}).get("firmware_id")
+    receivers = [d.get("firmware_id") for role, d in devices.items() if role != "tx"]
+    if family(tx) == "c5" and (receivers != [1 - tx] or type(receivers[0]) is not int):
+        return None
+    return tx
+
+
+def archived_tx(manifest):
+    return transmitter(
+        {d["role"]: json.loads(d["mapping"]) for d in manifest["devices"]}
+    )
 
 
 def digest(factor):
     return sha256(np.asarray(factor, dtype="<c8").tobytes()).hexdigest()
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=4)
 def parse(raw):
     return load_template(io.BytesIO(raw))
 
 
-def load():
+def load(key="s31"):
+    if key not in NAMES:
+        return None, "未找到与收发板匹配的相位模板"
+    file = PAIR_FILE if key == "c5" else FILE
     try:
-        return parse(FILE.read_bytes()), ""
+        return parse(file.read_bytes()), ""
     except OSError:
-        return None, "缺少或无法读取 he20_com13.csv"
+        return None, f"缺少或无法读取 {file.name}"
     except (ValueError, IndexError, TypeError):
-        return None, "he20_com13.csv 频点、相位或复数系数无效"
+        return None, f"{file.name} 频点、相位或复数系数无效"
 
 
-def descriptor(factor):
+def descriptor(factor, key="s31"):
+    pair = key == "c5"
     return {
-        "name": "COM13 固定相位模板 · HE20",
-        "source": "he20_com13.csv",
-        "created_at": None,
+        "name": NAMES[key],
+        "family": key,
+        "source": C5_TEMPLATE.name if pair else S31_TEMPLATE.name,
+        "created_at": "2026-12-22" if pair else None,
         "package_id": None,
         "version": processing.VERSION,
-        "support": SUPPORT,
+        "support": ("C5 A ↔ C5 B（ID 0 ↔ 1）" if pair else "S31 发射（ID 2）")
+        + " · "
+        + SUPPORT,
         "slots": 245,
         "tones": len(K),
         "sha256": digest(factor) if factor is not None else None,
+    }
+
+
+def combined_digest(cards):
+    # Stable order. A single reference keeps its original full-grid digest.
+    return sha256(
+        "".join(f"{k}:{cards[k]['sha256']}\n" for k in sorted(cards)).encode()
+    ).hexdigest()
+
+
+def describe_set(keys):
+    cards = {}
+    for key in sorted(keys):
+        factor, error = load(key)
+        require(not error, 422, "BAD_TEMPLATE", error)
+        cards[key] = descriptor(factor, key)
+    if len(cards) == 1:
+        return next(iter(cards.values()))
+    return {
+        "name": "C5 与 COM13 固定相位模板 · 按实际链路匹配",
+        "version": processing.VERSION,
+        "references": cards,
+        "sha256": combined_digest(cards),
     }
 
 
@@ -65,7 +119,7 @@ def mismatch(cfg, tx, k=None):
         "length": 490,
     }
     reasons = []
-    if tx != 2:
+    if not family(tx):
         reasons.append("发射机 ID " + (str(tx) if tx is not None else "未记录"))
     if cfg.get("channel") not in (1, 6, 11):
         reasons.append(f"CH {cfg.get('channel', '未知')}")
@@ -83,10 +137,10 @@ def mismatch(cfg, tx, k=None):
     return "、".join(reasons)
 
 
-def checked(cfg=None, tx=None, k=None, label=""):
-    factor, error = load()
-    if cfg is not None and not error:
-        error = mismatch(cfg, tx, k)
+def checked(cfg=None, tx=2, k=None, label=""):
+    error = mismatch(cfg, tx, k) if cfg is not None else ""
+    if not error:
+        factor, error = load(family(tx))
     require(
         not error,
         422,
@@ -98,7 +152,10 @@ def checked(cfg=None, tx=None, k=None, label=""):
 
 def task_config(cx, task, leg):
     cfg = runtime_radio(json.loads(task["radio"]), leg)
-    return cfg, find(cx, "device", cfg["tx_device_id"])["firmware_id"]
+    devices = {"tx": find(cx, "device", cfg["tx_device_id"])}
+    for channel in cfg["rx"]:
+        devices[channel["role"]] = find(cx, "device", channel["device_id"])
+    return cfg, transmitter(devices)
 
 
 class Inspect(Body):
@@ -118,17 +175,25 @@ def inspect(request: Request, body: Inspect):
         "BAD_SCOPE",
         "请指定一种核验范围",
     )
-    factor, error = load()
     entries = []
+    cards = {}
 
     def add(label, cfg, tx):
-        reason = error or mismatch(cfg, tx)
+        key = family(tx)
+        if key and key not in cards:
+            factor, error = load(key)
+            cards[key] = dict(**descriptor(factor, key), error=error)
+        card = cards.get(key, {})
+        reason = card.get("error") or mismatch(cfg, tx)
         entries.append(
             {
                 "label": label,
                 "radio": f"CH {cfg['channel']} · {cfg['phy']} · {cfg['bandwidth_hz'] // 1000000} MHz",
                 "reason": reason,
                 "allowed": not reason,
+                "name": card.get("name"),
+                "source": card.get("source"),
+                "sha256": card.get("sha256"),
             }
         )
 
@@ -167,6 +232,18 @@ def inspect(request: Request, body: Inspect):
                 add(
                     "归档" if body.package_id else "当前会话",
                     s["config"],
-                    s["devices"].get("tx", {}).get("firmware_id"),
+                    transmitter(s["devices"]),
                 )
-    return dict(**descriptor(factor), error=error, entries=entries)
+    if not entries:
+        for key in NAMES:
+            factor, error = load(key)
+            cards[key] = dict(**descriptor(factor, key), error=error)
+    result = (
+        next(iter(cards.values()))
+        if len(cards) == 1
+        else {
+            "name": "固定相位模板 · HE20",
+            "error": "、".join(c["error"] for c in cards.values() if c["error"]),
+        }
+    )
+    return dict(**result, templates=list(cards.values()), entries=entries)

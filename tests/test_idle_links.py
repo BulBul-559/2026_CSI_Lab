@@ -198,7 +198,7 @@ def test_node_resumes_without_replaying_capture(tmp_path, monkeypatch):
         ],
     )
     monkeypatch.setattr(
-        agent, "Endpoint", lambda *_: SimpleNamespace(call=lambda *_: None)
+        agent, "Endpoint", lambda *_: SimpleNamespace(call=lambda *_: None, routes=None)
     )
     monkeypatch.setattr(agent, "scan_links", lambda _: {"devices": []})
     calls = []

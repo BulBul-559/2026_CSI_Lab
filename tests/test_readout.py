@@ -5,6 +5,8 @@ from collections import Counter
 
 import pytest
 
+from csi_lab.hardware.protocol import HEAD
+from csi_lab.hardware.transport import unpack_frame
 from csi_lab.readout import (
     CHECK,
     HEADER,
@@ -14,8 +16,6 @@ from csi_lab.readout import (
     query_cache,
     transfer_stats,
 )
-from modes import HEAD
-from transport import unpack_frame
 
 
 def checksum(data):

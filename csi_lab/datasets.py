@@ -43,7 +43,7 @@ def snapshot(cx, key, choice=None):
     snap.update(
         dataset_id=key,
         version=d["version"],
-        template_digest=hdf.template_digest(d["spec"]),
+        template_digest=hdf.template_digest(d["spec"], snap),
     )
     return d, snap, selected, digest(encode(snap))
 

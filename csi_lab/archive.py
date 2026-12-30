@@ -351,10 +351,13 @@ def seal(store, key):
             for evt in index["events"]
             if evt["window_no"]
         ]
-        profile = processing.metrics(selected, radio)
+        end = json.loads(item["summary"] or "null")
+        profile = processing.metrics(
+            selected, radio, end=end, target=run["target_count"]
+        )
         profile.update(
             excluded=len(index["excluded"][role]),
-            end=json.loads(item["summary"] or "null"),
+            end=end,
         )
         profiles[role] = encode(profile)
     terminal = run["intent"] or ("failed" if errors else "completed")

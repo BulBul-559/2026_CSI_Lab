@@ -125,13 +125,21 @@ def evaluate(request: Request, key: str, data: Evaluate):
     for item in manifest["items"]:
         r = item["role"]
         frames = [lanes[r][e["source_index"][r]] for e in events[data.first - 1 : last]]
-        profile = processing.metrics(frames, cfg, ref - data.first)
+        end = json.loads(item["summary"] or "null")
+        profile = processing.metrics(
+            frames,
+            cfg,
+            ref - data.first,
+            first=data.first,
+            end=end,
+            target=p["target_count"],
+        )
         profile.update(
             first=data.first,
             last=last,
             reference=ref,
             excluded=len(index["excluded"][r]),
-            end=json.loads(item["summary"] or "null"),
+            end=end,
         )
         reports.append(
             (uid(), item["item_id"], sha, processing.VERSION, now(), encode(profile))

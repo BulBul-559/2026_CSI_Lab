@@ -4,6 +4,7 @@ import io
 import json
 
 import h5py
+import numpy as np
 import pytest
 from test_direction import capture_groups
 from test_hub import headers
@@ -11,6 +12,7 @@ from test_hub import hub as hub_fixture
 from test_joint import checked, post
 from test_publication import wait
 
+from csi_lab import calibration as cal
 from csi_lab import reader
 from csi_lab.http import Problem
 from csi_lab.store import one, uid
@@ -42,12 +44,14 @@ def test_direction_publication(hub, tmp_path, direction, expected):
         hub.post("calibration/inspect", json={"task_ids": [task["task_id"]]})
     )
     # In the UL plan UE B is S31, while the BS and UE A are both C5.
-    assert [r["allowed"] for r in calibration["entries"]] == (
-        [False, True] if direction == "UL" else [False, False]
-    )
+    assert all(r["allowed"] for r in calibration["entries"])
+    sources = [r["source"] for r in calibration["entries"]]
+    assert sources == [
+        "he20_c5_pair.csv",
+        "he20_com13.csv" if direction == "UL" else "he20_c5_pair.csv",
+    ]
     if direction == "UL":
         template = {"processing": {"template": True}}
-        assert post(hub, "datasets", {**spec, "recipe": template}).status_code == 422
         only_b = checked(
             post(hub, "datasets", {**spec, "roles": ["B"], "recipe": template})
         )
@@ -56,7 +60,9 @@ def test_direction_publication(hub, tmp_path, direction, expected):
         )["items"]
         assert source["leg"] == "UL:B"
     for layout in ("by_rx_tx", "independent"):
-        d = checked(post(hub, "datasets", {**spec, "layout": layout}))
+        enabled = layout == "by_rx_tx"
+        recipe = {"processing": {"template": enabled}}
+        d = checked(post(hub, "datasets", {**spec, "layout": layout, "recipe": recipe}))
         path = "datasets/" + d["dataset_id"]
         options = checked(hub.get(path + "/candidates"))["items"]
         assert sorted(c["leg"] for c in options) == expected
@@ -101,6 +107,15 @@ def test_direction_publication(hub, tmp_path, direction, expected):
         )
         seen = {}
         with h5py.File(io.BytesIO(content)) as f:
+            if enabled:
+                for c in options:
+                    pg = f["processing"][c["package_id"]]
+                    name = sources[expected.index(c["leg"])]
+                    assert pg.attrs["source"] == name
+                    tx = 2 if name == "he20_com13.csv" else 0
+                    np.testing.assert_array_equal(
+                        pg["correction"][:], cal.checked(tx=tx)[cal.K + 122]
+                    )
             for gid, g in meta["groups"].items():
                 up = g["direction"] == "UL"
                 group = f["groups"][gid]
@@ -138,12 +153,41 @@ def test_direction_publication(hub, tmp_path, direction, expected):
                         data["coordinates"]["rx"]["xyz_m"]
                         == p["arrival"]["physical_rx"][0]["xyz_m"]
                     )
+                    if enabled:
+                        args = {
+                            "group_id": gid,
+                            "signal": "raw",
+                            "indices": idx,
+                            "ranges": {"event": [0, 1]},
+                        }
+                        before = reader.read_slice(file, meta, reader.Slice(**args))
+                        after = reader.read_slice(
+                            file,
+                            meta,
+                            reader.Slice(**args, processing={"template": True}),
+                        )
+                        raw = np.array(before["real"]) + 1j * np.array(before["imag"])
+                        z = np.array(after["real"]) + 1j * np.array(after["imag"])
+                        np.testing.assert_allclose(
+                            z,
+                            raw * f["processing"][p["package_id"]]["correction"][:],
+                            atol=1e-5,
+                        )
                     seen[p["leg"]] = p["package_id"]
         assert sorted(seen) == expected and len(set(seen.values())) == 2
         with h5py.File(file, "r+") as f:
             f["groups"][gid]["direction"][()] = "DL" if up else "UL"
         with pytest.raises(Problem, match="direction"):
             reader.describe(file, external=True)
+
+    # Reopen both published layouts with the standalone recovery audit.
+    # Only one UE transmits per uplink leg, even when the plan lists two.
+    from tools.acceptance.bench_restore import read_releases
+
+    store = hub.app.state.store
+    with store.transaction() as cx:
+        proof = read_releases(store, cx)
+    assert proof["releases_read"] == 2 and proof["h5_links"] == 4
 
 
 def test_legacy_h5_defaults_to_downlink(hub, tmp_path):

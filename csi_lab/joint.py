@@ -192,7 +192,10 @@ def connect(cx, store, q, line):
     data, res, profile = check_line(cx, store, q, line)
     failures = [i["reason"] for i in res["items"] if i["state"] in ("unknown", "fail")]
     require(res["can_trial"], 409, "NOT_READY", "、".join(failures) or "设备仍被占用")
-    data.confirmed_path = q["bindings"][line["line_id"]]
+    # Each inspected line is authorised once for this arrival. Unstarted
+    # retakes keep their previous verdict until we actually connect to them.
+    remaining_paths = q["bindings"].copy()
+    data.confirmed_path = remaining_paths.pop(line["line_id"])
     sid = control.reserve(
         cx, operator(q), store.epoch, data, profile, queue_id=q["queue_id"]
     )
@@ -205,7 +208,7 @@ def connect(cx, store, q, line):
         "UPDATE queue_line SET state='connecting' WHERE line_id=?", (line["line_id"],)
     )
     control.queue(cx, find(cx, "session", sid), "configure")
-    bump(cx, q, state="running")
+    bump(cx, q, state="running", bindings=encode(remaining_paths))
 
 
 def begin(cx, q, attempt, session):
@@ -275,20 +278,17 @@ def finish(cx, q, a, why=None):
 
 def advance(cx, q):
     visit = q["active_visit"]
-    counts = dict(
-        cx.execute(
-            "SELECT state,count(*) FROM queue_line WHERE visit_id=? GROUP BY state",
-            (visit,),
-        )
-    )
-    if counts.get("rejected") or counts.get("failed"):
+    todo = remaining(cx, visit)
+    # A new rejection is no longer in the confirmed set. Never retry it in
+    # this arrival, even when later lines were confirmed for batch retakes.
+    if any(not q["bindings"].get(line["line_id"]) for line in todo):
         give_back(cx, q, "paused", "有拒收或失败的组，请核对后复采")
-    elif counts.get("review") and (
-        q["scope"]["review"] == "each" or not counts.get("waiting")
+    elif (q["scope"]["review"] == "each" or not todo) and one(
+        cx, "SELECT 1 FROM queue_line WHERE visit_id=? AND state='review'", visit
     ):
         if q["state"] != "review":
             bump(cx, q, state="review")
-    elif counts.get("waiting"):
+    elif todo:
         bump(cx, q, state="running")
     else:
         give_back(cx, q, "paused" if next_visit(cx, q["queue_id"]) else "completed")
@@ -369,11 +369,7 @@ def drive(cx, store, key):
             )
         return
     todo = remaining(cx, q["active_visit"])
-    if (
-        not todo
-        or todo[0]["state"] == "rejected"
-        and not q["bindings"].get(todo[0]["line_id"])
-    ):
+    if not todo or not q["bindings"].get(todo[0]["line_id"]):
         advance(cx, q)
         return
     line = todo[0]

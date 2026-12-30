@@ -3,12 +3,9 @@ from test_hub import headers
 from test_hub import hub as hub_fixture
 from test_scene import scene
 
+from tools.acceptance.support import checked, publish
+
 hub = hub_fixture
-
-
-def checked(resp):
-    assert resp.is_success, resp.text
-    return resp.json()
 
 
 def setup_job(hub, cache=False):
@@ -55,17 +52,6 @@ def setup_job(hub, cache=False):
         "stations": visits,
         "combinations": ["0.0.0", "1.0.0", "0.1.0", "1.1.0"],
     }
-
-
-def publish(hub, plan):
-    return hub.post(
-        "tasks/" + plan["task_id"] + "/publish-plan",
-        json={
-            name: plan[name]
-            for name in ("plan_version_id", "base_plan_version_id", "preview_hash")
-        },
-        headers=headers("publish" + plan["task_id"], plan["version"]),
-    )
 
 
 def create_plans(hub):

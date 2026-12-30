@@ -41,7 +41,17 @@ def test_rotation(channel):
     ]:
         with pytest.raises(Problem):
             cal.checked({**cfg, field: val}, 2)
-    assert cal.mismatch(cfg, 0) and cal.mismatch(cfg, 2, k[::-1])
+    assert cal.mismatch(cfg, 5) and cal.mismatch(cfg, 2, k[::-1])
+    for tx in (0, 1):
+        c5 = cal.checked(cfg, tx, k)
+        assert not np.allclose(c5[k + 122], factor)
+        np.testing.assert_allclose(abs(c5), 1, atol=1e-6)
+        np.testing.assert_array_equal(c5[121:124], 1)
+        with pytest.raises(Problem):
+            cal.checked({**cfg, "channel": 157}, tx)
+        with pytest.raises(Problem):
+            cal.checked({**cfg, "ltf": "force_lltf"}, tx)
+    np.testing.assert_array_equal(cal.checked(cfg, 0), cal.checked(cfg, 1))
 
 
 def test_missing_and_invalid(tmp_path, monkeypatch):
@@ -253,8 +263,20 @@ def test_changed_during_export(hub, monkeypatch):
     modified[0] *= -1
 
     def change(*args):
-        monkeypatch.setattr(cal, "load", lambda: (modified, ""))
+        monkeypatch.setattr(cal, "load", lambda key="s31": (modified, ""))
         return write(*args)
 
     monkeypatch.setattr(hdf, "write_package", change)
     assert publish(hub, path, token)["state"] == "failed"
+
+
+def test_pair_identity_and_missing_template(tmp_path, monkeypatch):
+    cfg = radio.physical(radio.Option(channel=11, mode_id=4))
+    tx = {"firmware_id": 0}
+    for rx in (None, 0, 2):
+        assert cal.transmitter({"tx": tx, "B": {"firmware_id": rx}}) is None
+    assert cal.transmitter({"tx": tx, "B": {"firmware_id": 1}}) == 0
+    monkeypatch.setattr(cal, "PAIR_FILE", tmp_path / "missing.csv")
+    with pytest.raises(Problem, match="missing.csv"):
+        cal.checked(cfg, 0)
+    assert cal.checked(cfg, 2).shape == (245,)

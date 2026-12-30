@@ -41,6 +41,23 @@ const operators = ref<
 >([]);
 const checking = ref(""),
   message = ref("");
+const localManagement = ["127.0.0.1", "localhost", "[::1]"].includes(
+  location.hostname,
+);
+const adapter = ref<string>();
+const applied = ref("");
+function applyAdapter() {
+  action(async () => {
+    if (adapter.value === undefined) return;
+    await api("network", { adapter: adapter.value });
+    applied.value = "已保存，正在核对网卡和访问地址。";
+    adapter.value = undefined;
+    window.setTimeout(() => {
+      applied.value = "";
+      void reload();
+    }, 3200);
+  });
+}
 const querying = ref(false);
 async function query() {
   querying.value = true;
@@ -179,6 +196,89 @@ onMounted(() => action(refresh));
     <p v-if="issue" role="alert">无法获取实时状态 · {{ issue }}</p>
     <p v-if="message" role="status">{{ message }}</p>
     <template v-if="data">
+      <details class="lan" v-if="data.network">
+        <summary>
+          <Network /> 局域网与手机访问
+          <small>{{ data.network.active?.address || "未连接" }}</small>
+        </summary>
+        <div class="lanBody">
+          <div>
+            <b v-if="data.network.active"
+              >PC-A · {{ data.network.active.name }} ·
+              {{ data.network.active.address }}</b
+            >
+            <p v-if="data.network.issue" role="alert">
+              {{ data.network.issue }}
+            </p>
+            <template v-if="localManagement">
+              <div class="adapterRow">
+                <select
+                  aria-label="Hub 网卡"
+                  :value="adapter ?? data.network.adapter"
+                  @change="adapter = ($event.target as HTMLSelectElement).value"
+                >
+                  <option value="">自动选择局域网网卡</option>
+                  <option
+                    v-if="
+                      data.network.adapter &&
+                      !data.network.adapters.some(
+                        (a) => a.name === data?.network?.adapter,
+                      )
+                    "
+                    :value="data.network.adapter"
+                  >
+                    {{ data.network.adapter }} · 已断开
+                  </option>
+                  <option
+                    v-for="a in data.network.adapters"
+                    :key="a.address"
+                    :value="a.name"
+                  >
+                    {{ a.name }} · {{ a.address }}
+                  </option>
+                </select>
+                <button
+                  class="primary"
+                  :disabled="
+                    busy ||
+                    adapter === undefined ||
+                    !!data.binding ||
+                    !!data.trial
+                  "
+                  @click="applyAdapter"
+                >
+                  应用
+                </button>
+              </div>
+              <small>{{
+                applied ||
+                (data.binding || data.trial
+                  ? "请先结束会话或试发。"
+                  : "仅在可信网络使用。切换网卡后，请用新地址打开网页。")
+              }}</small>
+            </template>
+            <small v-else>请在 PC-A 本机管理页选择网卡。</small>
+            <p v-if="data.network.active">
+              节点端口 {{ data.network.node_port }} ·
+              {{
+                data.network.discovery
+                  ? "自动发现已开启"
+                  : "发现不可用，请在 MiniHost 手动指定地址"
+              }}
+            </p>
+            <p v-if="data.network.url">
+              手机访问 <a :href="data.network.url">{{ data.network.url }}</a>
+            </p>
+          </div>
+          <img
+            v-if="data.network.qr"
+            width="150"
+            height="150"
+            alt="手机访问二维码"
+            :src="data.network.qr"
+          />
+        </div>
+      </details>
       <div class="desk">
         <Topology :inventory="data" :preview="preview" />
         <DeviceCheck :inventory="data" @preview="preview = $event" />
@@ -306,6 +406,9 @@ onMounted(() => action(refresh));
           </div>
           <div v-else-if="n.online && n.readout_protocol">
             回传 · RANGE v{{ n.readout_protocol }}
+          </div>
+          <div v-if="n.peer_ip">
+            {{ n.online ? "当前 IP" : "上次 IP" }} · {{ n.peer_ip }}
           </div>
           <div>心跳 · {{ age(n.last_seen_at) }}</div>
           <div class="ports">
@@ -525,5 +628,44 @@ onMounted(() => action(refresh));
   .manage {
     padding: 22px 14px;
   }
+}
+.lan {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 16px;
+  overflow-wrap: anywhere;
+}
+.lan summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent);
+}
+.lan summary svg {
+  vertical-align: middle;
+  width: 18px;
+}
+.lanBody,
+.adapterRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.lanBody {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.lanBody > div {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+.adapterRow select {
+  flex: 1;
+}
+.lanBody img {
+  image-rendering: pixelated;
+  margin-inline: auto;
 }
 </style>
